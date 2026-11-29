@@ -1,0 +1,28 @@
+[package]
+name = "wmux-daemon"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "wmuxd"
+path = "src/main.rs"
+
+[dependencies]
+wmux-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+uuid.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+dirs.workspace = true
+alacritty_terminal.workspace = true
+portable-pty.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+tauri-winrt-notification.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

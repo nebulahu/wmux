@@ -1,0 +1,11 @@
+[package]
+name = "wmux-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+wmux-protocol.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+clap.workspace = true

@@ -1,0 +1,139 @@
+use wmux_app::config::{AppAction, AppConfig, KeyOutcome, KeyStroke, KeymapRouter, Modifiers};
+use wmux_protocol::layout::Direction;
+
+#[test]
+fn default_mac_style_shortcuts_map_actions_and_do_not_hijack_ctrl_b() {
+    let config = AppConfig::default();
+    let mut router = KeymapRouter::new(&config);
+
+    // Default mode: Ctrl+B passes straight through to terminal (e.g. remote tmux / bash).
+    let ctrl_b = KeyStroke::new("b", Modifiers::CTRL);
+    assert_eq!(router.handle_key(&ctrl_b), KeyOutcome::PassThrough);
+
+    // Mac-style direct shortcuts work immediately.
+    assert_eq!(
+        router.handle_key(&KeyStroke::new("d", Modifiers::CTRL | Modifiers::SHIFT)),
+        KeyOutcome::Action(AppAction::SplitRight)
+    );
+    assert_eq!(
+        router.handle_key(&KeyStroke::new("e", Modifiers::CTRL | Modifiers::SHIFT)),
+        KeyOutcome::Action(AppAction::SplitDown)
+    );
+    assert_eq!(
+        router.handle_key(&KeyStroke::new("z", Modifiers::CTRL | Modifiers::SHIFT)),
+        KeyOutcome::Action(AppAction::ToggleZoom)
+    );
+    assert_eq!(
+        router.handle_key(&KeyStroke::new("left", Modifiers::ALT)),
+        KeyOutcome::Action(AppAction::FocusDirection(Direction::Left))
+    );
+    assert_eq!(
+        router.handle_key(&KeyStroke::new("2", Modifiers::ALT)),
+        KeyOutcome::Action(AppAction::SelectWorkspace(1))
+    );
+    assert_eq!(
+        router.handle_key(&KeyStroke::new("h", Modifiers::CTRL | Modifiers::SHIFT)),
+        KeyOutcome::Action(AppAction::ToggleHelp)
+    );
+}
+
+#[test]
+fn opt_in_tmux_prefix_mode_dispatches_chords_and_double_prefix_sends_literal() {
+    let toml_src = r#"
+        tmux_prefix = "ctrl-b"
+
+        [keybindings]
+        new_workspace = "ctrl+alt+n"
+    "#;
+    let config = AppConfig::from_toml(toml_src).unwrap();
+    let mut router = KeymapRouter::new(&config);
+
+    // Custom override works.
+    assert_eq!(
+        router.handle_key(&KeyStroke::new("n", Modifiers::CTRL | Modifiers::ALT)),
+        KeyOutcome::Action(AppAction::NewWorkspace)
+    );
+
+    // Arm prefix with Ctrl+B, then `%` -> SplitRight.
+    assert_eq!(
+        router.handle_key(&KeyStroke::new("b", Modifiers::CTRL)),
+        KeyOutcome::ConsumedPrefix
+    );
+    assert_eq!(
+        router.handle_key(&KeyStroke::new("%", Modifiers::SHIFT)),
+        KeyOutcome::Action(AppAction::SplitRight)
+    );
+
+    // Arm prefix then `"` -> SplitDown.
+    assert_eq!(
+        router.handle_key(&KeyStroke::new("b", Modifiers::CTRL)),
+        KeyOutcome::ConsumedPrefix
+    );
+    assert_eq!(
+        router.handle_key(&KeyStroke::new("\"", Modifiers::SHIFT)),
+        KeyOutcome::Action(AppAction::SplitDown)
+    );
+
+    // Arm prefix then `?` -> ToggleHelp.
+    assert_eq!(
+        router.handle_key(&KeyStroke::new("b", Modifiers::CTRL)),
+        KeyOutcome::ConsumedPrefix
+    );
+    assert_eq!(
+        router.handle_key(&KeyStroke::new("?", Modifiers::SHIFT)),
+        KeyOutcome::Action(AppAction::ToggleHelp)
+    );
+
+    // Arm prefix then Ctrl+B again -> pass through literal Ctrl+B to nested tmux!
+    assert_eq!(
+        router.handle_key(&KeyStroke::new("b", Modifiers::CTRL)),
+        KeyOutcome::ConsumedPrefix
+    );
+    assert_eq!(
+        router.handle_key(&KeyStroke::new("b", Modifiers::CTRL)),
+        KeyOutcome::PassThrough
+    );
+}
+
+#[test]
+fn startup_guide_setting_defaults_true_and_updates_toml_preserving_keybindings() {
+    assert!(AppConfig::default().show_guide_on_startup);
+    assert_eq!(
+        AppConfig::default().shortcut_label("toggle_help", "ctrl+shift+h"),
+        "Ctrl+Shift+H"
+    );
+
+    let unique = format!(
+        "wmux-cfg-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    let path = dir.join("config.toml");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        &path,
+        "# user comment\nfont_size = 15.0\n\n[keybindings]\nsplit_right = \"ctrl+alt+d\"\n",
+    )
+    .unwrap();
+
+    AppConfig::set_show_guide_on_startup_at(&path, false).unwrap();
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(raw.contains("# user comment"));
+    let parsed = AppConfig::from_toml(&raw).unwrap();
+    assert!(!parsed.show_guide_on_startup);
+    assert_eq!(parsed.font_size, 15.0);
+    assert_eq!(
+        parsed.shortcut_label("split_right", "ctrl+shift+d"),
+        "Ctrl+Alt+D"
+    );
+
+    AppConfig::set_show_guide_on_startup_at(&path, true).unwrap();
+    let parsed_again = AppConfig::from_toml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(parsed_again.show_guide_on_startup);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

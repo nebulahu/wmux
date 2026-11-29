@@ -1,0 +1,658 @@
+use crate::client::DaemonClient;
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use wmux_protocol::ipc::{ClientKind, ClientRequest, ServerResponse};
+use wmux_protocol::layout::SplitAxis;
+use wmux_protocol::model::{AgentStatus, PaneId, TabId, WorkspaceId};
+
+#[derive(Debug, Parser)]
+#[command(name = "wmux", about = "Windows native GPU terminal workbench with tmux-style persistence")]
+struct Cli {
+    /// Emit structured JSON responses for automation & AI agents.
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    Workspace {
+        #[command(subcommand)]
+        cmd: WorkspaceCmd,
+    },
+    Tab {
+        #[command(subcommand)]
+        cmd: TabCmd,
+    },
+    Pane {
+        #[command(subcommand)]
+        cmd: PaneCmd,
+    },
+    /// Send raw text/keys to a pane.
+    Send {
+        #[arg(long)]
+        pane: Option<String>,
+        text: String,
+        #[arg(long)]
+        enter: bool,
+    },
+    /// Capture visible/scrollback text from a pane.
+    Capture {
+        #[arg(long)]
+        pane: Option<String>,
+        #[arg(long)]
+        lines: Option<usize>,
+    },
+    /// Report AI Agent status for the current or target pane.
+    Status {
+        #[arg(long)]
+        pane: Option<String>,
+        #[arg(long, value_enum)]
+        state: CliAgentState,
+        #[arg(long)]
+        message: Option<String>,
+    },
+    /// Send a workspace notification (highlights sidebar & triggers Windows Toast when unfocused).
+    Notify {
+        #[arg(long)]
+        pane: Option<String>,
+        #[arg(long, default_value = "wmux")]
+        title: String,
+        #[arg(long)]
+        body: String,
+        #[arg(long, value_enum)]
+        state: Option<CliAgentState>,
+    },
+    Daemon {
+        #[command(subcommand)]
+        cmd: DaemonCmd,
+    },
+    /// Compatibility shim for common tmux subcommands.
+    Tmux {
+        #[command(subcommand)]
+        cmd: TmuxCmd,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliAgentState {
+    Idle,
+    Running,
+    Waiting,
+    Completed,
+    Error,
+}
+
+impl From<CliAgentState> for AgentStatus {
+    fn from(value: CliAgentState) -> Self {
+        match value {
+            CliAgentState::Idle => AgentStatus::Idle,
+            CliAgentState::Running => AgentStatus::Running,
+            CliAgentState::Waiting => AgentStatus::WaitingInput,
+            CliAgentState::Completed => AgentStatus::Completed,
+            CliAgentState::Error => AgentStatus::Error,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum SplitDirectionArg {
+    Right,
+    Down,
+    Horizontal,
+    Vertical,
+}
+
+impl From<SplitDirectionArg> for SplitAxis {
+    fn from(value: SplitDirectionArg) -> Self {
+        match value {
+            SplitDirectionArg::Right | SplitDirectionArg::Horizontal => SplitAxis::Horizontal,
+            SplitDirectionArg::Down | SplitDirectionArg::Vertical => SplitAxis::Vertical,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum WorkspaceCmd {
+    List,
+    New {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        shell: Option<String>,
+    },
+    Rename {
+        id: String,
+        name: String,
+    },
+    Focus {
+        id: String,
+    },
+    Close {
+        id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TabCmd {
+    List,
+    New {
+        #[arg(long)]
+        workspace: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        shell: Option<String>,
+    },
+    Close {
+        id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PaneCmd {
+    List,
+    Split {
+        #[arg(long)]
+        pane: Option<String>,
+        #[arg(long, value_enum, default_value = "right")]
+        direction: SplitDirectionArg,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        shell: Option<String>,
+    },
+    Close {
+        pane: Option<String>,
+    },
+    Focus {
+        pane: String,
+    },
+    Zoom {
+        #[arg(long)]
+        tab: String,
+        #[arg(long)]
+        pane: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonCmd {
+    Status,
+    Stop,
+}
+
+#[derive(Debug, Subcommand)]
+enum TmuxCmd {
+    #[command(name = "new-session", alias = "new")]
+    NewSession {
+        #[arg(short = 's')]
+        name: Option<String>,
+        #[arg(short = 'c')]
+        cwd: Option<String>,
+    },
+    #[command(name = "list-sessions", alias = "ls")]
+    ListSessions,
+    #[command(name = "kill-session")]
+    KillSession {
+        #[arg(short = 't')]
+        target: String,
+    },
+    #[command(name = "new-window", alias = "neww")]
+    NewWindow {
+        #[arg(short = 't')]
+        target: Option<String>,
+        #[arg(short = 'n')]
+        title: Option<String>,
+        #[arg(short = 'c')]
+        cwd: Option<String>,
+    },
+    #[command(name = "split-window", alias = "splitw", disable_help_flag = true)]
+    SplitWindow {
+        #[arg(short = 'h')]
+        horizontal: bool,
+        #[arg(short = 'v')]
+        vertical: bool,
+        #[arg(short = 't')]
+        target: Option<String>,
+        #[arg(short = 'c')]
+        cwd: Option<String>,
+    },
+    #[command(name = "list-panes", alias = "lsp")]
+    ListPanes,
+    #[command(name = "send-keys", alias = "send")]
+    SendKeys {
+        #[arg(short = 't')]
+        target: Option<String>,
+        keys: Vec<String>,
+    },
+    #[command(name = "capture-pane", alias = "capturep")]
+    CapturePane {
+        #[arg(short = 't')]
+        target: Option<String>,
+        #[arg(short = 'p')]
+        print: bool,
+        #[arg(short = 'S', allow_hyphen_values = true)]
+        start_line: Option<i64>,
+    },
+    #[command(name = "kill-pane", alias = "killp")]
+    KillPane {
+        #[arg(short = 't')]
+        target: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CliAction {
+    Direct(ClientRequest),
+    ListWorkspaces,
+    ListTabs,
+    ListPanes,
+    TmuxNewWindow {
+        workspace_target: Option<String>,
+        title: Option<String>,
+        cwd: Option<String>,
+    },
+    TmuxKillSession {
+        target: String,
+    },
+    StopDaemon,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CliInvocation {
+    pub json: bool,
+    pub action: CliAction,
+}
+
+impl CliInvocation {
+    pub fn into_direct_request(self) -> Option<ClientRequest> {
+        match self.action {
+            CliAction::Direct(req) => Some(req),
+            _ => None,
+        }
+    }
+}
+
+fn resolve_pane(explicit: Option<String>, env_pane: Option<PaneId>) -> Result<PaneId> {
+    if let Some(raw) = explicit {
+        return Ok(PaneId::parse(&raw)?);
+    }
+    if let Some(id) = env_pane {
+        return Ok(id);
+    }
+    bail!("missing target pane id (pass --pane/-t or run inside a wmux pane)")
+}
+
+fn translate_tmux_keys(keys: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (idx, token) in keys.iter().enumerate() {
+        match token.as_str() {
+            "Enter" | "C-m" => out.push(b'\r'),
+            "C-c" => out.push(0x03),
+            "C-d" => out.push(0x04),
+            "Escape" => out.push(0x1b),
+            "Tab" => out.push(b'\t'),
+            "Space" => out.push(b' '),
+            other => {
+                if idx > 0
+                    && !matches!(
+                        keys[idx - 1].as_str(),
+                        "Enter" | "C-m" | "C-c" | "C-d" | "Escape" | "Tab" | "Space"
+                    )
+                {
+                    out.push(b' ');
+                }
+                out.extend_from_slice(other.as_bytes());
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_args<I, T>(args: I, env_pane: Option<PaneId>) -> Result<CliInvocation>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let cli = Cli::try_parse_from(args)?;
+    let action = match cli.command {
+        Command::Workspace { cmd } => match cmd {
+            WorkspaceCmd::List => CliAction::ListWorkspaces,
+            WorkspaceCmd::New { name, cwd, shell } => {
+                CliAction::Direct(ClientRequest::CreateWorkspace {
+                    name,
+                    cwd,
+                    shell_profile_id: shell,
+                })
+            }
+            WorkspaceCmd::Rename { id, name } => {
+                CliAction::Direct(ClientRequest::RenameWorkspace {
+                    workspace_id: WorkspaceId::parse(&id)?,
+                    name,
+                })
+            }
+            WorkspaceCmd::Focus { id } => CliAction::Direct(ClientRequest::FocusWorkspace {
+                workspace_id: WorkspaceId::parse(&id)?,
+            }),
+            WorkspaceCmd::Close { id } => CliAction::Direct(ClientRequest::CloseWorkspace {
+                workspace_id: WorkspaceId::parse(&id)?,
+            }),
+        },
+        Command::Tab { cmd } => match cmd {
+            TabCmd::List => CliAction::ListTabs,
+            TabCmd::New {
+                workspace,
+                title,
+                cwd,
+                shell,
+            } => CliAction::Direct(ClientRequest::CreateTab {
+                workspace_id: WorkspaceId::parse(&workspace)?,
+                title,
+                cwd,
+                shell_profile_id: shell,
+            }),
+            TabCmd::Close { id } => CliAction::Direct(ClientRequest::CloseTab {
+                tab_id: TabId::parse(&id)?,
+            }),
+        },
+        Command::Pane { cmd } => match cmd {
+            PaneCmd::List => CliAction::ListPanes,
+            PaneCmd::Split {
+                pane,
+                direction,
+                cwd,
+                shell,
+            } => CliAction::Direct(ClientRequest::SplitPane {
+                pane_id: resolve_pane(pane, env_pane)?,
+                axis: direction.into(),
+                cwd,
+                shell_profile_id: shell,
+            }),
+            PaneCmd::Close { pane } => CliAction::Direct(ClientRequest::ClosePane {
+                pane_id: resolve_pane(pane, env_pane)?,
+            }),
+            PaneCmd::Focus { pane } => CliAction::Direct(ClientRequest::FocusPane {
+                pane_id: PaneId::parse(&pane)?,
+            }),
+            PaneCmd::Zoom { tab, pane } => CliAction::Direct(ClientRequest::ToggleZoom {
+                tab_id: TabId::parse(&tab)?,
+                pane_id: resolve_pane(pane, env_pane)?,
+            }),
+        },
+        Command::Send { pane, text, enter } => {
+            let mut data = text.into_bytes();
+            if enter {
+                data.push(b'\r');
+            }
+            CliAction::Direct(ClientRequest::SendInput {
+                pane_id: resolve_pane(pane, env_pane)?,
+                data,
+            })
+        }
+        Command::Capture { pane, lines } => CliAction::Direct(ClientRequest::CapturePane {
+            pane_id: resolve_pane(pane, env_pane)?,
+            lines,
+        }),
+        Command::Status {
+            pane,
+            state,
+            message,
+        } => CliAction::Direct(ClientRequest::SetAgentStatus {
+            pane_id: resolve_pane(pane, env_pane)?,
+            status: state.into(),
+            message,
+        }),
+        Command::Notify {
+            pane,
+            title,
+            body,
+            state,
+        } => {
+            let resolved = match pane {
+                Some(raw) => Some(PaneId::parse(&raw)?),
+                None => env_pane,
+            };
+            CliAction::Direct(ClientRequest::Notify {
+                pane_id: resolved,
+                title,
+                body,
+                status: state.map(Into::into),
+            })
+        }
+        Command::Daemon { cmd } => match cmd {
+            DaemonCmd::Status => CliAction::Direct(ClientRequest::DaemonStatus),
+            DaemonCmd::Stop => CliAction::StopDaemon,
+        },
+        Command::Tmux { cmd } => match cmd {
+            TmuxCmd::NewSession { name, cwd } => {
+                CliAction::Direct(ClientRequest::CreateWorkspace {
+                    name,
+                    cwd,
+                    shell_profile_id: None,
+                })
+            }
+            TmuxCmd::ListSessions => CliAction::ListWorkspaces,
+            TmuxCmd::KillSession { target } => CliAction::TmuxKillSession { target },
+            TmuxCmd::NewWindow { target, title, cwd } => CliAction::TmuxNewWindow {
+                workspace_target: target,
+                title,
+                cwd,
+            },
+            TmuxCmd::SplitWindow {
+                horizontal,
+                vertical,
+                target,
+                cwd,
+            } => {
+                let axis = if horizontal && !vertical {
+                    SplitAxis::Horizontal
+                } else {
+                    SplitAxis::Vertical
+                };
+                CliAction::Direct(ClientRequest::SplitPane {
+                    pane_id: resolve_pane(target, env_pane)?,
+                    axis,
+                    cwd,
+                    shell_profile_id: None,
+                })
+            }
+            TmuxCmd::ListPanes => CliAction::ListPanes,
+            TmuxCmd::SendKeys { target, keys } => CliAction::Direct(ClientRequest::SendInput {
+                pane_id: resolve_pane(target, env_pane)?,
+                data: translate_tmux_keys(&keys),
+            }),
+            TmuxCmd::CapturePane {
+                target,
+                print: _,
+                start_line,
+            } => {
+                let lines = start_line.map(|n| n.unsigned_abs() as usize);
+                CliAction::Direct(ClientRequest::CapturePane {
+                    pane_id: resolve_pane(target, env_pane)?,
+                    lines,
+                })
+            }
+            TmuxCmd::KillPane { target } => CliAction::Direct(ClientRequest::ClosePane {
+                pane_id: resolve_pane(target, env_pane)?,
+            }),
+        },
+    };
+
+    Ok(CliInvocation {
+        json: cli.json,
+        action,
+    })
+}
+
+pub async fn run_cli(args: Vec<String>) -> Result<String> {
+    let env_pane = std::env::var("WMUX_PANE_ID")
+        .ok()
+        .and_then(|s| PaneId::parse(&s).ok());
+    let inv = parse_args(&args, env_pane)?;
+
+    if matches!(inv.action, CliAction::StopDaemon) {
+        let client = DaemonClient::connect_existing(None, ClientKind::Cli, false).await?;
+        let resp = client.request(ClientRequest::ShutdownDaemon).await?;
+        return format_response(resp, inv.json);
+    }
+
+    let client = DaemonClient::connect_or_spawn(None, ClientKind::Cli, false).await?;
+    let resp = match inv.action {
+        CliAction::Direct(req) => client.request(req).await?,
+        CliAction::ListWorkspaces => {
+            let state = client.request(ClientRequest::GetState).await?;
+            if inv.json {
+                return format_response(state, true);
+            }
+            if let ServerResponse::State(s) = state {
+                let mut lines = Vec::new();
+                for ws in s.workspaces {
+                    let active = if s.active_workspace == Some(ws.id) {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    let git = ws
+                        .git
+                        .map(|g| format!(" [{}{}]", g.branch, if g.dirty { "*" } else { "" }))
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "{active} {}  {}  ({} tabs, {:?}){}",
+                        ws.id,
+                        ws.name,
+                        ws.tabs.len(),
+                        ws.agent_status,
+                        git
+                    ));
+                }
+                return Ok(lines.join("\n"));
+            }
+            state
+        }
+        CliAction::ListTabs => {
+            let state = client.request(ClientRequest::GetState).await?;
+            if inv.json {
+                return format_response(state, true);
+            }
+            if let ServerResponse::State(s) = state {
+                let mut lines = Vec::new();
+                for ws in s.workspaces {
+                    for tab in ws.tabs {
+                        lines.push(format!("{}  {}  (workspace: {})", tab.id, tab.title, ws.name));
+                    }
+                }
+                return Ok(lines.join("\n"));
+            }
+            state
+        }
+        CliAction::ListPanes => {
+            let state = client.request(ClientRequest::GetState).await?;
+            if inv.json {
+                return format_response(state, true);
+            }
+            if let ServerResponse::State(s) = state {
+                let mut lines = Vec::new();
+                for p in s.panes {
+                    lines.push(format!(
+                        "{}  {}x{}  {:?}  {}  {}",
+                        p.id,
+                        p.cols,
+                        p.rows,
+                        p.lifecycle,
+                        p.title,
+                        p.cwd.unwrap_or_default()
+                    ));
+                }
+                return Ok(lines.join("\n"));
+            }
+            state
+        }
+        CliAction::TmuxNewWindow {
+            workspace_target,
+            title,
+            cwd,
+        } => {
+            let ws_id = resolve_workspace_target(&client, workspace_target).await?;
+            client
+                .request(ClientRequest::CreateTab {
+                    workspace_id: ws_id,
+                    title,
+                    cwd,
+                    shell_profile_id: None,
+                })
+                .await?
+        }
+        CliAction::TmuxKillSession { target } => {
+            let ws_id = resolve_workspace_target(&client, Some(target)).await?;
+            client
+                .request(ClientRequest::CloseWorkspace {
+                    workspace_id: ws_id,
+                })
+                .await?
+        }
+        CliAction::StopDaemon => unreachable!(),
+    };
+
+    format_response(resp, inv.json)
+}
+
+async fn resolve_workspace_target(
+    client: &DaemonClient,
+    target: Option<String>,
+) -> Result<WorkspaceId> {
+    if let Some(raw) = &target
+        && let Ok(id) = WorkspaceId::parse(raw)
+    {
+        return Ok(id);
+    }
+    let ServerResponse::State(state) = client.request(ClientRequest::GetState).await? else {
+        bail!("failed to query daemon state");
+    };
+    if let Some(name) = target {
+        if let Some(ws) = state.workspaces.iter().find(|w| w.name == name) {
+            return Ok(ws.id);
+        }
+        bail!("workspace '{name}' not found");
+    }
+    state
+        .active_workspace
+        .or_else(|| state.workspaces.first().map(|w| w.id))
+        .ok_or_else(|| anyhow::anyhow!("no active workspace"))
+}
+
+fn format_response(resp: ServerResponse, json: bool) -> Result<String> {
+    if json {
+        return Ok(serde_json::to_string_pretty(&resp)?);
+    }
+    match resp {
+        ServerResponse::Ack => Ok("ok".to_string()),
+        ServerResponse::Pong => Ok("pong".to_string()),
+        ServerResponse::CapturedText { text, .. } => Ok(text),
+        ServerResponse::WorkspaceCreated { workspace, pane } => Ok(format!(
+            "workspace {} ({}) created with pane {}",
+            workspace.id, workspace.name, pane.id
+        )),
+        ServerResponse::TabCreated { tab, pane } => {
+            Ok(format!("tab {} ({}) created with pane {}", tab.id, tab.title, pane.id))
+        }
+        ServerResponse::PaneCreated { pane } => Ok(format!("pane {} created", pane.id)),
+        ServerResponse::Status(s) => Ok(format!(
+            "wmuxd pid={} pipe={} workspaces={} running_panes={} dormant_panes={} clients={}",
+            s.pid,
+            s.pipe_name,
+            s.workspace_count,
+            s.running_pane_count,
+            s.dormant_pane_count,
+            s.connected_clients
+        )),
+        ServerResponse::Error { code, message } => bail!("[{code}] {message}"),
+        other => Ok(serde_json::to_string_pretty(&other)?),
+    }
+}

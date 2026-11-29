@@ -1,0 +1,1409 @@
+use crate::git::probe_git_info;
+use crate::notify::Notifier;
+use crate::pty::{PtyBackend, PtyEvent, PtyHandle, PtySpawnRequest};
+use crate::terminal::{TerminalEngine, TerminalSignal};
+use anyhow::{Context, Result};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::{Mutex, mpsc};
+use wmux_protocol::ipc::{
+    ClientKind, ClientRequest, DaemonStateSnapshot, DaemonStatusInfo, ServerEvent, ServerResponse,
+};
+use wmux_protocol::layout::SplitTree;
+use wmux_protocol::model::{
+    AgentStatus, GitInfo, NotificationRecord, PaneId, PaneInfo, PaneLifecycle, ShellProfile, TabId,
+    TabInfo, WorkspaceId, WorkspaceInfo,
+};
+use wmux_protocol::snapshot::{
+    PaneSnapshot, SNAPSHOT_SCHEMA_VERSION, TabSnapshot, WorkspaceRecordSnapshot, WorkspaceSnapshot,
+};
+
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub pipe_name: String,
+    pub snapshot_path: PathBuf,
+    pub shells: Vec<ShellProfile>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClientId(pub u64);
+
+struct ConnectedClient {
+    kind: ClientKind,
+    window_focused: bool,
+    events_tx: Option<mpsc::UnboundedSender<ServerEvent>>,
+}
+
+struct LivePane {
+    id: PaneId,
+    tab_id: TabId,
+    workspace_id: WorkspaceId,
+    title: String,
+    shell: ShellProfile,
+    lifecycle: PaneLifecycle,
+    agent_status: AgentStatus,
+    status_message: Option<String>,
+    unread: bool,
+    terminal: TerminalEngine,
+    pty: Option<Box<dyn PtyHandle>>,
+}
+
+impl LivePane {
+    fn info(&self) -> PaneInfo {
+        let title = if !self.terminal.title().is_empty() {
+            self.terminal.title().to_string()
+        } else {
+            self.title.clone()
+        };
+        PaneInfo {
+            id: self.id,
+            tab_id: self.tab_id,
+            workspace_id: self.workspace_id,
+            title,
+            cwd: self.terminal.cwd().map(|s| s.to_string()),
+            shell: self.shell.clone(),
+            lifecycle: self.lifecycle,
+            agent_status: self.agent_status,
+            status_message: self.status_message.clone(),
+            unread: self.unread,
+            cols: self.terminal.cols(),
+            rows: self.terminal.rows(),
+        }
+    }
+}
+
+struct LiveTab {
+    id: TabId,
+    workspace_id: WorkspaceId,
+    title: String,
+    active_pane: PaneId,
+    layout: SplitTree,
+}
+
+impl LiveTab {
+    fn info(&self) -> TabInfo {
+        TabInfo {
+            id: self.id,
+            workspace_id: self.workspace_id,
+            title: self.title.clone(),
+            active_pane: self.active_pane,
+            layout: self.layout.clone(),
+        }
+    }
+}
+
+struct LiveWorkspace {
+    id: WorkspaceId,
+    name: String,
+    active_tab: TabId,
+    tab_order: Vec<TabId>,
+    git: Option<GitInfo>,
+}
+
+struct InnerState {
+    next_client_id: u64,
+    workspace_order: Vec<WorkspaceId>,
+    active_workspace: Option<WorkspaceId>,
+    workspaces: HashMap<WorkspaceId, LiveWorkspace>,
+    tabs: HashMap<TabId, LiveTab>,
+    panes: HashMap<PaneId, LivePane>,
+    clients: HashMap<ClientId, ConnectedClient>,
+    shutdown_requested: bool,
+}
+
+impl InnerState {
+    fn new() -> Self {
+        Self {
+            next_client_id: 1,
+            workspace_order: Vec::new(),
+            active_workspace: None,
+            workspaces: HashMap::new(),
+            tabs: HashMap::new(),
+            panes: HashMap::new(),
+            clients: HashMap::new(),
+            shutdown_requested: false,
+        }
+    }
+
+    fn build_workspace_info(&self, ws_id: WorkspaceId) -> Option<WorkspaceInfo> {
+        let ws = self.workspaces.get(&ws_id)?;
+        let tabs: Vec<TabInfo> = ws
+            .tab_order
+            .iter()
+            .filter_map(|tid| self.tabs.get(tid).map(LiveTab::info))
+            .collect();
+
+        let active_pane_id = self
+            .tabs
+            .get(&ws.active_tab)
+            .map(|t| t.active_pane);
+        let cwd = active_pane_id
+            .and_then(|pid| self.panes.get(&pid))
+            .and_then(|p| p.terminal.cwd().map(|s| s.to_string()));
+
+        let mut unread_count = 0usize;
+        let mut best_status = AgentStatus::Idle;
+        let mut status_message = None;
+        let mut all_dormant = true;
+
+        for tab in &tabs {
+            for pid in tab.layout.pane_ids() {
+                if let Some(p) = self.panes.get(&pid) {
+                    if p.unread {
+                        unread_count += 1;
+                    }
+                    if p.lifecycle != PaneLifecycle::Dormant {
+                        all_dormant = false;
+                    }
+                    if status_priority(p.agent_status) > status_priority(best_status) {
+                        best_status = p.agent_status;
+                        status_message = p.status_message.clone();
+                    }
+                }
+            }
+        }
+
+        Some(WorkspaceInfo {
+            id: ws.id,
+            name: ws.name.clone(),
+            active_tab: ws.active_tab,
+            tabs,
+            cwd,
+            git: ws.git.clone(),
+            agent_status: best_status,
+            status_message,
+            unread_count,
+            dormant: all_dormant,
+        })
+    }
+
+    fn state_snapshot(&self) -> DaemonStateSnapshot {
+        let workspaces = self
+            .workspace_order
+            .iter()
+            .filter_map(|id| self.build_workspace_info(*id))
+            .collect();
+        let panes = self.panes.values().map(LivePane::info).collect();
+        DaemonStateSnapshot {
+            active_workspace: self.active_workspace,
+            workspaces,
+            panes,
+        }
+    }
+
+    fn build_persist_snapshot(&self) -> WorkspaceSnapshot {
+        let workspaces = self
+            .workspace_order
+            .iter()
+            .filter_map(|ws_id| {
+                let ws = self.workspaces.get(ws_id)?;
+                let tabs = ws
+                    .tab_order
+                    .iter()
+                    .filter_map(|tid| {
+                        let tab = self.tabs.get(tid)?;
+                        let panes = tab
+                            .layout
+                            .pane_ids()
+                            .into_iter()
+                            .filter_map(|pid| {
+                                let p = self.panes.get(&pid)?;
+                                Some(PaneSnapshot {
+                                    id: p.id,
+                                    title: p.title.clone(),
+                                    cwd: p.terminal.cwd().map(|s| s.to_string()),
+                                    shell: p.shell.clone(),
+                                })
+                            })
+                            .collect();
+                        Some(TabSnapshot {
+                            id: tab.id,
+                            title: tab.title.clone(),
+                            active_pane: tab.active_pane,
+                            layout: tab.layout.clone(),
+                            panes,
+                        })
+                    })
+                    .collect();
+                Some(WorkspaceRecordSnapshot {
+                    id: ws.id,
+                    name: ws.name.clone(),
+                    active_tab: ws.active_tab,
+                    tabs,
+                })
+            })
+            .collect();
+        WorkspaceSnapshot {
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
+            active_workspace: self.active_workspace,
+            workspaces,
+        }
+    }
+
+    fn is_pane_actively_viewed(&self, pane_id: PaneId) -> bool {
+        let has_focused_gui = self
+            .clients
+            .values()
+            .any(|c| c.kind == ClientKind::Gui && c.window_focused);
+        if !has_focused_gui {
+            return false;
+        }
+        let Some(active_ws) = self.active_workspace else {
+            return false;
+        };
+        let Some(ws) = self.workspaces.get(&active_ws) else {
+            return false;
+        };
+        let Some(tab) = self.tabs.get(&ws.active_tab) else {
+            return false;
+        };
+        tab.active_pane == pane_id
+    }
+
+    fn broadcast(&self, event: ServerEvent) {
+        for client in self.clients.values() {
+            if let Some(tx) = &client.events_tx {
+                let _ = tx.send(event.clone());
+            }
+        }
+    }
+}
+
+fn status_priority(status: AgentStatus) -> u8 {
+    match status {
+        AgentStatus::Idle => 0,
+        AgentStatus::Running => 1,
+        AgentStatus::Completed => 2,
+        AgentStatus::WaitingInput => 3,
+        AgentStatus::Error => 4,
+    }
+}
+
+#[derive(Clone)]
+pub struct DaemonService {
+    config: Arc<DaemonConfig>,
+    pty_backend: Arc<dyn PtyBackend>,
+    notifier: Arc<dyn Notifier>,
+    inner: Arc<Mutex<InnerState>>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
+}
+
+impl DaemonService {
+    pub fn new(
+        config: DaemonConfig,
+        pty_backend: Arc<dyn PtyBackend>,
+        notifier: Arc<dyn Notifier>,
+    ) -> Self {
+        Self {
+            config: Arc::new(config),
+            pty_backend,
+            notifier,
+            inner: Arc::new(Mutex::new(InnerState::new())),
+            shutdown_notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    pub fn shutdown_signal(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.shutdown_notify)
+    }
+
+    pub async fn register_client(
+        &self,
+        kind: ClientKind,
+        subscribe_events: bool,
+    ) -> (ClientId, Option<mpsc::UnboundedReceiver<ServerEvent>>) {
+        let mut guard = self.inner.lock().await;
+        let id = ClientId(guard.next_client_id);
+        guard.next_client_id += 1;
+        let (tx, rx) = if subscribe_events {
+            let (tx, rx) = mpsc::unbounded_channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        guard.clients.insert(
+            id,
+            ConnectedClient {
+                kind,
+                window_focused: kind == ClientKind::Gui,
+                events_tx: tx,
+            },
+        );
+        (id, rx)
+    }
+
+    pub async fn unregister_client(&self, client_id: ClientId) {
+        let mut guard = self.inner.lock().await;
+        guard.clients.remove(&client_id);
+    }
+
+    pub async fn save_snapshot(&self) -> Result<()> {
+        let snapshot = {
+            let guard = self.inner.lock().await;
+            guard.build_persist_snapshot()
+        };
+        let json = snapshot.to_json_pretty()?;
+        if let Some(parent) = self.config.snapshot_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let tmp = self.config.snapshot_path.with_extension("json.tmp");
+        tokio::fs::write(&tmp, json)
+            .await
+            .context("failed to write temp snapshot")?;
+        tokio::fs::rename(&tmp, &self.config.snapshot_path)
+            .await
+            .context("failed to atomically replace snapshot")?;
+        Ok(())
+    }
+
+    pub async fn restore_snapshot_if_present(&self) -> Result<bool> {
+        if !self.config.snapshot_path.exists() {
+            return Ok(false);
+        }
+        let raw = tokio::fs::read_to_string(&self.config.snapshot_path).await?;
+        let snapshot = WorkspaceSnapshot::from_json(&raw)?;
+
+        let mut guard = self.inner.lock().await;
+        guard.workspace_order.clear();
+        guard.workspaces.clear();
+        guard.tabs.clear();
+        guard.panes.clear();
+        guard.active_workspace = snapshot.active_workspace;
+
+        for ws_snap in snapshot.workspaces {
+            let mut tab_order = Vec::new();
+            for tab_snap in ws_snap.tabs {
+                tab_order.push(tab_snap.id);
+                for pane_snap in tab_snap.panes {
+                    let mut term = TerminalEngine::new(pane_snap.id, 120, 36);
+                    term.set_initial_cwd(pane_snap.cwd.clone());
+                    guard.panes.insert(
+                        pane_snap.id,
+                        LivePane {
+                            id: pane_snap.id,
+                            tab_id: tab_snap.id,
+                            workspace_id: ws_snap.id,
+                            title: pane_snap.title,
+                            shell: pane_snap.shell,
+                            lifecycle: PaneLifecycle::Dormant,
+                            agent_status: AgentStatus::Idle,
+                            status_message: None,
+                            unread: false,
+                            terminal: term,
+                            pty: None,
+                        },
+                    );
+                }
+                guard.tabs.insert(
+                    tab_snap.id,
+                    LiveTab {
+                        id: tab_snap.id,
+                        workspace_id: ws_snap.id,
+                        title: tab_snap.title,
+                        active_pane: tab_snap.active_pane,
+                        layout: tab_snap.layout,
+                    },
+                );
+            }
+            guard.workspace_order.push(ws_snap.id);
+            guard.workspaces.insert(
+                ws_snap.id,
+                LiveWorkspace {
+                    id: ws_snap.id,
+                    name: ws_snap.name,
+                    active_tab: ws_snap.active_tab,
+                    tab_order,
+                    git: None,
+                },
+            );
+        }
+        Ok(true)
+    }
+
+    pub async fn focus_pane_from_toast(
+        &self,
+        workspace_id: WorkspaceId,
+        tab_id: TabId,
+        pane_id: PaneId,
+    ) {
+        let mut guard = self.inner.lock().await;
+        if let Some(ws) = guard.workspaces.get_mut(&workspace_id) {
+            ws.active_tab = tab_id;
+            guard.active_workspace = Some(workspace_id);
+        }
+        if let Some(tab) = guard.tabs.get_mut(&tab_id) {
+            tab.active_pane = pane_id;
+        }
+        if let Some(pane) = guard.panes.get_mut(&pane_id) {
+            pane.unread = false;
+        }
+        let state = guard.state_snapshot();
+        guard.broadcast(ServerEvent::StateChanged(state));
+        guard.broadcast(ServerEvent::ActivatePane {
+            workspace_id,
+            tab_id,
+            pane_id,
+        });
+    }
+
+    fn resolve_shell(&self, profile_id: Option<&str>) -> ShellProfile {
+        if let Some(id) = profile_id
+            && let Some(found) = self.config.shells.iter().find(|s| s.id == id)
+        {
+            return found.clone();
+        }
+        self.config
+            .shells
+            .first()
+            .cloned()
+            .unwrap_or_else(ShellProfile::default_windows)
+    }
+
+    fn spawn_pty_into_pane(&self, pane: &mut LivePane) -> Result<()> {
+        let req = PtySpawnRequest {
+            workspace_id: pane.workspace_id,
+            tab_id: pane.tab_id,
+            pane_id: pane.id,
+            pipe_name: self.config.pipe_name.clone(),
+            shell: pane.shell.clone(),
+            cwd: pane.terminal.cwd().map(|s| s.to_string()),
+            cols: pane.terminal.cols(),
+            rows: pane.terminal.rows(),
+        };
+        let (handle, mut rx) = self.pty_backend.spawn(req)?;
+        pane.pty = Some(handle);
+        pane.lifecycle = PaneLifecycle::Running;
+
+        let pane_id = pane.id;
+        let service = self.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    PtyEvent::Output(bytes) => {
+                        service.handle_pty_output(pane_id, &bytes).await;
+                    }
+                    PtyEvent::Exited(code) => {
+                        service.handle_pty_exited(pane_id, code).await;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    async fn ensure_workspace_awake(&self, workspace_id: WorkspaceId) {
+        let mut to_probe = Vec::new();
+        {
+            let mut guard = self.inner.lock().await;
+            let Some(ws) = guard.workspaces.get(&workspace_id) else {
+                return;
+            };
+            let active_tab = ws.active_tab;
+            let pane_ids = guard
+                .tabs
+                .get(&active_tab)
+                .map(|t| t.layout.pane_ids())
+                .unwrap_or_default();
+            for pid in pane_ids {
+                if let Some(pane) = guard.panes.get_mut(&pid)
+                    && pane.lifecycle == PaneLifecycle::Dormant
+                {
+                    if let Err(err) = self.spawn_pty_into_pane(pane) {
+                        tracing::error!("failed to wake dormant pane {}: {err:#}", pid);
+                    } else if let Some(cwd) = pane.terminal.cwd().map(|s| s.to_string()) {
+                        to_probe.push((workspace_id, cwd));
+                    }
+                }
+            }
+        }
+        for (ws_id, cwd) in to_probe {
+            self.spawn_git_probe(ws_id, cwd);
+        }
+    }
+
+    async fn ensure_pane_awake(&self, pane_id: PaneId) {
+        let mut guard = self.inner.lock().await;
+        if let Some(pane) = guard.panes.get_mut(&pane_id)
+            && pane.lifecycle == PaneLifecycle::Dormant
+        {
+            let _ = self.spawn_pty_into_pane(pane);
+        }
+    }
+
+    fn spawn_git_probe(&self, workspace_id: WorkspaceId, cwd: String) {
+        let service = self.clone();
+        tokio::spawn(async move {
+            let git = probe_git_info(&cwd).await;
+            let mut guard = service.inner.lock().await;
+            if let Some(ws) = guard.workspaces.get_mut(&workspace_id)
+                && ws.git != git
+            {
+                ws.git = git;
+                let state = guard.state_snapshot();
+                guard.broadcast(ServerEvent::StateChanged(state));
+            }
+        });
+    }
+
+    async fn handle_pty_output(&self, pane_id: PaneId, bytes: &[u8]) {
+        let mut git_probe_target: Option<(WorkspaceId, String)> = None;
+        let mut toast_to_send: Option<NotificationRecord> = None;
+
+        {
+            let mut guard = self.inner.lock().await;
+            let actively_viewed = guard.is_pane_actively_viewed(pane_id);
+            let (ws_id, tab_id, signals, screen) = {
+                let Some(pane) = guard.panes.get_mut(&pane_id) else {
+                    return;
+                };
+                let signals = pane.terminal.feed(bytes);
+                let screen = pane.terminal.snapshot_screen();
+                (pane.workspace_id, pane.tab_id, signals, screen)
+            };
+
+            let mut state_dirty = false;
+            for signal in signals {
+                match signal {
+                    TerminalSignal::TitleChanged(_) => {
+                        state_dirty = true;
+                    }
+                    TerminalSignal::CwdChanged(cwd) => {
+                        state_dirty = true;
+                        git_probe_target = Some((ws_id, cwd));
+                    }
+                    TerminalSignal::CommandStarted => {
+                        if let Some(pane) = guard.panes.get_mut(&pane_id) {
+                            pane.agent_status = AgentStatus::Running;
+                            state_dirty = true;
+                        }
+                    }
+                    TerminalSignal::CommandFinished { exit_code } => {
+                        if let Some(pane) = guard.panes.get_mut(&pane_id) {
+                            pane.agent_status = match exit_code {
+                                Some(0) | None => AgentStatus::Completed,
+                                Some(_) => AgentStatus::Error,
+                            };
+                            if !actively_viewed {
+                                pane.unread = true;
+                            }
+                            state_dirty = true;
+                        }
+                    }
+                    TerminalSignal::Notification { title, body } => {
+                        let ws_name = guard
+                            .workspaces
+                            .get(&ws_id)
+                            .map(|w| w.name.clone())
+                            .unwrap_or_else(|| "wmux".to_string());
+                        if let Some(pane) = guard.panes.get_mut(&pane_id) {
+                            if !actively_viewed {
+                                pane.unread = true;
+                            }
+                            pane.status_message = Some(body.clone());
+                            state_dirty = true;
+                        }
+                        let record = NotificationRecord {
+                            workspace_id: ws_id,
+                            tab_id,
+                            pane_id,
+                            title: title.unwrap_or(ws_name),
+                            body,
+                            status: None,
+                        };
+                        guard.broadcast(ServerEvent::Notification(record.clone()));
+                        if !actively_viewed {
+                            toast_to_send = Some(record);
+                        }
+                    }
+                    TerminalSignal::Bell => {
+                        if !actively_viewed
+                            && let Some(pane) = guard.panes.get_mut(&pane_id)
+                        {
+                            pane.unread = true;
+                            state_dirty = true;
+                        }
+                    }
+                    TerminalSignal::PtyWrite(reply) => {
+                        if let Some(pane) = guard.panes.get(&pane_id)
+                            && let Some(pty) = &pane.pty
+                        {
+                            let _ = pty.write(reply.as_bytes());
+                        }
+                    }
+                }
+            }
+
+            guard.broadcast(ServerEvent::ScreenUpdated(screen));
+            if state_dirty {
+                let state = guard.state_snapshot();
+                guard.broadcast(ServerEvent::StateChanged(state));
+            }
+        }
+
+        if let Some((ws_id, cwd)) = git_probe_target {
+            self.spawn_git_probe(ws_id, cwd);
+            let _ = self.save_snapshot().await;
+        }
+        if let Some(record) = toast_to_send {
+            self.notifier.notify(&record);
+        }
+    }
+
+    async fn handle_pty_exited(&self, pane_id: PaneId, code: Option<i32>) {
+        let mut guard = self.inner.lock().await;
+        if let Some(pane) = guard.panes.get_mut(&pane_id) {
+            pane.lifecycle = PaneLifecycle::Exited { code };
+            pane.pty = None;
+            let state = guard.state_snapshot();
+            guard.broadcast(ServerEvent::StateChanged(state));
+        }
+    }
+
+    pub async fn handle_request(
+        &self,
+        client_id: ClientId,
+        request: ClientRequest,
+    ) -> ServerResponse {
+        let mut persist_needed = false;
+        let mut git_probe: Option<(WorkspaceId, String)> = None;
+        let mut toast: Option<NotificationRecord> = None;
+
+        let response = match request {
+            ClientRequest::Hello {
+                client_kind,
+                subscribe_events: _,
+            } => {
+                let mut guard = self.inner.lock().await;
+                if let Some(client) = guard.clients.get_mut(&client_id) {
+                    client.kind = client_kind;
+                    client.window_focused = client_kind == ClientKind::Gui;
+                }
+                ServerResponse::State(guard.state_snapshot())
+            }
+            ClientRequest::Ping => ServerResponse::Pong,
+            ClientRequest::GetState => {
+                let guard = self.inner.lock().await;
+                ServerResponse::State(guard.state_snapshot())
+            }
+            ClientRequest::ListShellProfiles => ServerResponse::ShellProfiles {
+                profiles: self.config.shells.clone(),
+            },
+            ClientRequest::CreateWorkspace {
+                name,
+                cwd,
+                shell_profile_id,
+            } => {
+                let shell = self.resolve_shell(shell_profile_id.as_deref());
+                let resolved_cwd = cwd
+                    .or_else(|| {
+                        dirs::home_dir().map(|p| p.to_string_lossy().into_owned())
+                    })
+                    .or_else(|| {
+                        std::env::current_dir()
+                            .ok()
+                            .map(|p| p.to_string_lossy().into_owned())
+                    });
+                let ws_id = WorkspaceId::new();
+                let tab_id = TabId::new();
+                let pane_id = PaneId::new();
+
+                let mut guard = self.inner.lock().await;
+                let ws_name = name.unwrap_or_else(|| {
+                    resolved_cwd
+                        .as_deref()
+                        .and_then(|p| std::path::Path::new(p).file_name())
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("workspace-{}", guard.workspace_order.len() + 1))
+                });
+
+                let mut term = TerminalEngine::new(pane_id, 120, 36);
+                term.set_initial_cwd(resolved_cwd.clone());
+                let mut pane = LivePane {
+                    id: pane_id,
+                    tab_id,
+                    workspace_id: ws_id,
+                    title: shell.name.clone(),
+                    shell,
+                    lifecycle: PaneLifecycle::Dormant,
+                    agent_status: AgentStatus::Idle,
+                    status_message: None,
+                    unread: false,
+                    terminal: term,
+                    pty: None,
+                };
+                if let Err(err) = self.spawn_pty_into_pane(&mut pane) {
+                    return ServerResponse::Error {
+                        code: "spawn_failed".to_string(),
+                        message: format!("{err:#}"),
+                    };
+                }
+                let pane_info = pane.info();
+                guard.panes.insert(pane_id, pane);
+                guard.tabs.insert(
+                    tab_id,
+                    LiveTab {
+                        id: tab_id,
+                        workspace_id: ws_id,
+                        title: "main".to_string(),
+                        active_pane: pane_id,
+                        layout: SplitTree::single(pane_id),
+                    },
+                );
+                guard.workspace_order.push(ws_id);
+                guard.workspaces.insert(
+                    ws_id,
+                    LiveWorkspace {
+                        id: ws_id,
+                        name: ws_name,
+                        active_tab: tab_id,
+                        tab_order: vec![tab_id],
+                        git: None,
+                    },
+                );
+                guard.active_workspace = Some(ws_id);
+                let ws_info = guard.build_workspace_info(ws_id).unwrap();
+                let state = guard.state_snapshot();
+                guard.broadcast(ServerEvent::StateChanged(state));
+                persist_needed = true;
+                if let Some(c) = resolved_cwd {
+                    git_probe = Some((ws_id, c));
+                }
+                ServerResponse::WorkspaceCreated {
+                    workspace: ws_info,
+                    pane: pane_info,
+                }
+            }
+            ClientRequest::RenameWorkspace { workspace_id, name } => {
+                let mut guard = self.inner.lock().await;
+                if let Some(ws) = guard.workspaces.get_mut(&workspace_id) {
+                    ws.name = name;
+                    let state = guard.state_snapshot();
+                    guard.broadcast(ServerEvent::StateChanged(state));
+                    persist_needed = true;
+                    ServerResponse::Ack
+                } else {
+                    err_not_found("workspace")
+                }
+            }
+            ClientRequest::FocusWorkspace { workspace_id } => {
+                let found = {
+                    let mut guard = self.inner.lock().await;
+                    if guard.workspaces.contains_key(&workspace_id) {
+                        guard.active_workspace = Some(workspace_id);
+                        if let Some(active_pane) = guard
+                            .workspaces
+                            .get(&workspace_id)
+                            .and_then(|w| guard.tabs.get(&w.active_tab))
+                            .map(|t| t.active_pane)
+                            && let Some(p) = guard.panes.get_mut(&active_pane)
+                        {
+                            p.unread = false;
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !found {
+                    return err_not_found("workspace");
+                }
+                self.ensure_workspace_awake(workspace_id).await;
+                let guard = self.inner.lock().await;
+                let state = guard.state_snapshot();
+                guard.broadcast(ServerEvent::StateChanged(state.clone()));
+                persist_needed = true;
+                ServerResponse::State(state)
+            }
+            ClientRequest::CloseWorkspace { workspace_id } => {
+                let mut guard = self.inner.lock().await;
+                let Some(ws) = guard.workspaces.remove(&workspace_id) else {
+                    return err_not_found("workspace");
+                };
+                guard.workspace_order.retain(|id| *id != workspace_id);
+                for tid in ws.tab_order {
+                    if let Some(tab) = guard.tabs.remove(&tid) {
+                        for pid in tab.layout.pane_ids() {
+                            if let Some(pane) = guard.panes.remove(&pid)
+                                && let Some(pty) = pane.pty
+                            {
+                                let _ = pty.kill();
+                            }
+                        }
+                    }
+                }
+                if guard.active_workspace == Some(workspace_id) {
+                    guard.active_workspace = guard.workspace_order.first().copied();
+                }
+                let state = guard.state_snapshot();
+                guard.broadcast(ServerEvent::StateChanged(state));
+                persist_needed = true;
+                ServerResponse::Ack
+            }
+            ClientRequest::CreateTab {
+                workspace_id,
+                title,
+                cwd,
+                shell_profile_id,
+            } => {
+                let shell = self.resolve_shell(shell_profile_id.as_deref());
+                let mut guard = self.inner.lock().await;
+                if !guard.workspaces.contains_key(&workspace_id) {
+                    return err_not_found("workspace");
+                }
+                let inherited_cwd = cwd.or_else(|| {
+                    guard
+                        .workspaces
+                        .get(&workspace_id)
+                        .and_then(|w| guard.tabs.get(&w.active_tab))
+                        .and_then(|t| guard.panes.get(&t.active_pane))
+                        .and_then(|p| p.terminal.cwd().map(|s| s.to_string()))
+                });
+                let tab_id = TabId::new();
+                let pane_id = PaneId::new();
+                let mut term = TerminalEngine::new(pane_id, 120, 36);
+                term.set_initial_cwd(inherited_cwd);
+                let mut pane = LivePane {
+                    id: pane_id,
+                    tab_id,
+                    workspace_id,
+                    title: shell.name.clone(),
+                    shell,
+                    lifecycle: PaneLifecycle::Dormant,
+                    agent_status: AgentStatus::Idle,
+                    status_message: None,
+                    unread: false,
+                    terminal: term,
+                    pty: None,
+                };
+                if let Err(err) = self.spawn_pty_into_pane(&mut pane) {
+                    return ServerResponse::Error {
+                        code: "spawn_failed".to_string(),
+                        message: format!("{err:#}"),
+                    };
+                }
+                let pane_info = pane.info();
+                guard.panes.insert(pane_id, pane);
+                let tab_title = title.unwrap_or_else(|| {
+                    let count = guard.workspaces[&workspace_id].tab_order.len() + 1;
+                    format!("tab-{count}")
+                });
+                let tab = LiveTab {
+                    id: tab_id,
+                    workspace_id,
+                    title: tab_title,
+                    active_pane: pane_id,
+                    layout: SplitTree::single(pane_id),
+                };
+                let tab_info = tab.info();
+                guard.tabs.insert(tab_id, tab);
+                if let Some(ws) = guard.workspaces.get_mut(&workspace_id) {
+                    ws.tab_order.push(tab_id);
+                    ws.active_tab = tab_id;
+                }
+                let state = guard.state_snapshot();
+                guard.broadcast(ServerEvent::StateChanged(state));
+                persist_needed = true;
+                ServerResponse::TabCreated {
+                    tab: tab_info,
+                    pane: pane_info,
+                }
+            }
+            ClientRequest::RenameTab { tab_id, title } => {
+                let mut guard = self.inner.lock().await;
+                if let Some(tab) = guard.tabs.get_mut(&tab_id) {
+                    tab.title = title;
+                    let state = guard.state_snapshot();
+                    guard.broadcast(ServerEvent::StateChanged(state));
+                    persist_needed = true;
+                    ServerResponse::Ack
+                } else {
+                    err_not_found("tab")
+                }
+            }
+            ClientRequest::FocusTab {
+                workspace_id,
+                tab_id,
+            } => {
+                let mut guard = self.inner.lock().await;
+                if let Some(ws) = guard.workspaces.get_mut(&workspace_id)
+                    && ws.tab_order.contains(&tab_id)
+                {
+                    ws.active_tab = tab_id;
+                    guard.active_workspace = Some(workspace_id);
+                    if let Some(active_pane) = guard.tabs.get(&tab_id).map(|t| t.active_pane)
+                        && let Some(p) = guard.panes.get_mut(&active_pane)
+                    {
+                        p.unread = false;
+                    }
+                    drop(guard);
+                    self.ensure_workspace_awake(workspace_id).await;
+                    let guard = self.inner.lock().await;
+                    let state = guard.state_snapshot();
+                    guard.broadcast(ServerEvent::StateChanged(state.clone()));
+                    persist_needed = true;
+                    ServerResponse::State(state)
+                } else {
+                    err_not_found("tab")
+                }
+            }
+            ClientRequest::CloseTab { tab_id } => {
+                let mut guard = self.inner.lock().await;
+                let Some(tab) = guard.tabs.remove(&tab_id) else {
+                    return err_not_found("tab");
+                };
+                for pid in tab.layout.pane_ids() {
+                    if let Some(pane) = guard.panes.remove(&pid)
+                        && let Some(pty) = pane.pty
+                    {
+                        let _ = pty.kill();
+                    }
+                }
+                let mut empty_ws = false;
+                if let Some(ws) = guard.workspaces.get_mut(&tab.workspace_id) {
+                    ws.tab_order.retain(|id| *id != tab_id);
+                    if let Some(&first) = ws.tab_order.first() {
+                        if ws.active_tab == tab_id {
+                            ws.active_tab = first;
+                        }
+                    } else {
+                        empty_ws = true;
+                    }
+                }
+                if empty_ws {
+                    guard.workspaces.remove(&tab.workspace_id);
+                    guard.workspace_order.retain(|id| *id != tab.workspace_id);
+                    if guard.active_workspace == Some(tab.workspace_id) {
+                        guard.active_workspace = guard.workspace_order.first().copied();
+                    }
+                }
+                let state = guard.state_snapshot();
+                guard.broadcast(ServerEvent::StateChanged(state));
+                persist_needed = true;
+                ServerResponse::Ack
+            }
+            ClientRequest::SplitPane {
+                pane_id,
+                axis,
+                cwd,
+                shell_profile_id,
+            } => {
+                let mut guard = self.inner.lock().await;
+                let Some((ws_id, tab_id, inherited_cwd, inherited_shell)) =
+                    guard.panes.get(&pane_id).map(|p| {
+                        (
+                            p.workspace_id,
+                            p.tab_id,
+                            p.terminal.cwd().map(|s| s.to_string()),
+                            p.shell.clone(),
+                        )
+                    })
+                else {
+                    return err_not_found("pane");
+                };
+
+                let shell = match shell_profile_id.as_deref() {
+                    Some(id) => self.resolve_shell(Some(id)),
+                    None => inherited_shell,
+                };
+                let new_pane_id = PaneId::new();
+                let mut term = TerminalEngine::new(new_pane_id, 80, 24);
+                term.set_initial_cwd(cwd.or(inherited_cwd));
+                let mut new_pane = LivePane {
+                    id: new_pane_id,
+                    tab_id,
+                    workspace_id: ws_id,
+                    title: shell.name.clone(),
+                    shell,
+                    lifecycle: PaneLifecycle::Dormant,
+                    agent_status: AgentStatus::Idle,
+                    status_message: None,
+                    unread: false,
+                    terminal: term,
+                    pty: None,
+                };
+                if let Err(err) = self.spawn_pty_into_pane(&mut new_pane) {
+                    return ServerResponse::Error {
+                        code: "spawn_failed".to_string(),
+                        message: format!("{err:#}"),
+                    };
+                }
+                if let Some(tab) = guard.tabs.get_mut(&tab_id) {
+                    if let Err(err) = tab.layout.split(pane_id, axis, new_pane_id) {
+                        return ServerResponse::Error {
+                            code: "layout_error".to_string(),
+                            message: err.to_string(),
+                        };
+                    }
+                    tab.active_pane = new_pane_id;
+                }
+                let pane_info = new_pane.info();
+                guard.panes.insert(new_pane_id, new_pane);
+                let state = guard.state_snapshot();
+                guard.broadcast(ServerEvent::StateChanged(state));
+                persist_needed = true;
+                ServerResponse::PaneCreated { pane: pane_info }
+            }
+            ClientRequest::ClosePane { pane_id } => {
+                let mut guard = self.inner.lock().await;
+                let Some((ws_id, tab_id)) = guard
+                    .panes
+                    .get(&pane_id)
+                    .map(|p| (p.workspace_id, p.tab_id))
+                else {
+                    return err_not_found("pane");
+                };
+                if let Some(pane) = guard.panes.remove(&pane_id)
+                    && let Some(pty) = pane.pty
+                {
+                    let _ = pty.kill();
+                }
+                let mut close_tab = false;
+                if let Some(tab) = guard.tabs.get_mut(&tab_id) {
+                    match tab.layout.close(pane_id) {
+                        Ok(next_focus) => {
+                            if tab.active_pane == pane_id {
+                                tab.active_pane = next_focus;
+                            }
+                        }
+                        Err(_) => {
+                            close_tab = true;
+                        }
+                    }
+                }
+                if close_tab {
+                    guard.tabs.remove(&tab_id);
+                    let mut close_ws = false;
+                    if let Some(ws) = guard.workspaces.get_mut(&ws_id) {
+                        ws.tab_order.retain(|id| *id != tab_id);
+                        if let Some(&first) = ws.tab_order.first() {
+                            if ws.active_tab == tab_id {
+                                ws.active_tab = first;
+                            }
+                        } else {
+                            close_ws = true;
+                        }
+                    }
+                    if close_ws {
+                        guard.workspaces.remove(&ws_id);
+                        guard.workspace_order.retain(|id| *id != ws_id);
+                        if guard.active_workspace == Some(ws_id) {
+                            guard.active_workspace = guard.workspace_order.first().copied();
+                        }
+                    }
+                }
+                let state = guard.state_snapshot();
+                guard.broadcast(ServerEvent::StateChanged(state));
+                persist_needed = true;
+                ServerResponse::Ack
+            }
+            ClientRequest::FocusPane { pane_id } => {
+                let ws_id = {
+                    let mut guard = self.inner.lock().await;
+                    let Some((ws_id, tab_id)) = guard
+                        .panes
+                        .get(&pane_id)
+                        .map(|p| (p.workspace_id, p.tab_id))
+                    else {
+                        return err_not_found("pane");
+                    };
+                    guard.active_workspace = Some(ws_id);
+                    if let Some(ws) = guard.workspaces.get_mut(&ws_id) {
+                        ws.active_tab = tab_id;
+                    }
+                    if let Some(tab) = guard.tabs.get_mut(&tab_id) {
+                        tab.active_pane = pane_id;
+                    }
+                    if let Some(p) = guard.panes.get_mut(&pane_id) {
+                        p.unread = false;
+                    }
+                    ws_id
+                };
+                self.ensure_workspace_awake(ws_id).await;
+                let guard = self.inner.lock().await;
+                let state = guard.state_snapshot();
+                guard.broadcast(ServerEvent::StateChanged(state.clone()));
+                ServerResponse::State(state)
+            }
+            ClientRequest::FocusDirection { tab_id, direction } => {
+                let mut guard = self.inner.lock().await;
+                let Some(tab) = guard.tabs.get_mut(&tab_id) else {
+                    return err_not_found("tab");
+                };
+                if let Some(next) = tab.layout.focus_direction(tab.active_pane, direction) {
+                    tab.active_pane = next;
+                    if let Some(p) = guard.panes.get_mut(&next) {
+                        p.unread = false;
+                    }
+                    let state = guard.state_snapshot();
+                    guard.broadcast(ServerEvent::StateChanged(state));
+                }
+                ServerResponse::Ack
+            }
+            ClientRequest::ResizeSplit {
+                tab_id,
+                path,
+                ratio,
+            } => {
+                let mut guard = self.inner.lock().await;
+                let Some(tab) = guard.tabs.get_mut(&tab_id) else {
+                    return err_not_found("tab");
+                };
+                match tab.layout.resize_split(&path, ratio) {
+                    Ok(()) => {
+                        let state = guard.state_snapshot();
+                        guard.broadcast(ServerEvent::StateChanged(state));
+                        persist_needed = true;
+                        ServerResponse::Ack
+                    }
+                    Err(err) => ServerResponse::Error {
+                        code: "layout_error".to_string(),
+                        message: err.to_string(),
+                    },
+                }
+            }
+            ClientRequest::ToggleZoom { tab_id, pane_id } => {
+                let mut guard = self.inner.lock().await;
+                let Some(tab) = guard.tabs.get_mut(&tab_id) else {
+                    return err_not_found("tab");
+                };
+                match tab.layout.toggle_zoom(pane_id) {
+                    Ok(_) => {
+                        let state = guard.state_snapshot();
+                        guard.broadcast(ServerEvent::StateChanged(state));
+                        ServerResponse::Ack
+                    }
+                    Err(err) => ServerResponse::Error {
+                        code: "layout_error".to_string(),
+                        message: err.to_string(),
+                    },
+                }
+            }
+            ClientRequest::ResizePane {
+                pane_id,
+                cols,
+                rows,
+            } => {
+                let mut guard = self.inner.lock().await;
+                let Some(pane) = guard.panes.get_mut(&pane_id) else {
+                    return err_not_found("pane");
+                };
+                pane.terminal.resize(cols, rows);
+                if let Some(pty) = &pane.pty {
+                    let _ = pty.resize(cols, rows);
+                }
+                let screen = pane.terminal.snapshot_screen();
+                guard.broadcast(ServerEvent::ScreenUpdated(screen));
+                ServerResponse::Ack
+            }
+            ClientRequest::SendInput { pane_id, data } => {
+                self.ensure_pane_awake(pane_id).await;
+                let guard = self.inner.lock().await;
+                let Some(pane) = guard.panes.get(&pane_id) else {
+                    return err_not_found("pane");
+                };
+                if let Some(pty) = &pane.pty
+                    && let Err(err) = pty.write(&data)
+                {
+                    return ServerResponse::Error {
+                        code: "pty_write_failed".to_string(),
+                        message: format!("{err:#}"),
+                    };
+                }
+                ServerResponse::Ack
+            }
+            ClientRequest::ScrollPane {
+                pane_id,
+                delta_lines,
+            } => {
+                let mut guard = self.inner.lock().await;
+                let Some(pane) = guard.panes.get_mut(&pane_id) else {
+                    return err_not_found("pane");
+                };
+                pane.terminal.scroll(delta_lines);
+                let screen = pane.terminal.snapshot_screen();
+                guard.broadcast(ServerEvent::ScreenUpdated(screen.clone()));
+                ServerResponse::Screen(screen)
+            }
+            ClientRequest::GetScreen { pane_id } => {
+                let guard = self.inner.lock().await;
+                let Some(pane) = guard.panes.get(&pane_id) else {
+                    return err_not_found("pane");
+                };
+                ServerResponse::Screen(pane.terminal.snapshot_screen())
+            }
+            ClientRequest::CapturePane { pane_id, lines } => {
+                let guard = self.inner.lock().await;
+                let Some(pane) = guard.panes.get(&pane_id) else {
+                    return err_not_found("pane");
+                };
+                ServerResponse::CapturedText {
+                    pane_id,
+                    text: pane.terminal.capture_text(lines),
+                }
+            }
+            ClientRequest::SetAgentStatus {
+                pane_id,
+                status,
+                message,
+            } => {
+                let mut guard = self.inner.lock().await;
+                let actively_viewed = guard.is_pane_actively_viewed(pane_id);
+                let Some(pane) = guard.panes.get_mut(&pane_id) else {
+                    return err_not_found("pane");
+                };
+                pane.agent_status = status;
+                pane.status_message = message.clone();
+                let should_alert = matches!(
+                    status,
+                    AgentStatus::WaitingInput | AgentStatus::Completed | AgentStatus::Error
+                );
+                if should_alert && !actively_viewed {
+                    pane.unread = true;
+                    let ws_id = pane.workspace_id;
+                    let tab_id = pane.tab_id;
+                    let ws_name = guard
+                        .workspaces
+                        .get(&ws_id)
+                        .map(|w| w.name.clone())
+                        .unwrap_or_else(|| "wmux".to_string());
+                    let record = NotificationRecord {
+                        workspace_id: ws_id,
+                        tab_id,
+                        pane_id,
+                        title: ws_name,
+                        body: message.unwrap_or_else(|| format!("Status: {status:?}")),
+                        status: Some(status),
+                    };
+                    guard.broadcast(ServerEvent::Notification(record.clone()));
+                    toast = Some(record);
+                }
+                let state = guard.state_snapshot();
+                guard.broadcast(ServerEvent::StateChanged(state));
+                ServerResponse::Ack
+            }
+            ClientRequest::Notify {
+                pane_id,
+                title,
+                body,
+                status,
+            } => {
+                let mut guard = self.inner.lock().await;
+                let resolved_pane = pane_id.or_else(|| {
+                    guard
+                        .active_workspace
+                        .and_then(|ws_id| guard.workspaces.get(&ws_id))
+                        .and_then(|w| guard.tabs.get(&w.active_tab))
+                        .map(|t| t.active_pane)
+                });
+                let Some(pid) = resolved_pane else {
+                    return err_not_found("pane");
+                };
+                let actively_viewed = guard.is_pane_actively_viewed(pid);
+                let Some(pane) = guard.panes.get_mut(&pid) else {
+                    return err_not_found("pane");
+                };
+                if let Some(st) = status {
+                    pane.agent_status = st;
+                }
+                pane.status_message = Some(body.clone());
+                if !actively_viewed {
+                    pane.unread = true;
+                }
+                let record = NotificationRecord {
+                    workspace_id: pane.workspace_id,
+                    tab_id: pane.tab_id,
+                    pane_id: pid,
+                    title,
+                    body,
+                    status,
+                };
+                guard.broadcast(ServerEvent::Notification(record.clone()));
+                if !actively_viewed {
+                    toast = Some(record);
+                }
+                let state = guard.state_snapshot();
+                guard.broadcast(ServerEvent::StateChanged(state));
+                ServerResponse::Ack
+            }
+            ClientRequest::SetWindowFocus { focused } => {
+                let mut guard = self.inner.lock().await;
+                if let Some(client) = guard.clients.get_mut(&client_id) {
+                    client.window_focused = focused;
+                }
+                if focused
+                    && let Some(active_pane) = guard
+                        .active_workspace
+                        .and_then(|w| guard.workspaces.get(&w))
+                        .and_then(|w| guard.tabs.get(&w.active_tab))
+                        .map(|t| t.active_pane)
+                    && let Some(p) = guard.panes.get_mut(&active_pane)
+                    && p.unread
+                {
+                    p.unread = false;
+                    let state = guard.state_snapshot();
+                    guard.broadcast(ServerEvent::StateChanged(state));
+                }
+                ServerResponse::Ack
+            }
+            ClientRequest::DaemonStatus => {
+                let guard = self.inner.lock().await;
+                let running_pane_count = guard
+                    .panes
+                    .values()
+                    .filter(|p| p.lifecycle == PaneLifecycle::Running)
+                    .count();
+                let dormant_pane_count = guard
+                    .panes
+                    .values()
+                    .filter(|p| p.lifecycle == PaneLifecycle::Dormant)
+                    .count();
+                ServerResponse::Status(DaemonStatusInfo {
+                    pid: std::process::id(),
+                    pipe_name: self.config.pipe_name.clone(),
+                    workspace_count: guard.workspaces.len(),
+                    running_pane_count,
+                    dormant_pane_count,
+                    connected_clients: guard.clients.len(),
+                })
+            }
+            ClientRequest::ShutdownDaemon => {
+                let _ = self.save_snapshot().await;
+                let mut guard = self.inner.lock().await;
+                guard.shutdown_requested = true;
+                for pane in guard.panes.values_mut() {
+                    if let Some(pty) = pane.pty.take() {
+                        let _ = pty.kill();
+                    }
+                }
+                let notify = Arc::clone(&self.shutdown_notify);
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    notify.notify_waiters();
+                });
+                ServerResponse::Ack
+            }
+        };
+
+        if persist_needed {
+            let _ = self.save_snapshot().await;
+        }
+        if let Some((ws_id, cwd)) = git_probe {
+            self.spawn_git_probe(ws_id, cwd);
+        }
+        if let Some(record) = toast {
+            self.notifier.notify(&record);
+        }
+
+        response
+    }
+}
+
+fn err_not_found(kind: &str) -> ServerResponse {
+    ServerResponse::Error {
+        code: "not_found".to_string(),
+        message: format!("{kind} not found"),
+    }
+}
