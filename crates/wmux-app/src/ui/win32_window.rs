@@ -4,12 +4,28 @@
 //! and use strictly asynchronous Win32 APIs (`ShowWindowAsync`, `PostMessageW`) so they never
 //! re-enter `window_procedure` synchronously while GPUI holds `App` mutably borrowed.
 
+/// Decides whether the active `WM_KEYDOWN` must be yielded untouched back to GPUI's
+/// `TranslateMessage` call so Windows IME handles keys like Backspace/Enter/Arrows
+/// inside its composition box instead of deleting already-committed text.
+pub fn should_yield_key_to_ime(
+    imm_virtual_key: u32,
+    comp_str_bytes: i32,
+    candidate_list_bytes: u32,
+) -> bool {
+    const VK_PROCESSKEY: u32 = 0xE5;
+    (imm_virtual_key != 0 && imm_virtual_key != VK_PROCESSKEY)
+        || comp_str_bytes > 0
+        || candidate_list_bytes > 0
+}
+
 #[cfg(windows)]
 mod imp {
+    use super::should_yield_key_to_ime;
     use gpui::Window;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     type Hwnd = isize;
+    type Himc = isize;
     const WM_CLOSE: u32 = 0x0010;
     const WM_SYSCOMMAND: u32 = 0x0112;
     const SC_MOVE: usize = 0xF010;
@@ -17,6 +33,7 @@ mod imp {
     const SW_MINIMIZE: i32 = 6;
     const SW_MAXIMIZE: i32 = 3;
     const SW_RESTORE: i32 = 9;
+    const GCS_COMPSTR: u32 = 0x0008;
 
     unsafe extern "system" {
         fn GetCapture() -> Hwnd;
@@ -24,6 +41,25 @@ mod imp {
         fn ShowWindowAsync(hwnd: Hwnd, cmd_show: i32) -> i32;
         fn ReleaseCapture() -> i32;
         fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
+    }
+
+    #[link(name = "imm32")]
+    unsafe extern "system" {
+        fn ImmGetVirtualKey(hwnd: Hwnd) -> u32;
+        fn ImmGetContext(hwnd: Hwnd) -> Himc;
+        fn ImmReleaseContext(hwnd: Hwnd, himc: Himc) -> i32;
+        fn ImmGetCompositionStringW(
+            himc: Himc,
+            index: u32,
+            buf: *mut core::ffi::c_void,
+            buf_len: u32,
+        ) -> i32;
+        fn ImmGetCandidateListW(
+            himc: Himc,
+            index: u32,
+            buf: *mut core::ffi::c_void,
+            buf_len: u32,
+        ) -> u32;
     }
 
     fn hwnd_from_window(window: &Window) -> Option<Hwnd> {
@@ -110,6 +146,27 @@ mod imp {
         };
         unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 }
     }
+
+    /// Returns true if the active Windows IME intercepted the current `WM_KEYDOWN`
+    /// (`VK_PROCESSKEY`) or currently has an active composition string / candidate list.
+    pub fn is_ime_processing_key(window: &Window) -> bool {
+        let Some(hwnd) = hwnd_from_window(window) else {
+            return false;
+        };
+        unsafe {
+            let imm_vk = ImmGetVirtualKey(hwnd);
+            let himc = ImmGetContext(hwnd);
+            let (comp_len, cand_len) = if himc != 0 {
+                let comp = ImmGetCompositionStringW(himc, GCS_COMPSTR, core::ptr::null_mut(), 0);
+                let cand = ImmGetCandidateListW(himc, 0, core::ptr::null_mut(), 0);
+                ImmReleaseContext(hwnd, himc);
+                (comp, cand)
+            } else {
+                (0, 0)
+            };
+            should_yield_key_to_ime(imm_vk, comp_len, cand_len)
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -128,9 +185,12 @@ mod imp {
     pub fn close_window(_window: &Window) -> bool {
         false
     }
+    pub fn is_ime_processing_key(_window: &Window) -> bool {
+        false
+    }
 }
 
 pub use imp::{
-    close_window, is_client_captured, minimize_window, release_capture_and_toggle_maximize,
-    start_titlebar_drag_if_captured, toggle_maximize_window,
+    close_window, is_client_captured, is_ime_processing_key, minimize_window,
+    release_capture_and_toggle_maximize, start_titlebar_drag_if_captured, toggle_maximize_window,
 };

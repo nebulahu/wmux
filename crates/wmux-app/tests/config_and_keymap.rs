@@ -35,6 +35,14 @@ fn default_mac_style_shortcuts_map_actions_and_do_not_hijack_ctrl_b() {
         router.handle_key(&KeyStroke::new("h", Modifiers::CTRL | Modifiers::SHIFT)),
         KeyOutcome::Action(AppAction::ToggleHelp)
     );
+    assert_eq!(
+        router.handle_key(&KeyStroke::new("tab", Modifiers::CTRL)),
+        KeyOutcome::Action(AppAction::NextTab)
+    );
+    assert_eq!(
+        router.handle_key(&KeyStroke::new("tab", Modifiers::CTRL | Modifiers::SHIFT)),
+        KeyOutcome::Action(AppAction::PrevTab)
+    );
 }
 
 #[test]

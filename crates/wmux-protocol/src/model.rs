@@ -105,6 +105,14 @@ pub struct PaneInfo {
     pub rows: u16,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopTabInfo {
+    pub id: TabId,
+    pub title: String,
+    pub active_workspace: Option<WorkspaceId>,
+    pub workspace_ids: Vec<WorkspaceId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TabInfo {
     pub id: TabId,

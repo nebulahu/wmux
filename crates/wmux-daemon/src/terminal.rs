@@ -143,8 +143,13 @@ impl OscScanner {
                     }
                 }
                 "9" => {
-                    // Ignore ConEmu progress sequences `9;4;...` as plain toast notifications.
-                    if !rest.starts_with("4;") && !rest.is_empty() {
+                    if let Some(raw_cwd) = rest.strip_prefix("9;") {
+                        let cleaned = raw_cwd.trim().trim_matches('"').trim();
+                        if !cleaned.is_empty() {
+                            signals.push(TerminalSignal::CwdChanged(cleaned.to_string()));
+                        }
+                    } else if !rest.starts_with("4;") && !rest.is_empty() {
+                        // Ignore ConEmu progress sequences `9;4;...` as plain toast notifications.
                         signals.push(TerminalSignal::Notification {
                             title: None,
                             body: rest.to_string(),
@@ -287,10 +292,20 @@ impl TerminalEngine {
         self.osc_scanner.scan(bytes, &mut signals);
         self.processor.advance(&mut self.term, bytes);
 
+        let mut had_osc_cwd = false;
         for signal in &signals {
             if let TerminalSignal::CwdChanged(path) = signal {
                 self.cwd = Some(path.clone());
+                had_osc_cwd = true;
             }
+        }
+
+        if !had_osc_cwd
+            && let Some(prompt_cwd) = self.detect_prompt_cwd()
+            && self.cwd.as_deref() != Some(prompt_cwd.as_str())
+        {
+            self.cwd = Some(prompt_cwd.clone());
+            signals.push(TerminalSignal::CwdChanged(prompt_cwd));
         }
 
         for ev in self.events.drain() {
@@ -442,6 +457,45 @@ impl TerminalEngine {
             lines.drain(..start);
         }
         lines.join("\n")
+    }
+
+    fn detect_prompt_cwd(&self) -> Option<String> {
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let cursor_line = grid.cursor.point.line;
+        let mut line_str = String::with_capacity(cols);
+        for c in 0..cols {
+            let cell = &grid[Point::new(cursor_line, Column(c))];
+            if cell.flags.contains(AlacrittyFlags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            line_str.push(cell.c);
+        }
+        let candidate = extract_windows_prompt_cwd(&line_str)?;
+        if std::path::Path::new(&candidate).is_dir() {
+            Some(candidate)
+        } else {
+            None
+        }
+    }
+}
+
+/// Extracts a Windows directory path from standard PowerShell (`PS C:\path> ...`)
+/// or CMD (`C:\path>...`) prompts.
+pub fn extract_windows_prompt_cwd(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    let without_ps = trimmed.strip_prefix("PS ").unwrap_or(trimmed);
+    let gt_idx = without_ps.find('>')?;
+    let candidate = without_ps[..gt_idx].trim();
+    let bytes = candidate.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        Some(candidate.replace('/', "\\"))
+    } else {
+        None
     }
 }
 

@@ -65,6 +65,13 @@ enum Command {
         #[arg(long, value_enum)]
         state: Option<CliAgentState>,
     },
+    /// Open a file in the built-in wmux code editor (also invoked by `vi` / `vim` shims).
+    Edit {
+        #[arg(long)]
+        pane: Option<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     Daemon {
         #[command(subcommand)]
         cmd: DaemonCmd,
@@ -142,7 +149,7 @@ enum TabCmd {
     List,
     New {
         #[arg(long)]
-        workspace: String,
+        workspace: Option<String>,
         #[arg(long)]
         title: Option<String>,
         #[arg(long)]
@@ -290,6 +297,63 @@ fn resolve_pane(explicit: Option<String>, env_pane: Option<PaneId>) -> Result<Pa
     bail!("missing target pane id (pass --pane/-t or run inside a wmux pane)")
 }
 
+fn parse_edit_target_args(args: &[String]) -> Result<(String, Option<usize>)> {
+    let mut line: Option<usize> = None;
+    let mut file_arg: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let token = args[i].as_str();
+        if let Some(num_str) = token.strip_prefix('+')
+            && let Ok(parsed) = num_str.parse::<usize>()
+        {
+            line = Some(parsed.max(1));
+            i += 1;
+            continue;
+        }
+        if (token == "-l" || token == "--line") && i + 1 < args.len() {
+            if let Ok(parsed) = args[i + 1].parse::<usize>() {
+                line = Some(parsed.max(1));
+            }
+            i += 2;
+            continue;
+        }
+        if token.starts_with('-') && token.len() > 1 {
+            // Ignore common vi/vim flags like `-R`, `-u`, etc.
+            i += 1;
+            continue;
+        }
+        if file_arg.is_none() {
+            file_arg = Some(token.to_string());
+        }
+        i += 1;
+    }
+
+    let raw = file_arg.ok_or_else(|| anyhow::anyhow!("missing file path (usage: vi [+line] <file>)"))?;
+    if line.is_none()
+        && let Some((prefix, suffix)) = raw.rsplit_once(':')
+        && !prefix.is_empty()
+        && !suffix.is_empty()
+        && suffix.chars().all(|c| c.is_ascii_digit())
+        && let Ok(parsed) = suffix.parse::<usize>()
+    {
+        return Ok((prefix.to_string(), Some(parsed.max(1))));
+    }
+
+    Ok((raw, line))
+}
+
+fn resolve_editor_path(raw: &str) -> String {
+    let p = std::path::Path::new(raw);
+    if p.is_absolute() {
+        return raw.to_string();
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(p).to_string_lossy().into_owned()
+    } else {
+        raw.to_string()
+    }
+}
+
 fn translate_tmux_keys(keys: &[String]) -> Vec<u8> {
     let mut out = Vec::new();
     for (idx, token) in keys.iter().enumerate() {
@@ -353,7 +417,10 @@ where
                 cwd,
                 shell,
             } => CliAction::Direct(ClientRequest::CreateTab {
-                workspace_id: WorkspaceId::parse(&workspace)?,
+                workspace_id: match workspace {
+                    Some(raw) => Some(WorkspaceId::parse(&raw)?),
+                    None => None,
+                },
                 title,
                 cwd,
                 shell_profile_id: shell,
@@ -424,6 +491,19 @@ where
                 title,
                 body,
                 status: state.map(Into::into),
+            })
+        }
+        Command::Edit { pane, args } => {
+            let resolved_pane = match pane {
+                Some(raw) => Some(PaneId::parse(&raw)?),
+                None => env_pane,
+            };
+            let (raw_path, line) = parse_edit_target_args(&args)?;
+            let path = resolve_editor_path(&raw_path);
+            CliAction::Direct(ClientRequest::OpenEditor {
+                pane_id: resolved_pane,
+                path,
+                line,
             })
         }
         Command::Daemon { cmd } => match cmd {
@@ -543,10 +623,18 @@ pub async fn run_cli(args: Vec<String>) -> Result<String> {
             }
             if let ServerResponse::State(s) = state {
                 let mut lines = Vec::new();
-                for ws in s.workspaces {
-                    for tab in ws.tabs {
-                        lines.push(format!("{}  {}  (workspace: {})", tab.id, tab.title, ws.name));
-                    }
+                for tab in s.top_tabs {
+                    let active = if s.active_top_tab == Some(tab.id) {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    lines.push(format!(
+                        "{active} {}  {}  ({} workspaces)",
+                        tab.id,
+                        tab.title,
+                        tab.workspace_ids.len()
+                    ));
                 }
                 return Ok(lines.join("\n"));
             }
@@ -582,7 +670,7 @@ pub async fn run_cli(args: Vec<String>) -> Result<String> {
             let ws_id = resolve_workspace_target(&client, workspace_target).await?;
             client
                 .request(ClientRequest::CreateTab {
-                    workspace_id: ws_id,
+                    workspace_id: Some(ws_id),
                     title,
                     cwd,
                     shell_profile_id: None,

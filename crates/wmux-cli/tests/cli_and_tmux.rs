@@ -176,3 +176,30 @@ fn parses_semantic_workspace_and_pane_split_commands() {
         })
     );
 }
+
+#[test]
+fn parses_edit_command_with_vim_plus_line_and_colon_line_syntax() {
+    let env_pane = PaneId::new();
+
+    // `vi +42 E:\repo\src\main.rs` -> `wmux edit +42 E:\repo\src\main.rs`
+    let inv1 = parse_args(["wmux", "edit", "+42", r"E:\repo\src\main.rs"], Some(env_pane)).unwrap();
+    assert_eq!(
+        inv1.into_direct_request(),
+        Some(ClientRequest::OpenEditor {
+            pane_id: Some(env_pane),
+            path: r"E:\repo\src\main.rs".to_string(),
+            line: Some(42),
+        })
+    );
+
+    // `wmux edit E:\repo\src\lib.rs:18`
+    let inv2 = parse_args(["wmux", "edit", r"E:\repo\src\lib.rs:18"], Some(env_pane)).unwrap();
+    assert_eq!(
+        inv2.into_direct_request(),
+        Some(ClientRequest::OpenEditor {
+            pane_id: Some(env_pane),
+            path: r"E:\repo\src\lib.rs".to_string(),
+            line: Some(18),
+        })
+    );
+}

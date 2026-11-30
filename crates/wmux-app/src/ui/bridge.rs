@@ -15,6 +15,10 @@ pub enum DaemonUpdate {
     StateChanged(DaemonStateSnapshot),
     ScreenUpdated(TerminalScreen),
     ActivatePane(PaneId),
+    OpenEditor {
+        path: String,
+        line: Option<usize>,
+    },
     Disconnected(String),
 }
 
@@ -64,6 +68,8 @@ impl DaemonBridge {
                     let mut state = match client.request(ClientRequest::GetState).await {
                         Ok(ServerResponse::State(s)) => s,
                         _ => DaemonStateSnapshot {
+                            active_top_tab: None,
+                            top_tabs: Vec::new(),
                             active_workspace: None,
                             workspaces: Vec::new(),
                             panes: Vec::new(),
@@ -131,6 +137,10 @@ impl DaemonBridge {
                                     }
                                     ServerEvent::ActivatePane { pane_id, .. } => {
                                         let _ = ui_tx_events.send(DaemonUpdate::ActivatePane(pane_id));
+                                    }
+                                    ServerEvent::OpenEditor { path, line, .. } => {
+                                        let _ = ui_tx_events
+                                            .send(DaemonUpdate::OpenEditor { path, line });
                                     }
                                     ServerEvent::Notification(_) => {}
                                 }

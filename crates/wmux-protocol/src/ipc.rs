@@ -1,7 +1,7 @@
 use crate::layout::{Direction, SplitAxis, SplitBranch};
 use crate::model::{
     AgentStatus, NotificationRecord, PaneId, PaneInfo, ShellProfile, TabId, TabInfo,
-    TerminalScreen, WorkspaceId, WorkspaceInfo,
+    TerminalScreen, TopTabInfo, WorkspaceId, WorkspaceInfo,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
@@ -60,7 +60,8 @@ pub enum ClientRequest {
         workspace_id: WorkspaceId,
     },
     CreateTab {
-        workspace_id: WorkspaceId,
+        #[serde(default)]
+        workspace_id: Option<WorkspaceId>,
         title: Option<String>,
         cwd: Option<String>,
         shell_profile_id: Option<String>,
@@ -70,7 +71,8 @@ pub enum ClientRequest {
         title: String,
     },
     FocusTab {
-        workspace_id: WorkspaceId,
+        #[serde(default)]
+        workspace_id: Option<WorkspaceId>,
         tab_id: TabId,
     },
     CloseTab {
@@ -135,6 +137,11 @@ pub enum ClientRequest {
     SetWindowFocus {
         focused: bool,
     },
+    OpenEditor {
+        pane_id: Option<PaneId>,
+        path: String,
+        line: Option<usize>,
+    },
     DaemonStatus,
     ShutdownDaemon,
 }
@@ -148,6 +155,10 @@ pub enum ClientKind {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonStateSnapshot {
+    #[serde(default)]
+    pub active_top_tab: Option<TabId>,
+    #[serde(default)]
+    pub top_tabs: Vec<TopTabInfo>,
     pub active_workspace: Option<WorkspaceId>,
     pub workspaces: Vec<WorkspaceInfo>,
     pub panes: Vec<PaneInfo>,
@@ -205,6 +216,11 @@ pub enum ServerEvent {
         workspace_id: WorkspaceId,
         tab_id: TabId,
         pane_id: PaneId,
+    },
+    OpenEditor {
+        pane_id: Option<PaneId>,
+        path: String,
+        line: Option<usize>,
     },
 }
 

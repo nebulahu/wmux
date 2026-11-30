@@ -98,3 +98,43 @@ fn extracts_osc_notifications_bell_and_osc133_command_markers() {
     let s5 = engine.feed(b"alert\x07");
     assert!(s5.contains(&TerminalSignal::Bell), "s5: {s5:?}");
 }
+
+#[test]
+fn extracts_osc9_9_and_windows_powershell_cmd_prompt_cwd_changes() {
+    let pane_id = PaneId::new();
+    let mut engine = TerminalEngine::new(pane_id, 120, 10);
+
+    // 1. Windows Terminal OSC 9;9;<path> must update CWD without firing a toast notification.
+    let s1 = engine.feed(b"\x1b]9;9;E:\\Projects\\backend\x07");
+    assert!(
+        s1.contains(&TerminalSignal::CwdChanged("E:\\Projects\\backend".to_string())),
+        "s1: {s1:?}"
+    );
+    assert!(!s1.iter().any(|s| matches!(s, TerminalSignal::Notification { .. })));
+    assert_eq!(engine.cwd(), Some("E:\\Projects\\backend"));
+
+    // 2. Real directory in PowerShell / CMD prompt updates CWD even without OSC 7.
+    let dir1 = tempfile::TempDir::new().unwrap();
+    let dir2 = tempfile::TempDir::new().unwrap();
+    let p1 = dir1.path().to_string_lossy().into_owned();
+    let p2 = dir2.path().to_string_lossy().into_owned();
+
+    let s2 = engine.feed(format!("\r\nPS {p1}> ").as_bytes());
+    assert!(
+        s2.contains(&TerminalSignal::CwdChanged(p1.clone())),
+        "expected PowerShell prompt CWD {p1}, got {s2:?}"
+    );
+    assert_eq!(engine.cwd(), Some(p1.as_str()));
+
+    let s3 = engine.feed(format!("\r\n{p2}>").as_bytes());
+    assert!(
+        s3.contains(&TerminalSignal::CwdChanged(p2.clone())),
+        "expected CMD prompt CWD {p2}, got {s3:?}"
+    );
+    assert_eq!(engine.cwd(), Some(p2.as_str()));
+
+    // Non-existent path in output should not overwrite valid CWD.
+    let s4 = engine.feed(b"\r\nPS Z:\\definitely_not_a_real_wmux_dir_99999> ");
+    assert!(!s4.iter().any(|s| matches!(s, TerminalSignal::CwdChanged(_))));
+    assert_eq!(engine.cwd(), Some(p2.as_str()));
+}

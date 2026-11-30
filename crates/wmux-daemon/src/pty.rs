@@ -1,9 +1,38 @@
 use anyhow::{Context, Result};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use wmux_protocol::model::{PaneId, ShellProfile, TabId, WorkspaceId};
+
+/// Creates `vi`/`vim` shim scripts inside `shim_dir` so typing `vi <file>` or
+/// `vim +<line> <file>` inside a wmux terminal opens the built-in code editor.
+pub fn ensure_editor_shims_at(shim_dir: &Path, wmux_exe: &Path) -> Result<()> {
+    std::fs::create_dir_all(shim_dir)
+        .with_context(|| format!("failed to create shim dir {}", shim_dir.display()))?;
+    let exe_str = wmux_exe.to_string_lossy();
+    let cmd_body = format!("@echo off\r\n\"{exe_str}\" edit %*\r\n");
+    let sh_exe = exe_str.replace('\\', "/");
+    let sh_body = format!("#!/bin/sh\nexec \"{sh_exe}\" edit \"$@\"\n");
+
+    for name in ["vi", "vim"] {
+        std::fs::write(shim_dir.join(format!("{name}.cmd")), &cmd_body)?;
+        std::fs::write(shim_dir.join(name), &sh_body)?;
+    }
+    Ok(())
+}
+
+fn prepare_default_editor_shims() -> Option<PathBuf> {
+    let current = std::env::current_exe().ok()?;
+    let wmux_exe = current.parent()?.join("wmux.exe");
+    if !wmux_exe.is_file() {
+        return None;
+    }
+    let shim_dir = dirs::config_dir()?.join("wmux").join("shims");
+    ensure_editor_shims_at(&shim_dir, &wmux_exe).ok()?;
+    Some(shim_dir)
+}
 
 #[derive(Debug, Clone)]
 pub struct PtySpawnRequest {
@@ -119,6 +148,14 @@ impl PtyBackend for ConPtyBackend {
         cmd.env("WMUX_TAB_ID", req.tab_id.to_string());
         cmd.env("WMUX_WORKSPACE_ID", req.workspace_id.to_string());
         cmd.env("WMUX_PIPE", &req.pipe_name);
+        if let Some(shim_dir) = prepare_default_editor_shims() {
+            let existing_path = std::env::var_os("PATH").unwrap_or_default();
+            let mut entries = vec![shim_dir];
+            entries.extend(std::env::split_paths(&existing_path));
+            if let Ok(joined) = std::env::join_paths(entries) {
+                cmd.env("PATH", joined);
+            }
+        }
         for (k, v) in &req.shell.env {
             cmd.env(k, v);
         }

@@ -7,7 +7,228 @@ use gpui::{
 };
 use std::rc::Rc;
 use std::sync::Arc;
-use wmux_protocol::model::{PaneId, Rgb, TerminalScreen};
+use wmux_protocol::model::{PaneId, Rgb, TerminalCell, TerminalScreen};
+
+const MONOSPACE_FONT_FALLBACKS: &[&str] = &[
+    "Cascadia Mono",
+    "Cascadia Code",
+    "Consolas",
+    "JetBrains Mono",
+    "Fira Code",
+    "Sarasa Mono SC",
+    "Courier New",
+    "Lucida Console",
+];
+
+/// Resolves the preferred terminal font against actually-installed system fonts,
+/// falling back to a known Windows monospace font so GPUI never silently falls
+/// back to a proportional UI font like `Segoe UI`.
+pub fn resolve_terminal_font_family(preferred: &str, available_fonts: &[String]) -> String {
+    let trimmed = preferred.trim();
+    if !trimmed.is_empty()
+        && let Some(matched) = available_fonts
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(trimmed))
+    {
+        return matched.clone();
+    }
+
+    for candidate in MONOSPACE_FONT_FALLBACKS {
+        if let Some(matched) = available_fonts
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(candidate))
+        {
+            return matched.clone();
+        }
+    }
+
+    if trimmed.is_empty() {
+        "Consolas".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowStyleRun {
+    pub byte_len: usize,
+    pub fg: Rgb,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowSegment {
+    pub start_col: usize,
+    pub wide: bool,
+    pub text: String,
+    pub runs: Vec<RowStyleRun>,
+}
+
+/// Computes terminal grid metrics from viewport geometry and measured glyph advances.
+/// Prefers the `'0'` (ch) advance when `'M'` is disproportionately wide (proportional fallback).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_terminal_metrics(
+    origin_x: f32,
+    origin_y: f32,
+    width: f32,
+    height: f32,
+    font_size: f32,
+    line_height_mult: f32,
+    measured_m_advance: Option<f32>,
+    measured_zero_advance: Option<f32>,
+) -> TerminalMetrics {
+    let fallback_cell_w = (font_size * 0.6).max(1.0);
+    let cell_w_f = match (measured_zero_advance, measured_m_advance) {
+        (Some(z), Some(m)) if z > 1.0 && m > 1.0 => {
+            if (m - z).abs() > 1.0 {
+                z
+            } else {
+                m
+            }
+        }
+        (Some(z), _) if z > 1.0 => z,
+        (_, Some(m)) if m > 1.0 => m,
+        _ => fallback_cell_w,
+    };
+    let cell_width = px(cell_w_f);
+    let line_height = px((font_size * line_height_mult).ceil().max(1.0));
+
+    let pad_x = 8.0;
+    let pad_y = 6.0;
+    let usable_w = (width - pad_x * 2.0).max(cell_w_f * 2.0);
+    let usable_h = (height - pad_y * 2.0).max(f32::from(line_height));
+    let cols = (usable_w / cell_w_f.max(1.0)).floor().clamp(4.0, 500.0) as u16;
+    let rows = (usable_h / f32::from(line_height).max(1.0))
+        .floor()
+        .clamp(2.0, 200.0) as u16;
+
+    TerminalMetrics {
+        origin: Point::new(px(origin_x + pad_x), px(origin_y + pad_y)),
+        cell_width,
+        line_height,
+        cols,
+        rows,
+    }
+}
+
+/// Splits a terminal row into cell-anchored narrow and wide segments so every
+/// narrow glyph aligns to `origin.x + col * cell_width` and CJK wide glyphs
+/// never shift subsequent columns or the cursor.
+pub fn build_row_segments(row: &[TerminalCell]) -> Vec<RowSegment> {
+    let mut segments: Vec<RowSegment> = Vec::new();
+    let mut current: Option<RowSegment> = None;
+
+    for (col, cell) in row.iter().enumerate() {
+        if cell.flags.wide_spacer {
+            continue;
+        }
+        let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
+        let ch_len = ch.len_utf8();
+
+        if cell.flags.wide {
+            if let Some(seg) = current.take() {
+                segments.push(seg);
+            }
+            segments.push(RowSegment {
+                start_col: col,
+                wide: true,
+                text: ch.to_string(),
+                runs: vec![RowStyleRun {
+                    byte_len: ch_len,
+                    fg: cell.fg,
+                    bold: cell.flags.bold,
+                    italic: cell.flags.italic,
+                    underline: cell.flags.underline,
+                }],
+            });
+            continue;
+        }
+
+        let seg = current.get_or_insert_with(|| RowSegment {
+            start_col: col,
+            wide: false,
+            text: String::new(),
+            runs: Vec::new(),
+        });
+        seg.text.push(ch);
+        if let Some(last) = seg.runs.last_mut()
+            && last.fg == cell.fg
+            && last.bold == cell.flags.bold
+            && last.italic == cell.flags.italic
+            && last.underline == cell.flags.underline
+        {
+            last.byte_len += ch_len;
+        } else {
+            seg.runs.push(RowStyleRun {
+                byte_len: ch_len,
+                fg: cell.fg,
+                bold: cell.flags.bold,
+                italic: cell.flags.italic,
+                underline: cell.flags.underline,
+            });
+        }
+    }
+
+    if let Some(seg) = current.take() {
+        segments.push(seg);
+    }
+
+    segments
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorBlinkState {
+    visible: bool,
+    focused: bool,
+    interval_ms: u64,
+    last_change_ms: u64,
+}
+
+impl CursorBlinkState {
+    pub fn new(now_ms: u64, interval_ms: u64) -> Self {
+        Self {
+            visible: true,
+            focused: true,
+            interval_ms: interval_ms.max(50),
+            last_change_ms: now_ms,
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    pub fn reset(&mut self, now_ms: u64) {
+        self.visible = true;
+        self.last_change_ms = now_ms;
+    }
+
+    pub fn set_focused(&mut self, focused: bool, now_ms: u64) {
+        self.focused = focused;
+        self.visible = true;
+        self.last_change_ms = now_ms;
+    }
+
+    /// Advances the blink timer; returns `true` when cursor visibility flipped.
+    pub fn advance(&mut self, now_ms: u64) -> bool {
+        if !self.focused {
+            return false;
+        }
+        if now_ms.saturating_sub(self.last_change_ms) >= self.interval_ms {
+            self.visible = !self.visible;
+            self.last_change_ms = now_ms;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GridSelection {
@@ -59,6 +280,7 @@ pub struct TerminalCanvas {
     font_size: Pixels,
     line_height_mult: f32,
     is_active: bool,
+    cursor_blink_visible: bool,
     selection: Option<GridSelection>,
     ime_preedit: Option<String>,
     focus_handle: FocusHandle,
@@ -75,6 +297,7 @@ impl TerminalCanvas {
         font_size: Pixels,
         line_height_mult: f32,
         is_active: bool,
+        cursor_blink_visible: bool,
         selection: Option<GridSelection>,
         ime_preedit: Option<String>,
         focus_handle: FocusHandle,
@@ -88,6 +311,7 @@ impl TerminalCanvas {
             font_size,
             line_height_mult,
             is_active,
+            cursor_blink_visible,
             selection,
             ime_preedit,
             focus_handle,
@@ -140,31 +364,27 @@ impl Element for TerminalCanvas {
     ) -> Self::PrepaintState {
         let base_font = make_font(self.font_family.clone(), false, false);
         let font_id = window.text_system().resolve_font(&base_font);
-        let cell_width = window
+        let measured_m = window
             .text_system()
             .advance(font_id, self.font_size, 'M')
-            .map(|s| s.width)
-            .unwrap_or_else(|_| px(f32::from(self.font_size) * 0.6));
-        let line_height = px((f32::from(self.font_size) * self.line_height_mult).ceil());
+            .ok()
+            .map(|s| f32::from(s.width));
+        let measured_zero = window
+            .text_system()
+            .advance(font_id, self.font_size, '0')
+            .ok()
+            .map(|s| f32::from(s.width));
 
-        let pad_x = px(8.0);
-        let pad_y = px(6.0);
-        let usable_w = (bounds.size.width - pad_x * 2.0).max(cell_width * 2.0);
-        let usable_h = (bounds.size.height - pad_y * 2.0).max(line_height);
-        let cols = (f32::from(usable_w) / f32::from(cell_width).max(1.0))
-            .floor()
-            .clamp(4.0, 500.0) as u16;
-        let rows = (f32::from(usable_h) / f32::from(line_height).max(1.0))
-            .floor()
-            .clamp(2.0, 200.0) as u16;
-
-        let metrics = TerminalMetrics {
-            origin: Point::new(bounds.origin.x + pad_x, bounds.origin.y + pad_y),
-            cell_width,
-            line_height,
-            cols,
-            rows,
-        };
+        let metrics = compute_terminal_metrics(
+            f32::from(bounds.origin.x),
+            f32::from(bounds.origin.y),
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+            f32::from(self.font_size),
+            self.line_height_mult,
+            measured_m,
+            measured_zero,
+        );
         (self.on_metrics)(self.pane_id, metrics);
         Some(metrics)
     }
@@ -244,90 +464,74 @@ impl Element for TerminalCanvas {
             }
         }
 
-        // 2. Paint text lines with DirectWrite shaping & CJK fallback.
+        // 2. Paint text lines with cell-anchored DirectWrite shaping & CJK fallback.
         for (row_idx, row) in screen.rows_data.iter().enumerate() {
             let y = origin.y + line_h * row_idx as f32;
             if y + line_h > bounds.bottom() + px(2.0) {
                 break;
             }
 
-            let mut text = String::with_capacity(row.len());
-            let mut runs: Vec<TextRun> = Vec::new();
-            let mut last_key: Option<(Rgb, bool, bool, bool)> = None;
-
-            for cell in row {
-                if cell.flags.wide_spacer {
+            for segment in build_row_segments(row) {
+                let has_underline = segment.runs.iter().any(|r| r.underline);
+                if segment.text.chars().all(|c| c == ' ') && !has_underline {
                     continue;
                 }
-                let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
-                let ch_len = ch.len_utf8();
-                text.push(ch);
-
-                let style_key = (
-                    cell.fg,
-                    cell.flags.bold,
-                    cell.flags.italic,
-                    cell.flags.underline,
-                );
-                if last_key == Some(style_key)
-                    && let Some(prev_run) = runs.last_mut()
-                {
-                    prev_run.len += ch_len;
-                } else {
-                    let font = make_font(
-                        self.font_family.clone(),
-                        cell.flags.bold,
-                        cell.flags.italic,
-                    );
-                    let underline = if cell.flags.underline {
-                        Some(UnderlineStyle {
-                            thickness: px(1.0),
-                            color: Some(Theme::from_rgb(cell.fg)),
-                            wavy: false,
-                        })
-                    } else {
-                        None
-                    };
-                    runs.push(TextRun {
-                        len: ch_len,
-                        font,
-                        color: Theme::from_rgb(cell.fg),
+                let runs: Vec<TextRun> = segment
+                    .runs
+                    .iter()
+                    .map(|r| TextRun {
+                        len: r.byte_len,
+                        font: make_font(self.font_family.clone(), r.bold, r.italic),
+                        color: Theme::from_rgb(r.fg),
                         background_color: None,
-                        underline,
+                        underline: if r.underline {
+                            Some(UnderlineStyle {
+                                thickness: px(1.0),
+                                color: Some(Theme::from_rgb(r.fg)),
+                                wavy: false,
+                            })
+                        } else {
+                            None
+                        },
                         strikethrough: None,
-                    });
-                    last_key = Some(style_key);
-                }
+                    })
+                    .collect();
+                let force_width = if segment.wide { None } else { Some(cell_w) };
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(segment.text),
+                    self.font_size,
+                    &runs,
+                    force_width,
+                );
+                let x = origin.x + cell_w * segment.start_col as f32;
+                let _ = shaped.paint(Point::new(x, y), line_h, window, cx);
             }
-
-            if text.trim().is_empty() {
-                continue;
-            }
-            let shaped = window.text_system().shape_line(
-                SharedString::from(text),
-                self.font_size,
-                &runs,
-                None,
-            );
-            let _ = shaped.paint(Point::new(origin.x, y), line_h, window, cx);
         }
 
         // 3. Paint cursor.
         if screen.cursor.visible && screen.display_offset == 0 {
-            let cx_px = origin.x + cell_w * screen.cursor.col as f32;
+            let max_col = screen.cols.saturating_sub(1);
+            let cursor_col = screen.cursor.col.min(max_col);
+            let cx_px = origin.x + cell_w * cursor_col as f32;
             let cy_px = origin.y + line_h * screen.cursor.row as f32;
             if self.is_active {
-                let cursor_bounds = Bounds::new(
-                    Point::new(cx_px, cy_px + px(1.0)),
-                    Size::new(px(2.5), line_h - px(2.0)),
-                );
-                window.paint_quad(fill(cursor_bounds, Theme::accent_blue()));
+                if self.cursor_blink_visible {
+                    let cursor_bounds = Bounds::new(
+                        Point::new(cx_px, cy_px + px(1.0)),
+                        Size::new(px(2.5), line_h - px(2.0)),
+                    );
+                    window.paint_quad(fill(cursor_bounds, Theme::accent_blue()));
+                }
             } else {
                 let cursor_bounds = Bounds::new(
                     Point::new(cx_px, cy_px + px(1.0)),
                     Size::new(cell_w, line_h - px(2.0)),
                 );
-                window.paint_quad(outline(cursor_bounds, Theme::text_muted(), gpui::BorderStyle::Solid));
+                window.paint_quad(outline(
+                    cursor_bounds,
+                    Theme::text_muted(),
+                    gpui::BorderStyle::Solid,
+                ));
             }
         }
 

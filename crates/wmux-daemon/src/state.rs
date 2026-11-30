@@ -13,10 +13,11 @@ use wmux_protocol::ipc::{
 use wmux_protocol::layout::SplitTree;
 use wmux_protocol::model::{
     AgentStatus, GitInfo, NotificationRecord, PaneId, PaneInfo, PaneLifecycle, ShellProfile, TabId,
-    TabInfo, WorkspaceId, WorkspaceInfo,
+    TabInfo, TopTabInfo, WorkspaceId, WorkspaceInfo,
 };
 use wmux_protocol::snapshot::{
-    PaneSnapshot, SNAPSHOT_SCHEMA_VERSION, TabSnapshot, WorkspaceRecordSnapshot, WorkspaceSnapshot,
+    PaneSnapshot, SNAPSHOT_SCHEMA_VERSION, TabSnapshot, TopTabSnapshot, WorkspaceRecordSnapshot,
+    WorkspaceSnapshot,
 };
 
 #[derive(Debug, Clone)]
@@ -93,6 +94,24 @@ impl LiveTab {
     }
 }
 
+struct LiveTopTab {
+    id: TabId,
+    title: String,
+    active_workspace: Option<WorkspaceId>,
+    workspace_order: Vec<WorkspaceId>,
+}
+
+impl LiveTopTab {
+    fn info(&self) -> TopTabInfo {
+        TopTabInfo {
+            id: self.id,
+            title: self.title.clone(),
+            active_workspace: self.active_workspace,
+            workspace_ids: self.workspace_order.clone(),
+        }
+    }
+}
+
 struct LiveWorkspace {
     id: WorkspaceId,
     name: String,
@@ -103,6 +122,9 @@ struct LiveWorkspace {
 
 struct InnerState {
     next_client_id: u64,
+    top_tab_order: Vec<TabId>,
+    active_top_tab: Option<TabId>,
+    top_tabs: HashMap<TabId, LiveTopTab>,
     workspace_order: Vec<WorkspaceId>,
     active_workspace: Option<WorkspaceId>,
     workspaces: HashMap<WorkspaceId, LiveWorkspace>,
@@ -116,6 +138,9 @@ impl InnerState {
     fn new() -> Self {
         Self {
             next_client_id: 1,
+            top_tab_order: Vec::new(),
+            active_top_tab: None,
+            top_tabs: HashMap::new(),
             workspace_order: Vec::new(),
             active_workspace: None,
             workspaces: HashMap::new(),
@@ -123,6 +148,95 @@ impl InnerState {
             panes: HashMap::new(),
             clients: HashMap::new(),
             shutdown_requested: false,
+        }
+    }
+
+    fn find_top_tab_for_workspace(&self, ws_id: WorkspaceId) -> Option<TabId> {
+        self.top_tab_order.iter().copied().find(|tid| {
+            self.top_tabs
+                .get(tid)
+                .is_some_and(|tt| tt.workspace_order.contains(&ws_id))
+        })
+    }
+
+    fn sync_focus_to_workspace(&mut self, ws_id: WorkspaceId) {
+        self.active_workspace = Some(ws_id);
+        if let Some(top_id) = self.find_top_tab_for_workspace(ws_id) {
+            self.active_top_tab = Some(top_id);
+            if let Some(tt) = self.top_tabs.get_mut(&top_id) {
+                tt.active_workspace = Some(ws_id);
+            }
+        }
+    }
+
+    fn next_auto_top_tab_title(&self) -> String {
+        if self.top_tab_order.is_empty() {
+            return "main".to_string();
+        }
+        let mut n = self.top_tab_order.len() + 1;
+        loop {
+            let candidate = format!("tab-{n}");
+            if !self.top_tabs.values().any(|t| t.title == candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    fn detach_workspace_from_top_tabs(&mut self, ws_id: WorkspaceId) {
+        let Some(top_id) = self.find_top_tab_for_workspace(ws_id) else {
+            if self.active_workspace == Some(ws_id) {
+                self.active_workspace = self.workspace_order.first().copied();
+            }
+            return;
+        };
+
+        let mut remove_top_tab = false;
+        let mut fallback_ws = None;
+        if let Some(tt) = self.top_tabs.get_mut(&top_id) {
+            let old_idx = tt.workspace_order.iter().position(|id| *id == ws_id);
+            tt.workspace_order.retain(|id| *id != ws_id);
+            if tt.workspace_order.is_empty() {
+                remove_top_tab = true;
+            } else {
+                if tt.active_workspace == Some(ws_id) {
+                    let pick = old_idx
+                        .map(|i| i.saturating_sub(1).min(tt.workspace_order.len() - 1))
+                        .unwrap_or(0);
+                    tt.active_workspace = tt.workspace_order.get(pick).copied();
+                }
+                fallback_ws = tt.active_workspace;
+            }
+        }
+
+        if remove_top_tab {
+            let old_idx = self.top_tab_order.iter().position(|id| *id == top_id);
+            self.top_tabs.remove(&top_id);
+            self.top_tab_order.retain(|id| *id != top_id);
+            if self.active_top_tab == Some(top_id) {
+                let next_top = if self.top_tab_order.is_empty() {
+                    None
+                } else {
+                    let pick = old_idx
+                        .map(|i| i.saturating_sub(1).min(self.top_tab_order.len() - 1))
+                        .unwrap_or(0);
+                    self.top_tab_order.get(pick).copied()
+                };
+                self.active_top_tab = next_top;
+                self.active_workspace = next_top.and_then(|tid| {
+                    self.top_tabs
+                        .get(&tid)
+                        .and_then(|tt| tt.active_workspace.or_else(|| tt.workspace_order.first().copied()))
+                });
+            } else if self.active_workspace == Some(ws_id) {
+                self.active_workspace = self.active_top_tab.and_then(|tid| {
+                    self.top_tabs
+                        .get(&tid)
+                        .and_then(|tt| tt.active_workspace.or_else(|| tt.workspace_order.first().copied()))
+                });
+            }
+        } else if self.active_workspace == Some(ws_id) {
+            self.active_workspace = fallback_ws;
         }
     }
 
@@ -179,6 +293,11 @@ impl InnerState {
     }
 
     fn state_snapshot(&self) -> DaemonStateSnapshot {
+        let top_tabs = self
+            .top_tab_order
+            .iter()
+            .filter_map(|id| self.top_tabs.get(id).map(LiveTopTab::info))
+            .collect();
         let workspaces = self
             .workspace_order
             .iter()
@@ -186,6 +305,8 @@ impl InnerState {
             .collect();
         let panes = self.panes.values().map(LivePane::info).collect();
         DaemonStateSnapshot {
+            active_top_tab: self.active_top_tab,
+            top_tabs,
             active_workspace: self.active_workspace,
             workspaces,
             panes,
@@ -193,6 +314,19 @@ impl InnerState {
     }
 
     fn build_persist_snapshot(&self) -> WorkspaceSnapshot {
+        let top_tabs = self
+            .top_tab_order
+            .iter()
+            .filter_map(|tid| {
+                let tt = self.top_tabs.get(tid)?;
+                Some(TopTabSnapshot {
+                    id: tt.id,
+                    title: tt.title.clone(),
+                    active_workspace: tt.active_workspace,
+                    workspace_ids: tt.workspace_order.clone(),
+                })
+            })
+            .collect();
         let workspaces = self
             .workspace_order
             .iter()
@@ -236,6 +370,8 @@ impl InnerState {
             .collect();
         WorkspaceSnapshot {
             schema_version: SNAPSHOT_SCHEMA_VERSION,
+            active_top_tab: self.active_top_tab,
+            top_tabs,
             active_workspace: self.active_workspace,
             workspaces,
         }
@@ -365,6 +501,9 @@ impl DaemonService {
         let snapshot = WorkspaceSnapshot::from_json(&raw)?;
 
         let mut guard = self.inner.lock().await;
+        guard.top_tab_order.clear();
+        guard.top_tabs.clear();
+        guard.active_top_tab = None;
         guard.workspace_order.clear();
         guard.workspaces.clear();
         guard.tabs.clear();
@@ -418,6 +557,91 @@ impl DaemonService {
                 },
             );
         }
+
+        // Restore independent top-level tabs, or migrate legacy snapshots without `top_tabs`.
+        let mut assigned_ws = std::collections::HashSet::new();
+        for tt_snap in snapshot.top_tabs {
+            let valid_ws: Vec<WorkspaceId> = tt_snap
+                .workspace_ids
+                .into_iter()
+                .filter(|wid| guard.workspaces.contains_key(wid) && assigned_ws.insert(*wid))
+                .collect();
+            if valid_ws.is_empty() {
+                continue;
+            }
+            let active_ws = tt_snap
+                .active_workspace
+                .filter(|wid| valid_ws.contains(wid))
+                .or_else(|| valid_ws.first().copied());
+            guard.top_tab_order.push(tt_snap.id);
+            guard.top_tabs.insert(
+                tt_snap.id,
+                LiveTopTab {
+                    id: tt_snap.id,
+                    title: tt_snap.title,
+                    active_workspace: active_ws,
+                    workspace_order: valid_ws,
+                },
+            );
+        }
+
+        // Attach any workspaces not referenced by `top_tabs` (including legacy snapshots).
+        let orphans: Vec<WorkspaceId> = guard
+            .workspace_order
+            .iter()
+            .copied()
+            .filter(|wid| !assigned_ws.contains(wid))
+            .collect();
+        if !orphans.is_empty() {
+            if let Some(&first_top_id) = guard.top_tab_order.first() {
+                if let Some(tt) = guard.top_tabs.get_mut(&first_top_id) {
+                    tt.workspace_order.extend(orphans);
+                }
+            } else {
+                let top_id = TabId::new();
+                let active_ws = snapshot
+                    .active_workspace
+                    .filter(|wid| orphans.contains(wid))
+                    .or_else(|| orphans.first().copied());
+                guard.top_tab_order.push(top_id);
+                guard.top_tabs.insert(
+                    top_id,
+                    LiveTopTab {
+                        id: top_id,
+                        title: "main".to_string(),
+                        active_workspace: active_ws,
+                        workspace_order: orphans,
+                    },
+                );
+            }
+        }
+
+        if let Some(top_id) = snapshot
+            .active_top_tab
+            .filter(|tid| guard.top_tabs.contains_key(tid))
+        {
+            guard.active_top_tab = Some(top_id);
+        } else if let Some(active_ws) = guard.active_workspace {
+            guard.active_top_tab = guard
+                .find_top_tab_for_workspace(active_ws)
+                .or_else(|| guard.top_tab_order.first().copied());
+        } else {
+            guard.active_top_tab = guard.top_tab_order.first().copied();
+        }
+
+        if let Some(top_id) = guard.active_top_tab
+            && let Some(tt) = guard.top_tabs.get(&top_id)
+        {
+            let active_ws = guard
+                .active_workspace
+                .filter(|wid| tt.workspace_order.contains(wid))
+                .or(tt.active_workspace)
+                .or_else(|| tt.workspace_order.first().copied());
+            guard.active_workspace = active_ws;
+            if let Some(tt_mut) = guard.top_tabs.get_mut(&top_id) {
+                tt_mut.active_workspace = active_ws;
+            }
+        }
         Ok(true)
     }
 
@@ -429,8 +653,10 @@ impl DaemonService {
     ) {
         let mut guard = self.inner.lock().await;
         if let Some(ws) = guard.workspaces.get_mut(&workspace_id) {
-            ws.active_tab = tab_id;
-            guard.active_workspace = Some(workspace_id);
+            if ws.tab_order.contains(&tab_id) {
+                ws.active_tab = tab_id;
+            }
+            guard.sync_focus_to_workspace(workspace_id);
         }
         if let Some(tab) = guard.tabs.get_mut(&tab_id) {
             tab.active_pane = pane_id;
@@ -696,7 +922,28 @@ impl DaemonService {
                 shell_profile_id,
             } => {
                 let shell = self.resolve_shell(shell_profile_id.as_deref());
-                let resolved_cwd = cwd
+                let explicit_cwd = cwd
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty());
+                let ws_id = WorkspaceId::new();
+                let tab_id = TabId::new();
+                let pane_id = PaneId::new();
+
+                let mut guard = self.inner.lock().await;
+                let inherited_cwd = guard
+                    .active_workspace
+                    .and_then(|id| guard.build_workspace_info(id))
+                    .and_then(|w| w.cwd)
+                    .or_else(|| {
+                        guard
+                            .workspace_order
+                            .first()
+                            .copied()
+                            .and_then(|id| guard.build_workspace_info(id))
+                            .and_then(|w| w.cwd)
+                    });
+                let resolved_cwd = explicit_cwd
+                    .or(inherited_cwd)
                     .or_else(|| {
                         dirs::home_dir().map(|p| p.to_string_lossy().into_owned())
                     })
@@ -705,12 +952,10 @@ impl DaemonService {
                             .ok()
                             .map(|p| p.to_string_lossy().into_owned())
                     });
-                let ws_id = WorkspaceId::new();
-                let tab_id = TabId::new();
-                let pane_id = PaneId::new();
-
-                let mut guard = self.inner.lock().await;
-                let ws_name = name.unwrap_or_else(|| {
+                let explicit_name = name
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty());
+                let ws_name = explicit_name.unwrap_or_else(|| {
                     resolved_cwd
                         .as_deref()
                         .and_then(|p| std::path::Path::new(p).file_name())
@@ -763,6 +1008,29 @@ impl DaemonService {
                         git: None,
                     },
                 );
+                if let Some(top_id) = guard
+                    .active_top_tab
+                    .filter(|tid| guard.top_tabs.contains_key(tid))
+                {
+                    if let Some(tt) = guard.top_tabs.get_mut(&top_id) {
+                        tt.workspace_order.push(ws_id);
+                        tt.active_workspace = Some(ws_id);
+                    }
+                } else {
+                    let top_id = TabId::new();
+                    let top_title = guard.next_auto_top_tab_title();
+                    guard.top_tab_order.push(top_id);
+                    guard.top_tabs.insert(
+                        top_id,
+                        LiveTopTab {
+                            id: top_id,
+                            title: top_title,
+                            active_workspace: Some(ws_id),
+                            workspace_order: vec![ws_id],
+                        },
+                    );
+                    guard.active_top_tab = Some(top_id);
+                }
                 guard.active_workspace = Some(ws_id);
                 let ws_info = guard.build_workspace_info(ws_id).unwrap();
                 let state = guard.state_snapshot();
@@ -777,9 +1045,16 @@ impl DaemonService {
                 }
             }
             ClientRequest::RenameWorkspace { workspace_id, name } => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return ServerResponse::Error {
+                        code: "invalid_name".to_string(),
+                        message: "workspace name cannot be empty".to_string(),
+                    };
+                }
                 let mut guard = self.inner.lock().await;
                 if let Some(ws) = guard.workspaces.get_mut(&workspace_id) {
-                    ws.name = name;
+                    ws.name = trimmed.to_string();
                     let state = guard.state_snapshot();
                     guard.broadcast(ServerEvent::StateChanged(state));
                     persist_needed = true;
@@ -792,7 +1067,7 @@ impl DaemonService {
                 let found = {
                     let mut guard = self.inner.lock().await;
                     if guard.workspaces.contains_key(&workspace_id) {
-                        guard.active_workspace = Some(workspace_id);
+                        guard.sync_focus_to_workspace(workspace_id);
                         if let Some(active_pane) = guard
                             .workspaces
                             .get(&workspace_id)
@@ -818,25 +1093,30 @@ impl DaemonService {
                 ServerResponse::State(state)
             }
             ClientRequest::CloseWorkspace { workspace_id } => {
-                let mut guard = self.inner.lock().await;
-                let Some(ws) = guard.workspaces.remove(&workspace_id) else {
-                    return err_not_found("workspace");
-                };
-                guard.workspace_order.retain(|id| *id != workspace_id);
-                for tid in ws.tab_order {
-                    if let Some(tab) = guard.tabs.remove(&tid) {
-                        for pid in tab.layout.pane_ids() {
-                            if let Some(pane) = guard.panes.remove(&pid)
-                                && let Some(pty) = pane.pty
-                            {
-                                let _ = pty.kill();
+                let next_active_ws = {
+                    let mut guard = self.inner.lock().await;
+                    let Some(ws) = guard.workspaces.remove(&workspace_id) else {
+                        return err_not_found("workspace");
+                    };
+                    guard.workspace_order.retain(|id| *id != workspace_id);
+                    for tid in ws.tab_order {
+                        if let Some(tab) = guard.tabs.remove(&tid) {
+                            for pid in tab.layout.pane_ids() {
+                                if let Some(pane) = guard.panes.remove(&pid)
+                                    && let Some(pty) = pane.pty
+                                {
+                                    let _ = pty.kill();
+                                }
                             }
                         }
                     }
+                    guard.detach_workspace_from_top_tabs(workspace_id);
+                    guard.active_workspace
+                };
+                if let Some(ws_id) = next_active_ws {
+                    self.ensure_workspace_awake(ws_id).await;
                 }
-                if guard.active_workspace == Some(workspace_id) {
-                    guard.active_workspace = guard.workspace_order.first().copied();
-                }
+                let guard = self.inner.lock().await;
                 let state = guard.state_snapshot();
                 guard.broadcast(ServerEvent::StateChanged(state));
                 persist_needed = true;
@@ -849,26 +1129,61 @@ impl DaemonService {
                 shell_profile_id,
             } => {
                 let shell = self.resolve_shell(shell_profile_id.as_deref());
+                let explicit_cwd = cwd
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty());
+                let explicit_title = title
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty());
+
                 let mut guard = self.inner.lock().await;
-                if !guard.workspaces.contains_key(&workspace_id) {
+                if let Some(source_ws) = workspace_id
+                    && !guard.workspaces.contains_key(&source_ws)
+                {
                     return err_not_found("workspace");
                 }
-                let inherited_cwd = cwd.or_else(|| {
-                    guard
-                        .workspaces
-                        .get(&workspace_id)
-                        .and_then(|w| guard.tabs.get(&w.active_tab))
-                        .and_then(|t| guard.panes.get(&t.active_pane))
-                        .and_then(|p| p.terminal.cwd().map(|s| s.to_string()))
-                });
-                let tab_id = TabId::new();
+                let inherited_cwd = workspace_id
+                    .or(guard.active_workspace)
+                    .and_then(|wid| guard.build_workspace_info(wid))
+                    .and_then(|w| w.cwd)
+                    .or_else(|| {
+                        guard
+                            .workspace_order
+                            .first()
+                            .copied()
+                            .and_then(|wid| guard.build_workspace_info(wid))
+                            .and_then(|w| w.cwd)
+                    });
+                let resolved_cwd = explicit_cwd
+                    .or(inherited_cwd)
+                    .or_else(|| {
+                        dirs::home_dir().map(|p| p.to_string_lossy().into_owned())
+                    })
+                    .or_else(|| {
+                        std::env::current_dir()
+                            .ok()
+                            .map(|p| p.to_string_lossy().into_owned())
+                    });
+
+                let top_tab_id = TabId::new();
+                let ws_id = WorkspaceId::new();
+                let inner_tab_id = TabId::new();
                 let pane_id = PaneId::new();
+
+                let top_tab_title = explicit_title.unwrap_or_else(|| guard.next_auto_top_tab_title());
+                let ws_name = resolved_cwd
+                    .as_deref()
+                    .and_then(|p| std::path::Path::new(p).file_name())
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("workspace-{}", guard.workspace_order.len() + 1));
+
                 let mut term = TerminalEngine::new(pane_id, 120, 36);
-                term.set_initial_cwd(inherited_cwd);
+                term.set_initial_cwd(resolved_cwd.clone());
                 let mut pane = LivePane {
                     id: pane_id,
-                    tab_id,
-                    workspace_id,
+                    tab_id: inner_tab_id,
+                    workspace_id: ws_id,
                     title: shell.name.clone(),
                     shell,
                     lifecycle: PaneLifecycle::Dormant,
@@ -886,35 +1201,75 @@ impl DaemonService {
                 }
                 let pane_info = pane.info();
                 guard.panes.insert(pane_id, pane);
-                let tab_title = title.unwrap_or_else(|| {
-                    let count = guard.workspaces[&workspace_id].tab_order.len() + 1;
-                    format!("tab-{count}")
-                });
-                let tab = LiveTab {
-                    id: tab_id,
-                    workspace_id,
-                    title: tab_title,
+                guard.tabs.insert(
+                    inner_tab_id,
+                    LiveTab {
+                        id: inner_tab_id,
+                        workspace_id: ws_id,
+                        title: top_tab_title.clone(),
+                        active_pane: pane_id,
+                        layout: SplitTree::single(pane_id),
+                    },
+                );
+                guard.workspace_order.push(ws_id);
+                guard.workspaces.insert(
+                    ws_id,
+                    LiveWorkspace {
+                        id: ws_id,
+                        name: ws_name,
+                        active_tab: inner_tab_id,
+                        tab_order: vec![inner_tab_id],
+                        git: None,
+                    },
+                );
+                guard.top_tab_order.push(top_tab_id);
+                guard.top_tabs.insert(
+                    top_tab_id,
+                    LiveTopTab {
+                        id: top_tab_id,
+                        title: top_tab_title.clone(),
+                        active_workspace: Some(ws_id),
+                        workspace_order: vec![ws_id],
+                    },
+                );
+                guard.active_top_tab = Some(top_tab_id);
+                guard.active_workspace = Some(ws_id);
+
+                let tab_info = TabInfo {
+                    id: top_tab_id,
+                    workspace_id: ws_id,
+                    title: top_tab_title,
                     active_pane: pane_id,
                     layout: SplitTree::single(pane_id),
                 };
-                let tab_info = tab.info();
-                guard.tabs.insert(tab_id, tab);
-                if let Some(ws) = guard.workspaces.get_mut(&workspace_id) {
-                    ws.tab_order.push(tab_id);
-                    ws.active_tab = tab_id;
-                }
                 let state = guard.state_snapshot();
                 guard.broadcast(ServerEvent::StateChanged(state));
                 persist_needed = true;
+                if let Some(c) = resolved_cwd {
+                    git_probe = Some((ws_id, c));
+                }
                 ServerResponse::TabCreated {
                     tab: tab_info,
                     pane: pane_info,
                 }
             }
             ClientRequest::RenameTab { tab_id, title } => {
+                let trimmed = title.trim();
+                if trimmed.is_empty() {
+                    return ServerResponse::Error {
+                        code: "invalid_name".to_string(),
+                        message: "tab title cannot be empty".to_string(),
+                    };
+                }
                 let mut guard = self.inner.lock().await;
-                if let Some(tab) = guard.tabs.get_mut(&tab_id) {
-                    tab.title = title;
+                if let Some(top_tab) = guard.top_tabs.get_mut(&tab_id) {
+                    top_tab.title = trimmed.to_string();
+                    let state = guard.state_snapshot();
+                    guard.broadcast(ServerEvent::StateChanged(state));
+                    persist_needed = true;
+                    ServerResponse::Ack
+                } else if let Some(tab) = guard.tabs.get_mut(&tab_id) {
+                    tab.title = trimmed.to_string();
                     let state = guard.state_snapshot();
                     guard.broadcast(ServerEvent::StateChanged(state));
                     persist_needed = true;
@@ -927,58 +1282,134 @@ impl DaemonService {
                 workspace_id,
                 tab_id,
             } => {
-                let mut guard = self.inner.lock().await;
-                if let Some(ws) = guard.workspaces.get_mut(&workspace_id)
-                    && ws.tab_order.contains(&tab_id)
-                {
-                    ws.active_tab = tab_id;
-                    guard.active_workspace = Some(workspace_id);
-                    if let Some(active_pane) = guard.tabs.get(&tab_id).map(|t| t.active_pane)
-                        && let Some(p) = guard.panes.get_mut(&active_pane)
+                let target_ws_to_wake = {
+                    let mut guard = self.inner.lock().await;
+                    if guard.top_tabs.contains_key(&tab_id) {
+                        let target_ws = guard
+                            .top_tabs
+                            .get(&tab_id)
+                            .and_then(|tt| {
+                                tt.active_workspace
+                                    .filter(|wid| guard.workspaces.contains_key(wid))
+                                    .or_else(|| tt.workspace_order.first().copied())
+                            });
+                        guard.active_top_tab = Some(tab_id);
+                        guard.active_workspace = target_ws;
+                        if let Some(tt) = guard.top_tabs.get_mut(&tab_id) {
+                            tt.active_workspace = target_ws;
+                        }
+                        if let Some(ws_id) = target_ws
+                            && let Some(active_pane) = guard
+                                .workspaces
+                                .get(&ws_id)
+                                .and_then(|w| guard.tabs.get(&w.active_tab))
+                                .map(|t| t.active_pane)
+                            && let Some(p) = guard.panes.get_mut(&active_pane)
+                        {
+                            p.unread = false;
+                        }
+                        Some(target_ws)
+                    } else if let Some(ws_id) = workspace_id
+                        && let Some(ws) = guard.workspaces.get_mut(&ws_id)
+                        && ws.tab_order.contains(&tab_id)
                     {
-                        p.unread = false;
+                        ws.active_tab = tab_id;
+                        guard.sync_focus_to_workspace(ws_id);
+                        if let Some(active_pane) = guard.tabs.get(&tab_id).map(|t| t.active_pane)
+                            && let Some(p) = guard.panes.get_mut(&active_pane)
+                        {
+                            p.unread = false;
+                        }
+                        Some(Some(ws_id))
+                    } else {
+                        None
                     }
-                    drop(guard);
-                    self.ensure_workspace_awake(workspace_id).await;
-                    let guard = self.inner.lock().await;
-                    let state = guard.state_snapshot();
-                    guard.broadcast(ServerEvent::StateChanged(state.clone()));
-                    persist_needed = true;
-                    ServerResponse::State(state)
-                } else {
-                    err_not_found("tab")
-                }
-            }
-            ClientRequest::CloseTab { tab_id } => {
-                let mut guard = self.inner.lock().await;
-                let Some(tab) = guard.tabs.remove(&tab_id) else {
+                };
+                let Some(maybe_ws_id) = target_ws_to_wake else {
                     return err_not_found("tab");
                 };
-                for pid in tab.layout.pane_ids() {
-                    if let Some(pane) = guard.panes.remove(&pid)
-                        && let Some(pty) = pane.pty
-                    {
-                        let _ = pty.kill();
-                    }
+                if let Some(ws_id) = maybe_ws_id {
+                    self.ensure_workspace_awake(ws_id).await;
                 }
-                let mut empty_ws = false;
-                if let Some(ws) = guard.workspaces.get_mut(&tab.workspace_id) {
-                    ws.tab_order.retain(|id| *id != tab_id);
-                    if let Some(&first) = ws.tab_order.first() {
-                        if ws.active_tab == tab_id {
-                            ws.active_tab = first;
+                let guard = self.inner.lock().await;
+                let state = guard.state_snapshot();
+                guard.broadcast(ServerEvent::StateChanged(state.clone()));
+                persist_needed = true;
+                ServerResponse::State(state)
+            }
+            ClientRequest::CloseTab { tab_id } => {
+                let next_active_ws = {
+                    let mut guard = self.inner.lock().await;
+                    if let Some(top_tab) = guard.top_tabs.remove(&tab_id) {
+                        let old_idx = guard.top_tab_order.iter().position(|id| *id == tab_id);
+                        guard.top_tab_order.retain(|id| *id != tab_id);
+                        for ws_id in top_tab.workspace_order {
+                            guard.workspace_order.retain(|id| *id != ws_id);
+                            if let Some(ws) = guard.workspaces.remove(&ws_id) {
+                                for tid in ws.tab_order {
+                                    if let Some(tab) = guard.tabs.remove(&tid) {
+                                        for pid in tab.layout.pane_ids() {
+                                            if let Some(pane) = guard.panes.remove(&pid)
+                                                && let Some(pty) = pane.pty
+                                            {
+                                                let _ = pty.kill();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
+                        if guard.active_top_tab == Some(tab_id) {
+                            let next_top = if guard.top_tab_order.is_empty() {
+                                None
+                            } else {
+                                let pick = old_idx
+                                    .map(|i| i.saturating_sub(1).min(guard.top_tab_order.len() - 1))
+                                    .unwrap_or(0);
+                                guard.top_tab_order.get(pick).copied()
+                            };
+                            guard.active_top_tab = next_top;
+                            guard.active_workspace = next_top.and_then(|tid| {
+                                guard.top_tabs.get(&tid).and_then(|tt| {
+                                    tt.active_workspace
+                                        .or_else(|| tt.workspace_order.first().copied())
+                                })
+                            });
+                        }
+                        guard.active_workspace
+                    } else if let Some(tab) = guard.tabs.remove(&tab_id) {
+                        for pid in tab.layout.pane_ids() {
+                            if let Some(pane) = guard.panes.remove(&pid)
+                                && let Some(pty) = pane.pty
+                            {
+                                let _ = pty.kill();
+                            }
+                        }
+                        let mut empty_ws = false;
+                        if let Some(ws) = guard.workspaces.get_mut(&tab.workspace_id) {
+                            ws.tab_order.retain(|id| *id != tab_id);
+                            if let Some(&first) = ws.tab_order.first() {
+                                if ws.active_tab == tab_id {
+                                    ws.active_tab = first;
+                                }
+                            } else {
+                                empty_ws = true;
+                            }
+                        }
+                        if empty_ws {
+                            guard.workspaces.remove(&tab.workspace_id);
+                            guard.workspace_order.retain(|id| *id != tab.workspace_id);
+                            guard.detach_workspace_from_top_tabs(tab.workspace_id);
+                        }
+                        guard.active_workspace
                     } else {
-                        empty_ws = true;
+                        return err_not_found("tab");
                     }
+                };
+                if let Some(ws_id) = next_active_ws {
+                    self.ensure_workspace_awake(ws_id).await;
                 }
-                if empty_ws {
-                    guard.workspaces.remove(&tab.workspace_id);
-                    guard.workspace_order.retain(|id| *id != tab.workspace_id);
-                    if guard.active_workspace == Some(tab.workspace_id) {
-                        guard.active_workspace = guard.workspace_order.first().copied();
-                    }
-                }
+                let guard = self.inner.lock().await;
                 let state = guard.state_snapshot();
                 guard.broadcast(ServerEvent::StateChanged(state));
                 persist_needed = true;
@@ -1047,53 +1478,58 @@ impl DaemonService {
                 ServerResponse::PaneCreated { pane: pane_info }
             }
             ClientRequest::ClosePane { pane_id } => {
-                let mut guard = self.inner.lock().await;
-                let Some((ws_id, tab_id)) = guard
-                    .panes
-                    .get(&pane_id)
-                    .map(|p| (p.workspace_id, p.tab_id))
-                else {
-                    return err_not_found("pane");
+                let next_active_ws = {
+                    let mut guard = self.inner.lock().await;
+                    let Some((ws_id, tab_id)) = guard
+                        .panes
+                        .get(&pane_id)
+                        .map(|p| (p.workspace_id, p.tab_id))
+                    else {
+                        return err_not_found("pane");
+                    };
+                    if let Some(pane) = guard.panes.remove(&pane_id)
+                        && let Some(pty) = pane.pty
+                    {
+                        let _ = pty.kill();
+                    }
+                    let mut close_tab = false;
+                    if let Some(tab) = guard.tabs.get_mut(&tab_id) {
+                        match tab.layout.close(pane_id) {
+                            Ok(next_focus) => {
+                                if tab.active_pane == pane_id {
+                                    tab.active_pane = next_focus;
+                                }
+                            }
+                            Err(_) => {
+                                close_tab = true;
+                            }
+                        }
+                    }
+                    if close_tab {
+                        guard.tabs.remove(&tab_id);
+                        let mut close_ws = false;
+                        if let Some(ws) = guard.workspaces.get_mut(&ws_id) {
+                            ws.tab_order.retain(|id| *id != tab_id);
+                            if let Some(&first) = ws.tab_order.first() {
+                                if ws.active_tab == tab_id {
+                                    ws.active_tab = first;
+                                }
+                            } else {
+                                close_ws = true;
+                            }
+                        }
+                        if close_ws {
+                            guard.workspaces.remove(&ws_id);
+                            guard.workspace_order.retain(|id| *id != ws_id);
+                            guard.detach_workspace_from_top_tabs(ws_id);
+                        }
+                    }
+                    guard.active_workspace
                 };
-                if let Some(pane) = guard.panes.remove(&pane_id)
-                    && let Some(pty) = pane.pty
-                {
-                    let _ = pty.kill();
+                if let Some(ws_id) = next_active_ws {
+                    self.ensure_workspace_awake(ws_id).await;
                 }
-                let mut close_tab = false;
-                if let Some(tab) = guard.tabs.get_mut(&tab_id) {
-                    match tab.layout.close(pane_id) {
-                        Ok(next_focus) => {
-                            if tab.active_pane == pane_id {
-                                tab.active_pane = next_focus;
-                            }
-                        }
-                        Err(_) => {
-                            close_tab = true;
-                        }
-                    }
-                }
-                if close_tab {
-                    guard.tabs.remove(&tab_id);
-                    let mut close_ws = false;
-                    if let Some(ws) = guard.workspaces.get_mut(&ws_id) {
-                        ws.tab_order.retain(|id| *id != tab_id);
-                        if let Some(&first) = ws.tab_order.first() {
-                            if ws.active_tab == tab_id {
-                                ws.active_tab = first;
-                            }
-                        } else {
-                            close_ws = true;
-                        }
-                    }
-                    if close_ws {
-                        guard.workspaces.remove(&ws_id);
-                        guard.workspace_order.retain(|id| *id != ws_id);
-                        if guard.active_workspace == Some(ws_id) {
-                            guard.active_workspace = guard.workspace_order.first().copied();
-                        }
-                    }
-                }
+                let guard = self.inner.lock().await;
                 let state = guard.state_snapshot();
                 guard.broadcast(ServerEvent::StateChanged(state));
                 persist_needed = true;
@@ -1109,7 +1545,7 @@ impl DaemonService {
                     else {
                         return err_not_found("pane");
                     };
-                    guard.active_workspace = Some(ws_id);
+                    guard.sync_focus_to_workspace(ws_id);
                     if let Some(ws) = guard.workspaces.get_mut(&ws_id) {
                         ws.active_tab = tab_id;
                     }
@@ -1346,6 +1782,26 @@ impl DaemonService {
                     let state = guard.state_snapshot();
                     guard.broadcast(ServerEvent::StateChanged(state));
                 }
+                ServerResponse::Ack
+            }
+            ClientRequest::OpenEditor {
+                pane_id,
+                path,
+                line,
+            } => {
+                let trimmed = path.trim();
+                if trimmed.is_empty() {
+                    return ServerResponse::Error {
+                        code: "invalid_path".to_string(),
+                        message: "editor path cannot be empty".to_string(),
+                    };
+                }
+                let guard = self.inner.lock().await;
+                guard.broadcast(ServerEvent::OpenEditor {
+                    pane_id,
+                    path: trimmed.to_string(),
+                    line,
+                });
                 ServerResponse::Ack
             }
             ClientRequest::DaemonStatus => {

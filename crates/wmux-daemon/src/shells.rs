@@ -2,6 +2,8 @@ use std::path::PathBuf;
 use std::process::Command;
 use wmux_protocol::model::ShellProfile;
 
+const POWERSHELL_OSC7_INIT: &str = r#"if (-not $global:__wmuxPromptHooked) { $global:__wmuxPromptHooked = $true; $global:__wmuxOrigPrompt = (Get-Command prompt -ErrorAction SilentlyContinue).ScriptBlock; function global:prompt { $p = $executionContext.SessionState.Path.CurrentLocation.ProviderPath; if ($p) { [Console]::Write("$([char]27)]7;file:///$($p -replace '\\','/')$([char]7)") }; if ($global:__wmuxOrigPrompt) { & $global:__wmuxOrigPrompt } else { "PS $p> " } } }"#;
+
 /// Auto-detects installed Windows shells (PowerShell 7, Windows PowerShell, Git Bash, CMD, WSL).
 pub fn detect_shells() -> Vec<ShellProfile> {
     let mut profiles = Vec::new();
@@ -11,7 +13,12 @@ pub fn detect_shells() -> Vec<ShellProfile> {
             id: "pwsh".to_string(),
             name: "PowerShell 7".to_string(),
             program: pwsh.to_string_lossy().into_owned(),
-            args: vec!["-NoLogo".to_string()],
+            args: vec![
+                "-NoLogo".to_string(),
+                "-NoExit".to_string(),
+                "-Command".to_string(),
+                POWERSHELL_OSC7_INIT.to_string(),
+            ],
             env: Vec::new(),
         });
     }
@@ -22,7 +29,12 @@ pub fn detect_shells() -> Vec<ShellProfile> {
         id: "powershell".to_string(),
         name: "Windows PowerShell".to_string(),
         program: win_ps.to_string_lossy().into_owned(),
-        args: vec!["-NoLogo".to_string()],
+        args: vec![
+            "-NoLogo".to_string(),
+            "-NoExit".to_string(),
+            "-Command".to_string(),
+            POWERSHELL_OSC7_INIT.to_string(),
+        ],
         env: Vec::new(),
     });
 

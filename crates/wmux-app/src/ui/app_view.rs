@@ -1,10 +1,17 @@
 use crate::config::{AppAction, AppConfig, KeyOutcome, KeymapRouter};
 use crate::ui::bridge::{DaemonBridge, DaemonUpdate};
+use crate::ui::code_editor::{CodeEditorState, EditorKeyOutcome, render_code_editor_modal};
 use crate::ui::guide_modal::render_guide_modal;
 use crate::ui::key_encoding::{encode_keystroke_to_pty, to_config_keystroke};
-use crate::ui::terminal_element::{GridSelection, TerminalCanvas, TerminalMetrics};
+use crate::ui::terminal_element::{
+    CursorBlinkState, GridSelection, TerminalCanvas, TerminalMetrics, resolve_terminal_font_family,
+};
 use crate::ui::theme::Theme;
 use crate::ui::win32_window;
+use crate::ui::workspace_dialogs::{
+    DialogCommand, DialogKeyOutcome, NewWorkspaceField, WorkspaceDialogController,
+    render_workspace_dialog, resolve_default_new_workspace_cwd,
+};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, EntityInputHandler, FocusHandle,
@@ -18,10 +25,11 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use wmux_protocol::ipc::{ClientRequest, DaemonStateSnapshot};
 use wmux_protocol::layout::{SplitAxis, SplitBranch, SplitNode};
 use wmux_protocol::model::{
-    PaneId, PaneInfo, PaneLifecycle, ShellProfile, TabId, TerminalScreen, WorkspaceId,
+    PaneId, PaneInfo, PaneLifecycle, ShellProfile, TabId, TerminalScreen, TopTabInfo, WorkspaceId,
     WorkspaceInfo,
 };
 
@@ -36,6 +44,7 @@ struct ActiveSplitDrag {
 
 pub struct WmuxApp {
     config: AppConfig,
+    resolved_font_family: SharedString,
     keymap: KeymapRouter,
     bridge: DaemonBridge,
     focus_handle: FocusHandle,
@@ -52,6 +61,10 @@ pub struct WmuxApp {
     ime_preedit: Option<String>,
     active_drag: Option<ActiveSplitDrag>,
     connection_error: Option<String>,
+    started_at: Instant,
+    cursor_blink: CursorBlinkState,
+    dialogs: WorkspaceDialogController,
+    editor: Option<CodeEditorState>,
 }
 
 impl WmuxApp {
@@ -72,8 +85,12 @@ impl WmuxApp {
         )
         .expect("start IPC bridge");
 
-        cx.observe_window_activation(window, |this, window, _| {
-            this.notify_window_focus(window.is_window_active());
+        cx.observe_window_activation(window, |this, window, cx| {
+            let active = window.is_window_active();
+            this.notify_window_focus(active);
+            let now = this.elapsed_ms();
+            this.cursor_blink.set_focused(active, now);
+            cx.notify();
         })
         .detach();
 
@@ -89,14 +106,40 @@ impl WmuxApp {
         })
         .detach();
 
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let res = this.update(cx, |app, cx| {
+                    let now = app.elapsed_ms();
+                    if app.cursor_blink.advance(now) {
+                        cx.notify();
+                    }
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         let show_guide = focus_pane.is_none() && config.show_guide_on_startup;
+        let available_fonts = window.text_system().all_font_names();
+        let resolved_font_family = SharedString::from(resolve_terminal_font_family(
+            &config.font_family,
+            &available_fonts,
+        ));
 
         Self {
             config,
+            resolved_font_family,
             keymap,
             bridge,
             focus_handle,
             state: DaemonStateSnapshot {
+                active_top_tab: None,
+                top_tabs: Vec::new(),
                 active_workspace: None,
                 workspaces: Vec::new(),
                 panes: Vec::new(),
@@ -113,7 +156,160 @@ impl WmuxApp {
             ime_preedit: None,
             active_drag: None,
             connection_error: None,
+            started_at: Instant::now(),
+            cursor_blink: CursorBlinkState::new(0, 530),
+            dialogs: WorkspaceDialogController::default(),
+            editor: None,
         }
+    }
+
+    pub fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor = None;
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn editor_save(&mut self, cx: &mut Context<Self>) {
+        if let Some(ed) = &mut self.editor {
+            let _ = ed.handle_key("s", true, false, false);
+            cx.notify();
+        }
+    }
+
+    pub fn editor_open_find(&mut self, cx: &mut Context<Self>) {
+        if let Some(ed) = &mut self.editor {
+            let _ = ed.handle_key("f", true, false, false);
+            cx.notify();
+        }
+    }
+
+    pub fn editor_open_goto(&mut self, cx: &mut Context<Self>) {
+        if let Some(ed) = &mut self.editor {
+            let _ = ed.handle_key("g", true, false, false);
+            cx.notify();
+        }
+    }
+
+    pub fn editor_scroll(&mut self, delta: i32, cx: &mut Context<Self>) {
+        if let Some(ed) = &mut self.editor {
+            ed.scroll_by(delta);
+            cx.notify();
+        }
+    }
+
+    pub fn editor_click_line(&mut self, line_idx: usize, cx: &mut Context<Self>) {
+        if let Some(ed) = &mut self.editor {
+            let col = ed.lines().get(line_idx).map(|l| l.chars().count()).unwrap_or(0);
+            ed.set_cursor(line_idx, col);
+            self.reset_cursor_blink();
+            cx.notify();
+        }
+    }
+
+    pub fn close_workspace_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialogs.close();
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn submit_workspace_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.dialogs.submit() {
+            self.dispatch_dialog_command(cmd);
+        }
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn set_new_workspace_field(&mut self, field: NewWorkspaceField, cx: &mut Context<Self>) {
+        self.dialogs.set_new_workspace_field(field);
+        cx.notify();
+    }
+
+    pub fn dialog_set_cursor_in_field(
+        &mut self,
+        field: Option<NewWorkspaceField>,
+        char_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(f) = field {
+            self.dialogs.set_new_workspace_field(f);
+        }
+        self.dialogs.set_cursor(char_idx);
+        cx.notify();
+    }
+
+    pub fn dialog_select_all_in_field(
+        &mut self,
+        field: Option<NewWorkspaceField>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(f) = field {
+            self.dialogs.set_new_workspace_field(f);
+        }
+        self.dialogs.select_all();
+        cx.notify();
+    }
+
+    pub fn set_new_workspace_cwd(&mut self, cwd: String, cx: &mut Context<Self>) {
+        self.dialogs.set_new_workspace_cwd(cwd);
+        cx.notify();
+    }
+
+    fn open_new_workspace_dialog(&mut self, cx: &mut Context<Self>) {
+        let active_cwd = self.active_workspace().and_then(|w| w.cwd.as_deref());
+        let first_cwd = self
+            .visible_workspaces()
+            .first()
+            .and_then(|w| w.cwd.as_deref())
+            .or_else(|| self.state.workspaces.first().and_then(|w| w.cwd.as_deref()));
+        let default_cwd = resolve_default_new_workspace_cwd(
+            active_cwd,
+            first_cwd,
+            self.config.default_cwd.as_deref(),
+        );
+        self.ime_preedit = None;
+        self.dialogs.open_new_workspace(default_cwd);
+        cx.notify();
+    }
+
+    fn open_rename_workspace(&mut self, workspace_id: WorkspaceId, name: String, cx: &mut Context<Self>) {
+        self.ime_preedit = None;
+        self.dialogs.open_rename_workspace(workspace_id, name);
+        cx.notify();
+    }
+
+    fn open_rename_tab(&mut self, tab_id: TabId, title: String, cx: &mut Context<Self>) {
+        self.ime_preedit = None;
+        self.dialogs.open_rename_tab(tab_id, title);
+        cx.notify();
+    }
+
+    fn dispatch_dialog_command(&mut self, cmd: DialogCommand) {
+        match cmd {
+            DialogCommand::RenameWorkspace { workspace_id, name } => {
+                self.bridge
+                    .send(ClientRequest::RenameWorkspace { workspace_id, name });
+            }
+            DialogCommand::RenameTab { tab_id, title } => {
+                self.bridge.send(ClientRequest::RenameTab { tab_id, title });
+            }
+            DialogCommand::CreateWorkspace { name, cwd } => {
+                self.bridge.send(ClientRequest::CreateWorkspace {
+                    name,
+                    cwd,
+                    shell_profile_id: self.current_shell_profile_id(),
+                });
+            }
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+
+    fn reset_cursor_blink(&mut self) {
+        let now = self.elapsed_ms();
+        self.cursor_blink.reset(now);
     }
 
     pub fn close_guide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -169,6 +365,20 @@ impl WmuxApp {
             DaemonUpdate::ActivatePane(pane_id) => {
                 self.bridge.send(ClientRequest::FocusPane { pane_id });
             }
+            DaemonUpdate::OpenEditor { path, line } => {
+                match CodeEditorState::open_file(std::path::Path::new(&path), line) {
+                    Ok(ed) => {
+                        self.show_guide = false;
+                        self.dialogs.close();
+                        self.ime_preedit = None;
+                        self.editor = Some(ed);
+                        self.reset_cursor_blink();
+                    }
+                    Err(err) => {
+                        tracing::warn!("failed to open editor for {path}: {err:#}");
+                    }
+                }
+            }
             DaemonUpdate::Disconnected(msg) => {
                 self.connection_error = Some(msg);
             }
@@ -176,8 +386,32 @@ impl WmuxApp {
         cx.notify();
     }
 
+    fn active_top_tab(&self) -> Option<&TopTabInfo> {
+        if let Some(id) = self.state.active_top_tab
+            && let Some(found) = self.state.top_tabs.iter().find(|t| t.id == id)
+        {
+            return Some(found);
+        }
+        self.state.top_tabs.first()
+    }
+
+    fn visible_workspaces(&self) -> Vec<&WorkspaceInfo> {
+        if let Some(top_tab) = self.active_top_tab() {
+            top_tab
+                .workspace_ids
+                .iter()
+                .filter_map(|wid| self.state.workspaces.iter().find(|w| w.id == *wid))
+                .collect()
+        } else {
+            self.state.workspaces.iter().collect()
+        }
+    }
+
     fn active_workspace(&self) -> Option<&WorkspaceInfo> {
-        let id = self.state.active_workspace?;
+        let id = self
+            .active_top_tab()
+            .and_then(|t| t.active_workspace)
+            .or(self.state.active_workspace)?;
         self.state.workspaces.iter().find(|w| w.id == id)
     }
 
@@ -220,21 +454,42 @@ impl WmuxApp {
                 }
             }
             AppAction::NewTab => {
-                if let Some(ws) = self.active_workspace() {
-                    self.bridge.send(ClientRequest::CreateTab {
-                        workspace_id: ws.id,
-                        title: None,
-                        cwd: None,
-                        shell_profile_id: self.current_shell_profile_id(),
+                self.bridge.send(ClientRequest::CreateTab {
+                    workspace_id: self.active_workspace().map(|w| w.id),
+                    title: None,
+                    cwd: None,
+                    shell_profile_id: self.current_shell_profile_id(),
+                });
+            }
+            AppAction::NextTab => {
+                if self.state.top_tabs.len() > 1 {
+                    let current_idx = self
+                        .active_top_tab()
+                        .and_then(|active| self.state.top_tabs.iter().position(|t| t.id == active.id))
+                        .unwrap_or(0);
+                    let next = &self.state.top_tabs[(current_idx + 1) % self.state.top_tabs.len()];
+                    self.bridge.send(ClientRequest::FocusTab {
+                        workspace_id: next.active_workspace,
+                        tab_id: next.id,
+                    });
+                }
+            }
+            AppAction::PrevTab => {
+                if self.state.top_tabs.len() > 1 {
+                    let len = self.state.top_tabs.len();
+                    let current_idx = self
+                        .active_top_tab()
+                        .and_then(|active| self.state.top_tabs.iter().position(|t| t.id == active.id))
+                        .unwrap_or(0);
+                    let prev = &self.state.top_tabs[(current_idx + len - 1) % len];
+                    self.bridge.send(ClientRequest::FocusTab {
+                        workspace_id: prev.active_workspace,
+                        tab_id: prev.id,
                     });
                 }
             }
             AppAction::NewWorkspace => {
-                self.bridge.send(ClientRequest::CreateWorkspace {
-                    name: None,
-                    cwd: self.config.default_cwd.clone(),
-                    shell_profile_id: self.current_shell_profile_id(),
-                });
+                self.open_new_workspace_dialog(cx);
             }
             AppAction::ClosePane => {
                 if let Some((_, _, pane_id)) = self.active_tab_and_pane() {
@@ -265,9 +520,9 @@ impl WmuxApp {
                 }
             }
             AppAction::SelectWorkspace(idx) => {
-                if let Some(ws) = self.state.workspaces.get(idx) {
+                if let Some(ws_id) = self.visible_workspaces().get(idx).map(|w| w.id) {
                     self.bridge.send(ClientRequest::FocusWorkspace {
-                        workspace_id: ws.id,
+                        workspace_id: ws_id,
                     });
                 }
             }
@@ -354,6 +609,126 @@ impl WmuxApp {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Never swallow Windows system Alt+F4.
+        if event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.shift
+            && event.keystroke.key.eq_ignore_ascii_case("f4")
+        {
+            return;
+        }
+
+        // If Windows IME claimed this keystroke (VK_PROCESSKEY) or has an active
+        // composition / candidate list, yield without `stop_propagation()` so GPUI
+        // calls Win32 `TranslateMessage` and Backspace/Enter/Arrows edit the IME
+        // composition instead of mutating already-committed text.
+        if win32_window::is_ime_processing_key(window) {
+            return;
+        }
+
+        if self.editor.is_some() {
+            if event.keystroke.modifiers.alt
+                && !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.shift
+                && event.keystroke.key.eq_ignore_ascii_case("f4")
+            {
+                return;
+            }
+            if event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.alt
+                && event.keystroke.key.eq_ignore_ascii_case("v")
+            {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                    && let Some(ed) = &mut self.editor
+                {
+                    ed.commit_text(&text);
+                    self.reset_cursor_blink();
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
+            let outcome = self.editor.as_mut().map(|ed| {
+                ed.handle_key(
+                    &event.keystroke.key,
+                    event.keystroke.modifiers.control,
+                    event.keystroke.modifiers.alt,
+                    event.keystroke.modifiers.shift,
+                )
+            });
+            match outcome {
+                Some(EditorKeyOutcome::PassToIme) => {}
+                Some(EditorKeyOutcome::Closed) => {
+                    self.close_editor(window, cx);
+                    cx.stop_propagation();
+                }
+                Some(EditorKeyOutcome::Saved | EditorKeyOutcome::Consumed) | None => {
+                    self.reset_cursor_blink();
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }
+            return;
+        }
+
+        if self.dialogs.is_open() {
+            if event.keystroke.modifiers.alt
+                && !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.shift
+                && event.keystroke.key.eq_ignore_ascii_case("f4")
+            {
+                return;
+            }
+            if event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
+                if event.keystroke.key.eq_ignore_ascii_case("v") {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        self.dialogs.commit_text(&text);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                if event.keystroke.key.eq_ignore_ascii_case("c") {
+                    if let Some(text) = self.dialogs.selected_text_for_copy() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                if event.keystroke.key.eq_ignore_ascii_case("x") {
+                    if let Some(text) = self.dialogs.cut_selected_text() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+            match self.dialogs.handle_key(
+                &event.keystroke.key,
+                event.keystroke.modifiers.control,
+                event.keystroke.modifiers.alt,
+            ) {
+                DialogKeyOutcome::PassToIme => {}
+                DialogKeyOutcome::Consumed => {
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                DialogKeyOutcome::Cancelled => {
+                    window.focus(&self.focus_handle);
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                DialogKeyOutcome::Submit(cmd) => {
+                    self.dispatch_dialog_command(cmd);
+                    window.focus(&self.focus_handle);
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }
+            return;
+        }
+
         if self.show_guide {
             // Never swallow Windows Alt+F4 while the guide modal is visible.
             if event.keystroke.modifiers.alt
@@ -401,6 +776,7 @@ impl WmuxApp {
                     && let Some(bytes) = encode_keystroke_to_pty(&event.keystroke)
                 {
                     self.selection = None;
+                    self.reset_cursor_blink();
                     self.bridge.send(ClientRequest::SendInput {
                         pane_id,
                         data: bytes,
@@ -413,20 +789,32 @@ impl WmuxApp {
 
     fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_ws = self.active_workspace();
-        let active_tab_id = active_ws.map(|w| w.active_tab);
-        let active_ws_id = active_ws.map(|w| w.id);
+        let active_top_tab_id = self.active_top_tab().map(|t| t.id);
         let is_zoomed = active_ws
             .and_then(|w| w.tabs.iter().find(|t| t.id == w.active_tab))
             .is_some_and(|t| t.layout.zoomed_pane.is_some());
 
-        let tabs: Vec<(TabId, String, bool)> = active_ws
-            .map(|w| {
-                w.tabs
-                    .iter()
-                    .map(|t| (t.id, t.title.clone(), Some(t.id) == active_tab_id))
-                    .collect()
+        let tabs: Vec<(TabId, Option<WorkspaceId>, String, bool, bool)> = self
+            .state
+            .top_tabs
+            .iter()
+            .map(|t| {
+                let has_unread = t.workspace_ids.iter().any(|wid| {
+                    self.state
+                        .workspaces
+                        .iter()
+                        .find(|w| w.id == *wid)
+                        .is_some_and(|w| w.unread_count > 0)
+                });
+                (
+                    t.id,
+                    t.active_workspace,
+                    t.title.clone(),
+                    Some(t.id) == active_top_tab_id,
+                    has_unread,
+                )
             })
-            .unwrap_or_default();
+            .collect();
 
         let prefix_armed = self.keymap.is_prefix_armed();
 
@@ -453,6 +841,8 @@ impl WmuxApp {
                     .child(
                         div()
                             .id("btn-toggle-sidebar")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px(px(7.0))
                             .py(px(3.0))
                             .rounded(px(5.0))
@@ -470,60 +860,110 @@ impl WmuxApp {
                                 this.perform_action(AppAction::ToggleSidebar, cx);
                             })),
                     )
-                    .children(tabs.into_iter().map(|(tab_id, title, is_active)| {
-                        let ws_id = active_ws_id;
-                        div()
-                            .id(SharedString::from(format!("tab-{tab_id}")))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .cursor_pointer()
-                            .bg(if is_active {
-                                Theme::bg_card_active()
-                            } else {
-                                Theme::bg_titlebar()
-                            })
-                            .border_1()
-                            .border_color(if is_active {
-                                Theme::border_subtle()
-                            } else {
-                                Theme::bg_titlebar()
-                            })
-                            .text_xs()
-                            .text_color(if is_active {
-                                Theme::text_primary()
-                            } else {
-                                Theme::text_secondary()
-                            })
-                            .child(title)
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                if let Some(workspace_id) = ws_id {
+                    .children(tabs.into_iter().map(
+                        |(tab_id, tab_active_ws, title, is_active, has_unread)| {
+                            let title_for_dbl = title.clone();
+                            let title_for_btn = title.clone();
+                            div()
+                                .id(SharedString::from(format!("tab-{tab_id}")))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .bg(if is_active {
+                                    Theme::bg_card_active()
+                                } else {
+                                    Theme::bg_titlebar()
+                                })
+                                .hover(|s| {
+                                    if is_active {
+                                        s.bg(Theme::bg_card_active())
+                                    } else {
+                                        s.bg(Theme::bg_card_hover())
+                                    }
+                                })
+                                .border_1()
+                                .border_color(if is_active {
+                                    Theme::border_focus()
+                                } else {
+                                    Theme::bg_titlebar()
+                                })
+                                .text_xs()
+                                .when(is_active, |el| el.font_weight(gpui::FontWeight::MEDIUM))
+                                .text_color(if is_active {
+                                    Theme::text_primary()
+                                } else {
+                                    Theme::text_secondary()
+                                })
+                                .when(!is_active && has_unread, |el| {
+                                    el.child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded(px(3.0))
+                                            .bg(Theme::accent_blue()),
+                                    )
+                                })
+                                .child(title)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        if ev.click_count >= 2 {
+                                            this.open_rename_tab(tab_id, title_for_dbl.clone(), cx);
+                                            cx.stop_propagation();
+                                        }
+                                    }),
+                                )
+                                .on_click(cx.listener(move |this, _, window, _| {
                                     this.bridge.send(ClientRequest::FocusTab {
-                                        workspace_id,
+                                        workspace_id: tab_active_ws,
                                         tab_id,
                                     });
-                                }
-                            }))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("tab-close-{tab_id}")))
-                                    .px(px(3.0))
-                                    .text_color(Theme::text_muted())
-                                    .hover(|s| s.text_color(Theme::status_error()))
-                                    .child("×")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.bridge.send(ClientRequest::CloseTab { tab_id });
-                                    })),
-                            )
-                    }))
+                                    window.focus(&this.focus_handle);
+                                }))
+                                .when(is_active, |el| {
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(format!("tab-rename-{tab_id}")))
+                                            .px(px(2.0))
+                                            .text_color(Theme::text_muted())
+                                            .hover(|s| s.text_color(Theme::accent_blue()))
+                                            .child("✎")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_rename_tab(
+                                                    tab_id,
+                                                    title_for_btn.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("tab-close-{tab_id}")))
+                                        .px(px(3.0))
+                                        .text_color(Theme::text_muted())
+                                        .hover(|s| s.text_color(Theme::status_error()))
+                                        .child("×")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.bridge.send(ClientRequest::CloseTab { tab_id });
+                                        })),
+                                )
+                        },
+                    ))
                     .child(
                         div()
                             .id("btn-new-tab")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px(px(7.0))
                             .py(px(3.0))
                             .rounded(px(5.0))
@@ -532,8 +972,9 @@ impl WmuxApp {
                             .text_color(Theme::text_secondary())
                             .hover(|s| s.bg(Theme::bg_card_hover()).text_color(Theme::text_primary()))
                             .child("+ Tab")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.perform_action(AppAction::NewTab, cx);
+                                window.focus(&this.focus_handle);
                             })),
                     )
                     .when(is_zoomed, |el| {
@@ -742,7 +1183,8 @@ impl WmuxApp {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_ws_id = self.state.active_workspace;
+        let active_ws_id = self.active_workspace().map(|w| w.id);
+        let visible_workspaces = self.visible_workspaces();
         let running_panes = self
             .state
             .panes
@@ -803,16 +1245,12 @@ impl WmuxApp {
                                     })),
                             ),
                     )
-                    .children(self.state.workspaces.iter().enumerate().map(|(idx, ws)| {
+                    .children(visible_workspaces.into_iter().enumerate().map(|(idx, ws)| {
                         let ws_id = ws.id;
+                        let ws_name_for_dbl = ws.name.clone();
+                        let ws_name_for_btn = ws.name.clone();
                         let is_active = Some(ws_id) == active_ws_id;
-                        let short_cwd = ws
-                            .cwd
-                            .as_deref()
-                            .and_then(|p| std::path::Path::new(p).file_name())
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("~")
-                            .to_string();
+                        let short_cwd = format_compact_cwd(ws.cwd.as_deref());
                         let git_text = ws.git.as_ref().map(|g| {
                             if g.dirty {
                                 format!("{}*", g.branch)
@@ -847,6 +1285,19 @@ impl WmuxApp {
                             .flex()
                             .flex_col()
                             .gap(px(4.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    if ev.click_count >= 2 {
+                                        this.open_rename_workspace(
+                                            ws_id,
+                                            ws_name_for_dbl.clone(),
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    }
+                                }),
+                            )
                             .on_click(cx.listener(move |this, _, _, _| {
                                 this.bridge
                                     .send(ClientRequest::FocusWorkspace { workspace_id: ws_id });
@@ -900,6 +1351,26 @@ impl WmuxApp {
                                                         .child(format!("Alt+{}", idx + 1)),
                                                 )
                                             })
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "ws-rename-{ws_id}"
+                                                    )))
+                                                    .text_xs()
+                                                    .text_color(Theme::text_muted())
+                                                    .hover(|s| s.text_color(Theme::accent_blue()))
+                                                    .child("✎")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.open_rename_workspace(
+                                                                ws_id,
+                                                                ws_name_for_btn.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
                                             .child(
                                                 div()
                                                     .id(SharedString::from(format!(
@@ -1177,10 +1648,11 @@ impl WmuxApp {
         let canvas = TerminalCanvas::new(
             pane_id,
             screen,
-            SharedString::from(self.config.font_family.clone()),
+            self.resolved_font_family.clone(),
             px(self.config.font_size),
             self.config.line_height,
             is_active,
+            self.cursor_blink.is_visible(),
             self.selection,
             if is_active {
                 self.ime_preedit.clone()
@@ -1286,13 +1758,15 @@ impl WmuxApp {
                 div()
                     .id(SharedString::from(format!("pane-body-{pane_id}")))
                     .flex_1()
-                    .size_full()
+                    .min_h_0()
+                    .w_full()
                     .overflow_hidden()
                     .cursor(CursorStyle::IBeam)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                             window.focus(&this.focus_handle);
+                            this.reset_cursor_blink();
                             this.bridge.send(ClientRequest::FocusPane { pane_id });
                             if let Some(cell) = this.point_to_cell(pane_id, ev.position) {
                                 this.selecting_pane = Some(pane_id);
@@ -1311,6 +1785,7 @@ impl WmuxApp {
                         MouseButton::Right,
                         cx.listener(move |this, _, window, cx| {
                             window.focus(&this.focus_handle);
+                            this.reset_cursor_blink();
                             this.bridge.send(ClientRequest::FocusPane { pane_id });
                             this.paste_from_clipboard(cx);
                         }),
@@ -1338,6 +1813,18 @@ impl Focusable for WmuxApp {
     }
 }
 
+impl WmuxApp {
+    fn active_ime_preedit(&self) -> Option<&str> {
+        if let Some(ed) = &self.editor {
+            ed.ime_preedit()
+        } else if self.dialogs.is_open() {
+            self.dialogs.ime_preedit()
+        } else {
+            self.ime_preedit.as_deref()
+        }
+    }
+}
+
 impl EntityInputHandler for WmuxApp {
     fn text_for_range(
         &mut self,
@@ -1346,7 +1833,7 @@ impl EntityInputHandler for WmuxApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        self.ime_preedit.clone()
+        self.active_ime_preedit().map(ToString::to_string)
     }
 
     fn selected_text_range(
@@ -1356,8 +1843,7 @@ impl EntityInputHandler for WmuxApp {
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
         let len = self
-            .ime_preedit
-            .as_deref()
+            .active_ime_preedit()
             .map(|s| s.encode_utf16().count())
             .unwrap_or(0);
         Some(UTF16Selection {
@@ -1371,14 +1857,20 @@ impl EntityInputHandler for WmuxApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        self.ime_preedit.as_deref().and_then(|s| {
+        self.active_ime_preedit().and_then(|s| {
             let len = s.encode_utf16().count();
             if len > 0 { Some(0..len) } else { None }
         })
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.ime_preedit = None;
+        if let Some(ed) = &mut self.editor {
+            ed.set_ime_preedit(None);
+        } else if self.dialogs.is_open() {
+            self.dialogs.set_ime_preedit(None);
+        } else {
+            self.ime_preedit = None;
+        }
         cx.notify();
     }
 
@@ -1389,6 +1881,17 @@ impl EntityInputHandler for WmuxApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(ed) = &mut self.editor {
+            ed.commit_text(text);
+            self.reset_cursor_blink();
+            cx.notify();
+            return;
+        }
+        if self.dialogs.is_open() {
+            self.dialogs.commit_text(text);
+            cx.notify();
+            return;
+        }
         self.ime_preedit = None;
         if self.show_guide {
             cx.notify();
@@ -1397,6 +1900,8 @@ impl EntityInputHandler for WmuxApp {
         if !text.is_empty()
             && let Some((_, _, pane_id)) = self.active_tab_and_pane()
         {
+            self.selection = None;
+            self.reset_cursor_blink();
             self.bridge.send(ClientRequest::SendInput {
                 pane_id,
                 data: text.as_bytes().to_vec(),
@@ -1413,11 +1918,31 @@ impl EntityInputHandler for WmuxApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(ed) = &mut self.editor {
+            ed.set_ime_preedit(if new_text.is_empty() {
+                None
+            } else {
+                Some(new_text.to_string())
+            });
+            self.reset_cursor_blink();
+            cx.notify();
+            return;
+        }
+        if self.dialogs.is_open() {
+            self.dialogs.set_ime_preedit(if new_text.is_empty() {
+                None
+            } else {
+                Some(new_text.to_string())
+            });
+            cx.notify();
+            return;
+        }
         if self.show_guide {
             self.ime_preedit = None;
             cx.notify();
             return;
         }
+        self.reset_cursor_blink();
         self.ime_preedit = if new_text.is_empty() {
             None
         } else {
@@ -1549,10 +2074,49 @@ impl Render for WmuxApp {
                     .flex_row()
                     .overflow_hidden()
                     .when(self.sidebar_visible, |el| el.child(self.render_sidebar(cx)))
-                    .child(div().flex_1().size_full().overflow_hidden().child(main_viewport))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(main_viewport),
+                    )
                     .when(self.show_guide, |el| {
                         el.child(render_guide_modal(&self.config, cx))
+                    })
+                    .when(self.dialogs.is_open(), |el| {
+                        let first_cwd = self
+                            .visible_workspaces()
+                            .first()
+                            .and_then(|w| w.cwd.clone())
+                            .or_else(|| self.state.workspaces.first().and_then(|w| w.cwd.clone()));
+                        el.child(render_workspace_dialog(&self.dialogs, first_cwd, cx))
+                    })
+                    .when_some(self.editor.as_ref(), |el, ed| {
+                        el.child(render_code_editor_modal(
+                            ed,
+                            &self.resolved_font_family,
+                            self.cursor_blink.is_visible(),
+                            cx,
+                        ))
                     }),
             )
     }
+}
+
+fn format_compact_cwd(cwd: Option<&str>) -> String {
+    let Some(raw) = cwd else {
+        return "~".to_string();
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "~".to_string();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 26 {
+        return trimmed.to_string();
+    }
+    let tail: String = chars[chars.len() - 24..].iter().collect();
+    format!("…{tail}")
 }

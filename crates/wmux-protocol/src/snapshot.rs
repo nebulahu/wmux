@@ -30,6 +30,14 @@ pub struct TabSnapshot {
     pub panes: Vec<PaneSnapshot>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopTabSnapshot {
+    pub id: TabId,
+    pub title: String,
+    pub active_workspace: Option<WorkspaceId>,
+    pub workspace_ids: Vec<WorkspaceId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceRecordSnapshot {
     pub id: WorkspaceId,
@@ -41,6 +49,10 @@ pub struct WorkspaceRecordSnapshot {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceSnapshot {
     pub schema_version: u32,
+    #[serde(default)]
+    pub active_top_tab: Option<TabId>,
+    #[serde(default)]
+    pub top_tabs: Vec<TopTabSnapshot>,
     pub active_workspace: Option<WorkspaceId>,
     pub workspaces: Vec<WorkspaceRecordSnapshot>,
 }

@@ -394,3 +394,399 @@ async fn create_workspace_defaults_cwd_to_user_home_directory() {
         other => panic!("unexpected response: {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn new_workspace_inherits_existing_cwd_or_uses_explicit_path_and_renames_persist() {
+    let dir = TempDir::new().unwrap();
+    let pty = FakePtyBackend::default();
+    let notifier = RecordingNotifier::default();
+    let daemon = make_service(&dir, pty.clone(), notifier);
+
+    let (gui, _) = daemon.register_client(ClientKind::Gui, true).await;
+
+    // 1. First workspace with explicit path.
+    let (ws1_id, tab1_id) = match daemon
+        .handle_request(
+            gui,
+            ClientRequest::CreateWorkspace {
+                name: None,
+                cwd: Some("E:\\projects\\backend".to_string()),
+                shell_profile_id: None,
+            },
+        )
+        .await
+    {
+        ServerResponse::WorkspaceCreated { workspace, .. } => {
+            assert_eq!(workspace.name, "backend");
+            assert_eq!(workspace.cwd.as_deref(), Some("E:\\projects\\backend"));
+            (workspace.id, workspace.active_tab)
+        }
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    // 2. Second workspace with cwd=None inherits existing workspace's directory.
+    match daemon
+        .handle_request(
+            gui,
+            ClientRequest::CreateWorkspace {
+                name: None,
+                cwd: None,
+                shell_profile_id: None,
+            },
+        )
+        .await
+    {
+        ServerResponse::WorkspaceCreated { workspace, pane } => {
+            assert_eq!(workspace.cwd.as_deref(), Some("E:\\projects\\backend"));
+            assert_eq!(pane.cwd.as_deref(), Some("E:\\projects\\backend"));
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // 3. Blank rename is rejected; trimmed valid rename updates workspace & tab and persists.
+    let blank_ws = daemon
+        .handle_request(
+            gui,
+            ClientRequest::RenameWorkspace {
+                workspace_id: ws1_id,
+                name: "   ".to_string(),
+            },
+        )
+        .await;
+    assert!(matches!(blank_ws, ServerResponse::Error { .. }));
+
+    let blank_tab = daemon
+        .handle_request(
+            gui,
+            ClientRequest::RenameTab {
+                tab_id: tab1_id,
+                title: "  ".to_string(),
+            },
+        )
+        .await;
+    assert!(matches!(blank_tab, ServerResponse::Error { .. }));
+
+    assert_eq!(
+        daemon
+            .handle_request(
+                gui,
+                ClientRequest::RenameWorkspace {
+                    workspace_id: ws1_id,
+                    name: "  API 服务  ".to_string(),
+                },
+            )
+            .await,
+        ServerResponse::Ack
+    );
+    assert_eq!(
+        daemon
+            .handle_request(
+                gui,
+                ClientRequest::RenameTab {
+                    tab_id: tab1_id,
+                    title: "  开发终端  ".to_string(),
+                },
+            )
+            .await,
+        ServerResponse::Ack
+    );
+
+    // Verify snapshot reload preserves renamed workspace and tab.
+    let daemon2 = make_service(&dir, FakePtyBackend::default(), RecordingNotifier::default());
+    daemon2.restore_snapshot_if_present().await.unwrap();
+    let (gui2, _) = daemon2.register_client(ClientKind::Gui, false).await;
+    let state = match daemon2.handle_request(gui2, ClientRequest::GetState).await {
+        ServerResponse::State(s) => s,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let ws1 = state.workspaces.iter().find(|w| w.id == ws1_id).unwrap();
+    assert_eq!(ws1.name, "API 服务");
+    assert_eq!(ws1.tabs[0].title, "开发终端");
+}
+
+#[tokio::test]
+async fn open_editor_request_broadcasts_event_to_gui_and_shims_create_vi_and_vim() {
+    let dir = TempDir::new().unwrap();
+    let pty = FakePtyBackend::default();
+    let notifier = RecordingNotifier::default();
+    let daemon = make_service(&dir, pty, notifier);
+
+    let (gui, mut gui_rx) = daemon.register_client(ClientKind::Gui, true).await;
+    let mut rx = gui_rx.take().unwrap();
+    let (cli, _) = daemon.register_client(ClientKind::Cli, false).await;
+
+    let resp = daemon
+        .handle_request(
+            cli,
+            ClientRequest::OpenEditor {
+                pane_id: None,
+                path: r"E:\repo\src\main.rs".to_string(),
+                line: Some(25),
+            },
+        )
+        .await;
+    assert_eq!(resp, ServerResponse::Ack);
+
+    let ev = tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ev,
+        wmux_protocol::ipc::ServerEvent::OpenEditor {
+            pane_id: None,
+            path: r"E:\repo\src\main.rs".to_string(),
+            line: Some(25),
+        }
+    );
+
+    let shim_dir = dir.path().join("shims");
+    wmux_daemon::pty::ensure_editor_shims_at(&shim_dir, std::path::Path::new(r"C:\wmux\wmux.exe"))
+        .unwrap();
+    let vi_cmd = std::fs::read_to_string(shim_dir.join("vi.cmd")).unwrap();
+    let vim_cmd = std::fs::read_to_string(shim_dir.join("vim.cmd")).unwrap();
+    assert!(vi_cmd.contains(r"C:\wmux\wmux.exe"));
+    assert!(vi_cmd.contains("edit"));
+    assert!(vim_cmd.contains("edit"));
+    assert!(shim_dir.join("vi").exists());
+    assert!(shim_dir.join("vim").exists());
+    let _ = gui;
+}
+
+#[tokio::test]
+async fn independent_top_level_tabs_create_new_workspace_isolate_sidebars_switch_and_persist() {
+    let dir = TempDir::new().unwrap();
+    let pty = FakePtyBackend::default();
+    let notifier = RecordingNotifier::default();
+    let daemon = make_service(&dir, pty.clone(), notifier);
+
+    let (gui, _) = daemon.register_client(ClientKind::Gui, true).await;
+
+    // 1. First workspace automatically initializes the "main" top-level tab.
+    let ws1 = match daemon
+        .handle_request(
+            gui,
+            ClientRequest::CreateWorkspace {
+                name: Some("api".to_string()),
+                cwd: Some("E:\\proj\\api".to_string()),
+                shell_profile_id: None,
+            },
+        )
+        .await
+    {
+        ServerResponse::WorkspaceCreated { workspace, .. } => workspace.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    // 2. Adding a workspace while on "main" attaches it to "main".
+    let ws2 = match daemon
+        .handle_request(
+            gui,
+            ClientRequest::CreateWorkspace {
+                name: Some("worker".to_string()),
+                cwd: Some("E:\\proj\\worker".to_string()),
+                shell_profile_id: None,
+            },
+        )
+        .await
+    {
+        ServerResponse::WorkspaceCreated { workspace, .. } => workspace.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    let state1 = match daemon.handle_request(gui, ClientRequest::GetState).await {
+        ServerResponse::State(s) => s,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(state1.top_tabs.len(), 1);
+    let main_tab_id = state1.top_tabs[0].id;
+    assert_eq!(state1.top_tabs[0].title, "main");
+    assert_eq!(state1.active_top_tab, Some(main_tab_id));
+    assert_eq!(state1.top_tabs[0].workspace_ids, vec![ws1, ws2]);
+    assert_eq!(state1.top_tabs[0].active_workspace, Some(ws2));
+
+    // 3. Adding a new top-level tab creates a brand-new workspace and switches to both.
+    let (tab2_id, ws3) = match daemon
+        .handle_request(
+            gui,
+            ClientRequest::CreateTab {
+                workspace_id: Some(ws2),
+                title: None,
+                cwd: Some("E:\\proj\\web".to_string()),
+                shell_profile_id: None,
+            },
+        )
+        .await
+    {
+        ServerResponse::TabCreated { tab, pane } => {
+            assert_eq!(tab.title, "tab-2");
+            assert_eq!(tab.workspace_id, pane.workspace_id);
+            (tab.id, tab.workspace_id)
+        }
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_ne!(ws3, ws1);
+    assert_ne!(ws3, ws2);
+
+    let state2 = match daemon.handle_request(gui, ClientRequest::GetState).await {
+        ServerResponse::State(s) => s,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(state2.top_tabs.len(), 2);
+    assert_eq!(state2.active_top_tab, Some(tab2_id));
+    assert_eq!(state2.active_workspace, Some(ws3));
+    assert_eq!(state2.top_tabs[0].workspace_ids, vec![ws1, ws2]);
+    assert_eq!(state2.top_tabs[1].workspace_ids, vec![ws3]);
+    assert_eq!(state2.top_tabs[1].active_workspace, Some(ws3));
+
+    // 4. Adding a workspace while on tab-2 isolates it inside tab-2, not main.
+    let ws4 = match daemon
+        .handle_request(
+            gui,
+            ClientRequest::CreateWorkspace {
+                name: Some("docs".to_string()),
+                cwd: Some("E:\\proj\\docs".to_string()),
+                shell_profile_id: None,
+            },
+        )
+        .await
+    {
+        ServerResponse::WorkspaceCreated { workspace, .. } => workspace.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let state3 = match daemon.handle_request(gui, ClientRequest::GetState).await {
+        ServerResponse::State(s) => s,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(state3.top_tabs[0].workspace_ids, vec![ws1, ws2]);
+    assert_eq!(state3.top_tabs[1].workspace_ids, vec![ws3, ws4]);
+    assert_eq!(state3.top_tabs[1].active_workspace, Some(ws4));
+
+    // 5. Switching back to main restores main's active workspace (ws2); switching to tab-2 restores ws4.
+    let state_main = match daemon
+        .handle_request(
+            gui,
+            ClientRequest::FocusTab {
+                workspace_id: None,
+                tab_id: main_tab_id,
+            },
+        )
+        .await
+    {
+        ServerResponse::State(s) => s,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(state_main.active_top_tab, Some(main_tab_id));
+    assert_eq!(state_main.active_workspace, Some(ws2));
+
+    let state_tab2 = match daemon
+        .handle_request(
+            gui,
+            ClientRequest::FocusTab {
+                workspace_id: None,
+                tab_id: tab2_id,
+            },
+        )
+        .await
+    {
+        ServerResponse::State(s) => s,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(state_tab2.active_top_tab, Some(tab2_id));
+    assert_eq!(state_tab2.active_workspace, Some(ws4));
+
+    // 6. Rename top-level tab and verify snapshot round-trip preserves both tabs and isolation.
+    assert_eq!(
+        daemon
+            .handle_request(
+                gui,
+                ClientRequest::RenameTab {
+                    tab_id: tab2_id,
+                    title: "Frontend".to_string(),
+                },
+            )
+            .await,
+        ServerResponse::Ack
+    );
+
+    let daemon2 = make_service(&dir, FakePtyBackend::default(), RecordingNotifier::default());
+    daemon2.restore_snapshot_if_present().await.unwrap();
+    let (gui2, _) = daemon2.register_client(ClientKind::Gui, false).await;
+    let restored = match daemon2.handle_request(gui2, ClientRequest::GetState).await {
+        ServerResponse::State(s) => s,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(restored.top_tabs.len(), 2);
+    assert_eq!(restored.top_tabs[0].title, "main");
+    assert_eq!(restored.top_tabs[0].workspace_ids, vec![ws1, ws2]);
+    assert_eq!(restored.top_tabs[1].title, "Frontend");
+    assert_eq!(restored.top_tabs[1].workspace_ids, vec![ws3, ws4]);
+    assert_eq!(restored.active_top_tab, Some(tab2_id));
+    assert_eq!(restored.active_workspace, Some(ws4));
+
+    // 7. Closing tab-2 removes all its workspaces and falls back cleanly to main (ws2).
+    assert_eq!(
+        daemon
+            .handle_request(gui, ClientRequest::CloseTab { tab_id: tab2_id })
+            .await,
+        ServerResponse::Ack
+    );
+    let after_close = match daemon.handle_request(gui, ClientRequest::GetState).await {
+        ServerResponse::State(s) => s,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(after_close.top_tabs.len(), 1);
+    assert_eq!(after_close.active_top_tab, Some(main_tab_id));
+    assert_eq!(after_close.active_workspace, Some(ws2));
+    assert_eq!(after_close.workspaces.len(), 2);
+}
+
+#[tokio::test]
+async fn migrates_legacy_v1_snapshot_without_top_tabs_into_main_tab() {
+    let dir = TempDir::new().unwrap();
+    let ws_id = wmux_protocol::model::WorkspaceId::new();
+    let tab_id = wmux_protocol::model::TabId::new();
+    let pane_id = PaneId::new();
+    let legacy_json = serde_json::json!({
+        "schema_version": 1,
+        "active_workspace": ws_id,
+        "workspaces": [{
+            "id": ws_id,
+            "name": "legacy",
+            "active_tab": tab_id,
+            "tabs": [{
+                "id": tab_id,
+                "title": "main",
+                "active_pane": pane_id,
+                "layout": {
+                    "root": { "kind": "leaf", "pane_id": pane_id },
+                    "zoomed_pane": null
+                },
+                "panes": [{
+                    "id": pane_id,
+                    "title": "PowerShell",
+                    "cwd": "E:\\legacy",
+                    "shell": ShellProfile::default_windows()
+                }]
+            }]
+        }]
+    });
+    std::fs::write(
+        dir.path().join("snapshot.json"),
+        serde_json::to_string_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+
+    let daemon = make_service(&dir, FakePtyBackend::default(), RecordingNotifier::default());
+    assert!(daemon.restore_snapshot_if_present().await.unwrap());
+    let (gui, _) = daemon.register_client(ClientKind::Gui, false).await;
+    let state = match daemon.handle_request(gui, ClientRequest::GetState).await {
+        ServerResponse::State(s) => s,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(state.top_tabs.len(), 1);
+    assert_eq!(state.top_tabs[0].title, "main");
+    assert_eq!(state.top_tabs[0].workspace_ids, vec![ws_id]);
+    assert_eq!(state.active_top_tab, Some(state.top_tabs[0].id));
+    assert_eq!(state.active_workspace, Some(ws_id));
+}

@@ -51,7 +51,8 @@ pub fn encode_keystroke_to_pty(ks: &GpuiKeystroke) -> Option<Vec<u8>> {
         "backspace" => Some(b"\x7f"),
         "tab" => Some(if shift { b"\x1b[Z" } else { b"\t" }),
         "escape" => Some(b"\x1b"),
-        "space" => Some(if ctrl { b"\x00" } else { b" " }),
+        "space" if ctrl => Some(b"\x00"),
+        "space" if alt => Some(b"\x1b "),
         "up" | "arrowup" => Some(b"\x1b[A"),
         "down" | "arrowdown" => Some(b"\x1b[B"),
         "right" | "arrowright" => Some(b"\x1b[C"),
@@ -97,18 +98,25 @@ pub fn encode_keystroke_to_pty(ks: &GpuiKeystroke) -> Option<Vec<u8>> {
         }
     }
 
-    // Printable character (let EntityInputHandler handle IME composition if key_char is None).
-    if let Some(ch) = ks.key_char.as_deref()
-        && !ch.is_empty()
-        && !ctrl
-    {
-        if alt {
+    // Alt+<printable> sends ESC-prefixed bytes directly.
+    // Plain printable keys (no Ctrl/Alt/Meta) return `None` so GPUI calls Win32
+    // `TranslateMessage`, allowing Windows IME composition (`WM_IME_COMPOSITION`)
+    // and normal text input (`WM_CHAR`) to flow through `EntityInputHandler`.
+    if alt && !ctrl {
+        if let Some(ch) = ks.key_char.as_deref()
+            && !ch.is_empty()
+        {
             let mut out = Vec::with_capacity(1 + ch.len());
             out.push(0x1b);
             out.extend_from_slice(ch.as_bytes());
             return Some(out);
         }
-        return Some(ch.as_bytes().to_vec());
+        if ks.key.len() == 1 {
+            let mut out = Vec::with_capacity(2);
+            out.push(0x1b);
+            out.extend_from_slice(ks.key.as_bytes());
+            return Some(out);
+        }
     }
 
     None

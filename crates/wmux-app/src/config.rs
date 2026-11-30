@@ -109,6 +109,8 @@ pub enum AppAction {
     SplitRight,
     SplitDown,
     NewTab,
+    NextTab,
+    PrevTab,
     NewWorkspace,
     ClosePane,
     ToggleZoom,
@@ -295,10 +297,12 @@ pub struct KeymapRouter {
 impl KeymapRouter {
     pub fn new(config: &AppConfig) -> Self {
         let mut direct = HashMap::new();
-        let defaults: [(&str, &str, AppAction); 14] = [
+        let defaults: [(&str, &str, AppAction); 16] = [
             ("split_right", "ctrl+shift+d", AppAction::SplitRight),
             ("split_down", "ctrl+shift+e", AppAction::SplitDown),
             ("new_tab", "ctrl+shift+t", AppAction::NewTab),
+            ("next_tab", "ctrl+tab", AppAction::NextTab),
+            ("prev_tab", "ctrl+shift+tab", AppAction::PrevTab),
             ("new_workspace", "ctrl+shift+n", AppAction::NewWorkspace),
             ("close_pane", "ctrl+shift+w", AppAction::ClosePane),
             ("toggle_zoom", "ctrl+shift+z", AppAction::ToggleZoom),

@@ -48,8 +48,6 @@ New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
 Copy-Item $wmuxExe $stageDir
 Copy-Item $wmuxdExe $stageDir
-Copy-Item (Join-Path $repoRoot "README.md") $stageDir
-Copy-Item (Join-Path $repoRoot "docs\PRD.md") $stageDir
 
 Write-Host "[4/4] Creating zip archive..." -ForegroundColor Cyan
 Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath

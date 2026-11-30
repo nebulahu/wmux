@@ -4,8 +4,8 @@ use wmux_protocol::ipc::{
 use wmux_protocol::layout::{SplitAxis, SplitTree};
 use wmux_protocol::model::{AgentStatus, PaneId, ShellProfile, TabId, WorkspaceId};
 use wmux_protocol::snapshot::{
-    PaneSnapshot, SNAPSHOT_SCHEMA_VERSION, SnapshotError, TabSnapshot, WorkspaceRecordSnapshot,
-    WorkspaceSnapshot,
+    PaneSnapshot, SNAPSHOT_SCHEMA_VERSION, SnapshotError, TabSnapshot, TopTabSnapshot,
+    WorkspaceRecordSnapshot, WorkspaceSnapshot,
 };
 
 #[test]
@@ -78,8 +78,16 @@ fn snapshot_round_trips_and_rejects_incompatible_schema_version() {
     let mut layout = SplitTree::single(p1);
     layout.split(p1, SplitAxis::Horizontal, p2).unwrap();
 
+    let top_tab_id = TabId::new();
     let snapshot = WorkspaceSnapshot {
         schema_version: SNAPSHOT_SCHEMA_VERSION,
+        active_top_tab: Some(top_tab_id),
+        top_tabs: vec![TopTabSnapshot {
+            id: top_tab_id,
+            title: "main".to_string(),
+            active_workspace: Some(ws_id),
+            workspace_ids: vec![ws_id],
+        }],
         active_workspace: Some(ws_id),
         workspaces: vec![WorkspaceRecordSnapshot {
             id: ws_id,

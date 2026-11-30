@@ -186,7 +186,12 @@ pub fn render_guide_modal(config: &AppConfig, cx: &mut Context<WmuxApp>) -> impl
             secondary: Some("Prefix 方向键"),
         },
         ShortcutRow {
-            label: "切换 Workspace",
+            label: "切换顶部 Tab",
+            keys: config.shortcut_label("next_tab", "ctrl+tab"),
+            secondary: Some("Ctrl+Shift+Tab 反向"),
+        },
+        ShortcutRow {
+            label: "切换当前 Tab 内 Workspace",
             keys: "Alt+1..9".to_string(),
             secondary: Some("Prefix 1..9"),
         },
