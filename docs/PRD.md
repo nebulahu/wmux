@@ -43,9 +43,9 @@
 ### FR-1：独立 Daemon 与无损重连
 - **描述**：`wmuxd.exe` 在首次启动 `wmux`（GUI 或 CLI）时若未运行则自动拉起，常驻后台并通过 `\\.\pipe\wmux-<user>` 提供服务。
 - **服务端终端状态机**：每个活跃 Pane 在 Daemon 内部维护完整的 `alacritty_terminal` 网格、属性、光标与滚动历史（默认 10,000 行）。
-- **关闭与重连**：
-  - 点击 GUI 关闭按钮时，**彻底退出 `wmux.exe` GUI 进程**（0 显存占用），`wmuxd.exe` 与所有子 Shell 继续运行。
-  - 重新打开 `wmux.exe` 时自动重连 Daemon，无损恢复所有 Workspace、Tab、分屏比例、屏幕内容与滚动历史。
+- **关闭与清理（默认彻底关闭全部后台进程）**：
+  - 点击 GUI 关闭按钮（或 `Alt+F4` / 任务栏关闭）时，自动保存工作区骨架快照 `snapshot.json`，随后同步终止 `wmuxd.exe` 及所有子 Shell 与孙进程树（配合 Windows Job Object `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 内核级兜底，确保无任何残留后台进程）。
+  - 若高级用户在 `config.toml` 显式配置 `keep_daemon_on_close = true`，则保留关窗口后台保活与重连能力。
 - **验收标准**：
   - 在 Pane 中运行持续输出命令（如循环打印时间戳），关闭 GUI 窗口并确认任务管理器中无 `wmux.exe` 进程；等待 5 秒后重新打开 `wmux.exe`，可见该进程仍在运行且关闭期间的输出完整保留。
 

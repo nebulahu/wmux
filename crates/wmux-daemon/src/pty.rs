@@ -66,6 +66,7 @@ pub trait PtyBackend: Send + Sync {
 }
 
 struct ConPtyHandle {
+    child_pid: Option<u32>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     killer: Arc<Mutex<Box<dyn ChildKiller + Send + Sync>>>,
@@ -99,6 +100,9 @@ impl PtyHandle for ConPtyHandle {
     }
 
     fn kill(&self) -> Result<()> {
+        if let Some(pid) = self.child_pid {
+            kill_process_tree(pid);
+        }
         if let Ok(mut killer) = self.killer.lock() {
             let _ = killer.kill();
         }
@@ -166,6 +170,11 @@ impl PtyBackend for ConPtyBackend {
             .with_context(|| format!("failed to spawn shell {}", req.shell.program))?;
         drop(pair.slave);
 
+        let child_pid = child.process_id();
+        if let Some(pid) = child_pid {
+            assign_pid_to_daemon_job(pid);
+        }
+
         let killer = child.clone_killer();
         let mut reader = pair
             .master
@@ -221,6 +230,7 @@ impl PtyBackend for ConPtyBackend {
             .context("failed to spawn PTY reader thread")?;
 
         let handle = ConPtyHandle {
+            child_pid,
             writer: Arc::new(Mutex::new(writer)),
             master,
             killer: Arc::new(Mutex::new(killer)),
@@ -228,3 +238,193 @@ impl PtyBackend for ConPtyBackend {
         Ok((Box::new(handle), rx))
     }
 }
+
+#[cfg(windows)]
+mod win_proc {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::OnceLock;
+
+    type Handle = isize;
+    const INVALID_HANDLE_VALUE: Handle = -1;
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> Handle;
+        fn Process32FirstW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> Handle;
+        fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> i32;
+        fn CloseHandle(h_object: Handle) -> i32;
+        fn CreateJobObjectW(lp_job_attributes: *const core::ffi::c_void, lp_name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            h_job: Handle,
+            job_object_info_class: i32,
+            lp_job_object_info: *const core::ffi::c_void,
+            cb_job_object_info_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> i32;
+    }
+
+    static DAEMON_JOB: OnceLock<Handle> = OnceLock::new();
+
+    fn get_or_init_daemon_job() -> Handle {
+        *DAEMON_JOB.get_or_init(|| unsafe {
+            let job = CreateJobObjectW(core::ptr::null(), core::ptr::null());
+            if job == 0 {
+                return 0;
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                &info as *const _ as *const core::ffi::c_void,
+                core::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(job);
+                0
+            } else {
+                job
+            }
+        })
+    }
+
+    pub fn assign_pid_to_daemon_job(pid: u32) {
+        let job = get_or_init_daemon_job();
+        if job == 0 || pid == 0 {
+            return;
+        }
+        unsafe {
+            let h_proc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if h_proc != 0 {
+                let _ = AssignProcessToJobObject(job, h_proc);
+                CloseHandle(h_proc);
+            }
+        }
+    }
+
+    /// Walks all live processes via Toolhelp32 and terminates `root_pid` along with every
+    /// descendant child/grandchild process so no background shells or servers leak.
+    pub fn kill_process_tree(root_pid: u32) {
+        if root_pid == 0 || root_pid == std::process::id() {
+            return;
+        }
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+            if snap != INVALID_HANDLE_VALUE && snap != 0 {
+                let mut entry: ProcessEntry32W = core::mem::zeroed();
+                entry.dw_size = core::mem::size_of::<ProcessEntry32W>() as u32;
+                if Process32FirstW(snap, &mut entry) != 0 {
+                    loop {
+                        children_map
+                            .entry(entry.th32_parent_process_id)
+                            .or_default()
+                            .push(entry.th32_process_id);
+                        if Process32NextW(snap, &mut entry) == 0 {
+                            break;
+                        }
+                    }
+                }
+                CloseHandle(snap);
+            }
+
+            let mut to_kill = Vec::new();
+            let mut visited = HashSet::new();
+            collect_descendants(root_pid, &children_map, &mut visited, &mut to_kill);
+
+            // Terminate deepest descendants first, then the root shell itself.
+            for pid in to_kill {
+                if pid == std::process::id() {
+                    continue;
+                }
+                let h_proc = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                if h_proc != 0 {
+                    let _ = TerminateProcess(h_proc, 1);
+                    CloseHandle(h_proc);
+                }
+            }
+        }
+    }
+
+    fn collect_descendants(
+        pid: u32,
+        children_map: &HashMap<u32, Vec<u32>>,
+        visited: &mut HashSet<u32>,
+        out: &mut Vec<u32>,
+    ) {
+        if !visited.insert(pid) {
+            return;
+        }
+        if let Some(kids) = children_map.get(&pid) {
+            for &kid in kids {
+                collect_descendants(kid, children_map, visited, out);
+            }
+        }
+        out.push(pid);
+    }
+}
+
+#[cfg(not(windows))]
+mod win_proc {
+    pub fn assign_pid_to_daemon_job(_pid: u32) {}
+    pub fn kill_process_tree(_root_pid: u32) {}
+}
+
+pub use win_proc::{assign_pid_to_daemon_job, kill_process_tree};

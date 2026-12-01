@@ -314,7 +314,7 @@ pub fn render_guide_modal(config: &AppConfig, cx: &mut Context<WmuxApp>) -> impl
                                         .text_xs()
                                         .text_color(Theme::text_secondary())
                                         .child(
-                                            "Windows 原生 GPU 终端工作台 · 独立守护进程 wmuxd 托管会话，关窗口不断线",
+                                            "Windows 原生 GPU 终端工作台 · AI 意图助手与多项目分屏，关闭窗口自动保存布局并清理全部后台进程",
                                         ),
                                 ),
                         )
@@ -419,11 +419,11 @@ pub fn render_guide_modal(config: &AppConfig, cx: &mut Context<WmuxApp>) -> impl
                                     ],
                                 ))
                                 .child(render_info_card(
-                                    "后台会话持久化（wmuxd）",
+                                    "进程清理与工作区快照",
                                     &[
-                                        "• 关闭 GUI 窗口后界面进程彻底退出（0 显存占用），wmuxd 后台保活所有会话",
-                                        "• 再次打开 wmux 瞬间无损恢复所有工作区、分屏布局与滚动历史",
-                                        "• 如需彻底停止后台守护进程，可在终端运行 wmux daemon stop",
+                                        "• 关闭软件窗口时自动保存目录与标签骨架快照，并彻底关闭 wmuxd 及全部子终端进程树",
+                                        "• 下次打开 wmux 自动恢复之前的标签、工作区与路径（按需惰性拉起终端）",
+                                        "• 若需关窗口后台保活，可在 config.toml 设置 keep_daemon_on_close = true",
                                     ],
                                 )),
                         )

@@ -1,7 +1,6 @@
 use std::time::Duration;
-use wmux_app::ui::bridge::{DaemonBridge, DaemonUpdate};
-use wmux_cli::client::DaemonClient;
-use wmux_protocol::ipc::{ClientKind, ClientRequest};
+use wmux_app::ui::bridge::{DaemonBridge, DaemonUpdate, shutdown_background_daemon_once};
+use wmux_app::ui::win32_window::is_process_alive;
 
 #[tokio::test]
 async fn gui_bridge_connects_auto_creates_workspace_and_receives_initial_screen() {
@@ -65,12 +64,13 @@ async fn gui_bridge_connects_auto_creates_workspace_and_receives_initial_screen(
         }
     }
 
-    // Cleanly stop daemon
-    if let Ok(cli) = DaemonClient::connect_existing(Some(pipe), ClientKind::Cli, false).await {
-        let _ = cli.request(ClientRequest::ShutdownDaemon).await;
-    }
-    let _ = child.kill();
+    let daemon_pid = child.id();
+    assert!(is_process_alive(daemon_pid), "wmuxd should be running before window close");
+
+    // Simulate closing the GUI window: must terminate wmuxd.exe and all child shells cleanly.
+    shutdown_background_daemon_once(true);
     let _ = child.wait();
+    assert!(!is_process_alive(daemon_pid), "wmuxd must be completely exited after window close");
 
     assert!(saw_connected, "timed out waiting for DaemonUpdate::Connected");
     assert!(saw_screen, "timed out waiting for initial ScreenUpdated");

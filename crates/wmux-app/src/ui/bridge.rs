@@ -1,10 +1,73 @@
 use anyhow::Result;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use wmux_cli::client::DaemonClient;
 use wmux_protocol::ipc::{
     ClientKind, ClientRequest, DaemonStateSnapshot, ServerEvent, ServerResponse,
 };
 use wmux_protocol::model::{PaneId, ShellProfile, TerminalScreen};
+
+static CONNECTED_DAEMON_PID: AtomicU32 = AtomicU32::new(0);
+static SHUTDOWN_TRIGGERED: AtomicBool = AtomicBool::new(false);
+
+pub fn last_connected_daemon_pid() -> u32 {
+    CONNECTED_DAEMON_PID.load(Ordering::Relaxed)
+}
+
+/// Synchronously instructs `wmuxd` to persist `snapshot.json`, terminate every child PTY/shell
+/// process tree, and exit `wmuxd.exe` itself. Guarded by an `AtomicBool` so it executes at most
+/// once across `WM_CLOSE`, `on_window_closed`, and `main()` exit.
+pub fn shutdown_background_daemon_once(enabled: bool) {
+    if !enabled {
+        return;
+    }
+    if SHUTDOWN_TRIGGERED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    let handle = std::thread::Builder::new()
+        .name("wmux-exit-cleanup".to_string())
+        .spawn(|| {
+            let mut daemon_pid = CONNECTED_DAEMON_PID.load(Ordering::Relaxed);
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                let _ = rt.block_on(async {
+                    tokio::time::timeout(Duration::from_millis(1200), async {
+                        if let Ok(client) =
+                            DaemonClient::connect_existing(None, ClientKind::Cli, false).await
+                        {
+                            if let Ok(ServerResponse::Status(st)) =
+                                client.request(ClientRequest::DaemonStatus).await
+                            {
+                                daemon_pid = st.pid;
+                            }
+                            let _ = client.request(ClientRequest::ShutdownDaemon).await;
+                        }
+                    })
+                    .await
+                });
+            }
+
+            if daemon_pid != 0 && daemon_pid != std::process::id() {
+                let deadline = Instant::now() + Duration::from_millis(350);
+                while Instant::now() < deadline {
+                    if !crate::ui::win32_window::is_process_alive(daemon_pid) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                // Force-sweep daemon + any surviving descendants if still alive after graceful window.
+                crate::ui::win32_window::terminate_process_tree(daemon_pid);
+            }
+        });
+
+    if let Ok(h) = handle {
+        let _ = h.join();
+    }
+}
 
 #[derive(Debug)]
 pub enum DaemonUpdate {
@@ -59,6 +122,12 @@ impl DaemonBridge {
                                 return;
                             }
                         };
+
+                    if let Ok(ServerResponse::Status(st)) =
+                        client.request(ClientRequest::DaemonStatus).await
+                    {
+                        CONNECTED_DAEMON_PID.store(st.pid, Ordering::Relaxed);
+                    }
 
                     let shells = match client.request(ClientRequest::ListShellProfiles).await {
                         Ok(ServerResponse::ShellProfiles { profiles }) => profiles,

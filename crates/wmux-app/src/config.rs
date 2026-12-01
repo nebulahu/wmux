@@ -211,6 +211,9 @@ pub struct AppConfig {
     pub line_height: f32,
     /// Show the quick-start and shortcut guide modal when opening the GUI window.
     pub show_guide_on_startup: bool,
+    /// Keep `wmuxd` and background shells running after closing the GUI window (`false` by default:
+    /// closing the window saves the workspace snapshot and terminates `wmuxd` + all child shells).
+    pub keep_daemon_on_close: bool,
     pub default_shell: Option<String>,
     /// Optional default working directory for new workspaces (defaults to user home directory).
     pub default_cwd: Option<String>,
@@ -228,6 +231,7 @@ impl Default for AppConfig {
             font_size: 14.0,
             line_height: 1.35,
             show_guide_on_startup: true,
+            keep_daemon_on_close: false,
             default_shell: None,
             default_cwd: None,
             tmux_prefix: None,
@@ -389,6 +393,9 @@ line_height = 1.35
 
 # Show quick-start & shortcut guide when opening the window:
 show_guide_on_startup = true
+
+# Close all background processes (wmuxd + child shells) when closing the window:
+keep_daemon_on_close = false
 
 # Default working directory for new workspaces (defaults to your user home directory):
 # default_cwd = "E:\\Projects"

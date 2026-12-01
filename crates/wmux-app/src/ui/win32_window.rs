@@ -24,10 +24,22 @@ mod imp {
     use crate::ui::terminal_links::validate_http_url;
     use gpui::Window;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::collections::{HashMap, HashSet};
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicIsize, Ordering};
 
     type Hwnd = isize;
     type Himc = isize;
+    type Handle = isize;
+    const INVALID_HANDLE_VALUE: Handle = -1;
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_OBJECT_0: u32 = 0;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
     const WM_CLOSE: u32 = 0x0010;
     const WM_SYSCOMMAND: u32 = 0x0112;
     const SC_MOVE: usize = 0xF010;
@@ -40,6 +52,76 @@ mod imp {
     const ASFW_ANY: u32 = 0xFFFF_FFFF;
 
     static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+    static APP_JOB: OnceLock<Handle> = OnceLock::new();
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> Handle;
+        fn Process32FirstW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> Handle;
+        fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> i32;
+        fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: Handle) -> i32;
+        fn CreateJobObjectW(lp_job_attributes: *const core::ffi::c_void, lp_name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            h_job: Handle,
+            job_object_info_class: i32,
+            lp_job_object_info: *const core::ffi::c_void,
+            cb_job_object_info_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> i32;
+    }
 
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -141,6 +223,119 @@ mod imp {
             )
         };
         result > 32
+    }
+
+    fn get_or_init_app_job() -> Handle {
+        *APP_JOB.get_or_init(|| unsafe {
+            let job = CreateJobObjectW(core::ptr::null(), core::ptr::null());
+            if job == 0 {
+                return 0;
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                &info as *const _ as *const core::ffi::c_void,
+                core::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(job);
+                0
+            } else {
+                job
+            }
+        })
+    }
+
+    /// Binds `wmuxd`'s PID to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` handle owned by `wmux.exe`
+    /// so even an abrupt `End Task` on `wmux.exe` causes the OS kernel to clean up `wmuxd` and
+    /// all descendant shells.
+    pub fn bind_pid_to_app_job(pid: u32) {
+        let job = get_or_init_app_job();
+        if job == 0 || pid == 0 || pid == std::process::id() {
+            return;
+        }
+        unsafe {
+            let h_proc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if h_proc != 0 {
+                let _ = AssignProcessToJobObject(job, h_proc);
+                CloseHandle(h_proc);
+            }
+        }
+    }
+
+    pub fn is_process_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        unsafe {
+            let h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h == 0 {
+                return false;
+            }
+            let wait = WaitForSingleObject(h, 0);
+            CloseHandle(h);
+            wait != WAIT_OBJECT_0
+        }
+    }
+
+    pub fn terminate_process_tree(root_pid: u32) {
+        if root_pid == 0 || root_pid == std::process::id() {
+            return;
+        }
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+            if snap != INVALID_HANDLE_VALUE && snap != 0 {
+                let mut entry: ProcessEntry32W = core::mem::zeroed();
+                entry.dw_size = core::mem::size_of::<ProcessEntry32W>() as u32;
+                if Process32FirstW(snap, &mut entry) != 0 {
+                    loop {
+                        children_map
+                            .entry(entry.th32_parent_process_id)
+                            .or_default()
+                            .push(entry.th32_process_id);
+                        if Process32NextW(snap, &mut entry) == 0 {
+                            break;
+                        }
+                    }
+                }
+                CloseHandle(snap);
+            }
+
+            let mut to_kill = Vec::new();
+            let mut visited = HashSet::new();
+            collect_descendants(root_pid, &children_map, &mut visited, &mut to_kill);
+
+            for pid in to_kill {
+                if pid == std::process::id() {
+                    continue;
+                }
+                let h_proc = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                if h_proc != 0 {
+                    let _ = TerminateProcess(h_proc, 1);
+                    CloseHandle(h_proc);
+                }
+            }
+        }
+    }
+
+    fn collect_descendants(
+        pid: u32,
+        children_map: &HashMap<u32, Vec<u32>>,
+        visited: &mut HashSet<u32>,
+        out: &mut Vec<u32>,
+    ) {
+        if !visited.insert(pid) {
+            return;
+        }
+        if let Some(kids) = children_map.get(&pid) {
+            for &kid in kids {
+                collect_descendants(kid, children_map, visited, out);
+            }
+        }
+        out.push(pid);
     }
 
     /// Returns true when the current `MouseDown` arrived via `WM_LBUTTONDOWN` (GPUI called
@@ -252,6 +447,11 @@ mod imp {
     pub fn open_external_url(_raw_url: &str) -> bool {
         false
     }
+    pub fn bind_pid_to_app_job(_pid: u32) {}
+    pub fn is_process_alive(_pid: u32) -> bool {
+        false
+    }
+    pub fn terminate_process_tree(_root_pid: u32) {}
     pub fn is_client_captured(_window: &Window) -> bool {
         false
     }
@@ -270,8 +470,8 @@ mod imp {
 }
 
 pub use imp::{
-    allow_any_foreground_window, bring_main_window_to_foreground, close_window,
-    is_client_captured, is_ime_processing_key, minimize_window, open_external_url,
-    register_main_window, release_capture_and_toggle_maximize, start_titlebar_drag_if_captured,
-    toggle_maximize_window,
+    allow_any_foreground_window, bind_pid_to_app_job, bring_main_window_to_foreground,
+    close_window, is_client_captured, is_ime_processing_key, is_process_alive, minimize_window,
+    open_external_url, register_main_window, release_capture_and_toggle_maximize,
+    start_titlebar_drag_if_captured, terminate_process_tree, toggle_maximize_window,
 };

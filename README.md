@@ -3,7 +3,7 @@
 Windows 原生 GPU 渲染（Rust + GPUI / DirectX）的 AI Agent / 多项目并行终端工作台，内置真 `tmux` 级独立后台守护进程（`wmuxd.exe`）。
 
 ## 核心特性
-- **真后台会话持久化**：独立 `wmuxd.exe` 守护进程托管全部 ConPTY 会话与服务端终端状态机（`alacritty_terminal`），支持跨版本自动平滑热升级；关闭 GUI 窗口后彻底退出 `wmux.exe`（零显存/GUI 内存占用），重新打开瞬间无损恢复所有屏幕内容与滚动历史。
+- **干净彻底退出与骨架快照恢复**：默认关闭窗口（`×` / `Alt+F4`）时自动落盘工作区与路径快照至 `%APPDATA%\wmux\snapshot.json`，并同步终止后台 `wmuxd.exe` 及全部子 Shell / 孙进程树（零残留后台进程；如需关窗保活可在 `config.toml` 开启 `keep_daemon_on_close = true`）。
 - **独立多标签 + 三层工作区隔离**：顶部独立 Tab 栏（每个 Tab 拥有专属隔离的左侧 Workspace 列表）→ 自由水平/垂直二叉树分屏（Pane），支持鼠标拖拽调比例与 Pane Zoom 缩放。
 - **阿里云风格 AI 终端意图助手**：内置 `Shell` / `Agent` 双模式切换（`Ctrl+Shift+I`）、AI 命令助手（`Ctrl+Shift+Y`）与 `💡` 终端报错自动感知诊断；支持自然语言生成适配当前 Shell 的命令并确认执行，兼容百炼通义千问 Qwen、DeepSeek、OpenAI 与本地 Ollama。
 - **Windows 资源管理器右键直达合并**：支持免管理员权限一键注册文件夹/磁盘右键菜单（`在此处打开 wmux`），触发后自动在目标目录创建新 Tab + Workspace 并合并置顶至现有单窗口。

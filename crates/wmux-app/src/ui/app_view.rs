@@ -7,7 +7,9 @@ use crate::ui::ai_panel::{
     AiAssistantController, AiDialogKeyOutcome, AiInputKeyOutcome, AiSettingsModal,
     render_ai_mode_help_popover, render_ai_settings_modal, render_pane_ai_footer,
 };
-use crate::ui::bridge::{DaemonBridge, DaemonUpdate};
+use crate::ui::bridge::{
+    DaemonBridge, DaemonUpdate, last_connected_daemon_pid, shutdown_background_daemon_once,
+};
 use crate::ui::code_editor::{CodeEditorState, EditorKeyOutcome, render_code_editor_modal};
 use crate::ui::guide_modal::render_guide_modal;
 use crate::ui::key_encoding::{encode_keystroke_to_pty, encode_paste_payload, to_config_keystroke};
@@ -593,6 +595,12 @@ impl WmuxApp {
     fn apply_daemon_update(&mut self, update: DaemonUpdate, cx: &mut Context<Self>) {
         match update {
             DaemonUpdate::Connected { state, shells } => {
+                if !self.config.keep_daemon_on_close {
+                    let daemon_pid = last_connected_daemon_pid();
+                    if daemon_pid != 0 {
+                        win32_window::bind_pid_to_app_job(daemon_pid);
+                    }
+                }
                 self.state = state;
                 self.shells = shells;
                 self.connection_error = None;
@@ -1531,15 +1539,15 @@ impl WmuxApp {
                                             .text_color(Theme::bg_canvas())
                                     })
                                     .child("×")
-                                    .on_click(|_, window, cx| {
-                                        // Close GUI window cleanly via async WM_CLOSE (0 GPU/GUI
-                                        // memory); wmuxd stays alive in the background.
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let close_all = !this.config.keep_daemon_on_close;
                                         if !win32_window::close_window(window) {
+                                            shutdown_background_daemon_once(close_all);
                                             window.remove_window();
                                             cx.quit();
                                         }
                                         cx.stop_propagation();
-                                    }),
+                                    })),
                             ),
                     ),
             )

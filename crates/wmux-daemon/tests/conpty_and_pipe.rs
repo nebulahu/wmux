@@ -119,3 +119,94 @@ async fn named_pipe_server_handles_ping_and_shutdown_over_real_windows_pipe() {
         .unwrap()
         .unwrap();
 }
+
+#[cfg(windows)]
+fn is_pid_alive(pid: u32) -> bool {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const WAIT_OBJECT_0: u32 = 0;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+        fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+    unsafe {
+        let h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h == 0 {
+            return false;
+        }
+        let res = WaitForSingleObject(h, 0);
+        CloseHandle(h);
+        res != WAIT_OBJECT_0
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn killing_pty_terminates_both_shell_and_grandchild_background_processes() {
+    let backend = ConPtyBackend::new();
+    let pane_id = PaneId::new();
+    let req = PtySpawnRequest {
+        workspace_id: WorkspaceId::new(),
+        tab_id: TabId::new(),
+        pane_id,
+        pipe_name: r"\\.\pipe\wmux-conpty-tree-test".to_string(),
+        shell: ShellProfile {
+            id: "powershell".to_string(),
+            name: "PowerShell".to_string(),
+            program: "powershell.exe".to_string(),
+            args: vec![
+                "-NoLogo".to_string(),
+                "-NoProfile".to_string(),
+                "-Command".to_string(),
+                "$p = Start-Process -FilePath ping.exe -ArgumentList '-n','120','127.0.0.1' -WindowStyle Hidden -PassThru; Write-Output ('GRANDCHILD_PID:' + $p.Id); Start-Sleep -Seconds 120".to_string(),
+            ],
+            env: Vec::new(),
+        },
+        cwd: None,
+        cols: 100,
+        rows: 30,
+    };
+
+    let (handle, mut rx) = backend.spawn(req).unwrap();
+    let mut engine = wmux_daemon::terminal::TerminalEngine::new(pane_id, 100, 30);
+
+    let mut grandchild_pid: Option<u32> = None;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline && grandchild_pid.is_none() {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await {
+            Ok(Some(PtyEvent::Output(chunk))) => {
+                for sig in engine.feed(&chunk) {
+                    if let wmux_daemon::terminal::TerminalSignal::PtyWrite(reply) = sig {
+                        let _ = handle.write(reply.as_bytes());
+                    }
+                }
+                let captured = engine.capture_text(Some(30));
+                for line in captured.lines() {
+                    if let Some(rest) = line.trim().strip_prefix("GRANDCHILD_PID:")
+                        && let Ok(pid) = rest.trim().parse::<u32>()
+                    {
+                        grandchild_pid = Some(pid);
+                        break;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+
+    let pid = grandchild_pid.expect("expected PowerShell to spawn grandchild ping.exe and print PID");
+    assert!(is_pid_alive(pid), "grandchild ping.exe ({pid}) should be running before kill()");
+
+    handle.kill().unwrap();
+
+    let wait_dead = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < wait_dead && is_pid_alive(pid) {
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    assert!(
+        !is_pid_alive(pid),
+        "grandchild process ({pid}) must be terminated when PTY / daemon shuts down"
+    );
+}

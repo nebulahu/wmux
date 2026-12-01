@@ -492,6 +492,15 @@ impl DaemonService {
         Arc::clone(&self.shutdown_notify)
     }
 
+    pub async fn terminate_all_ptys(&self) {
+        let mut guard = self.inner.lock().await;
+        for pane in guard.panes.values_mut() {
+            if let Some(pty) = pane.pty.take() {
+                let _ = pty.kill();
+            }
+        }
+    }
+
     pub async fn register_client(
         &self,
         kind: ClientKind,

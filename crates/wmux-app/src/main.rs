@@ -3,6 +3,7 @@ use gpui::{
 };
 use wmux_app::config::AppConfig;
 use wmux_app::ui::app_view::WmuxApp;
+use wmux_app::ui::bridge::shutdown_background_daemon_once;
 use wmux_app::ui::win32_window;
 use wmux_cli::client::DaemonClient;
 use wmux_cli::commands::resolve_open_directory_arg;
@@ -103,9 +104,12 @@ fn main() {
         )
         .try_init();
 
+    let close_all_on_exit = !config.keep_daemon_on_close;
+
     Application::new().run(move |cx: &mut App| {
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(move |cx| {
             if cx.windows().is_empty() {
+                shutdown_background_daemon_once(close_all_on_exit);
                 cx.quit();
             }
         })
@@ -129,7 +133,8 @@ fn main() {
         cx.open_window(options, move |window, cx| {
             win32_window::register_main_window(window);
             let entity = cx.new(|cx| WmuxApp::new(cfg_clone, focus_pane, window, cx));
-            window.on_window_should_close(cx, |_, cx| {
+            window.on_window_should_close(cx, move |_, cx| {
+                shutdown_background_daemon_once(close_all_on_exit);
                 cx.quit();
                 true
             });
@@ -137,6 +142,8 @@ fn main() {
         })
         .expect("failed to open wmux window");
     });
+
+    shutdown_background_daemon_once(close_all_on_exit);
 }
 
 /// If `wmux.exe` was double-clicked from Explorer (sole owner of a newly created console window),

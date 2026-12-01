@@ -78,11 +78,10 @@ async fn main() -> Result<()> {
     tokio::select! {
         _ = server_handle => {}
         _ = shutdown.notified() => {}
-        _ = tokio::signal::ctrl_c() => {
-            let _ = service.save_snapshot().await;
-        }
+        _ = tokio::signal::ctrl_c() => {}
     }
 
     let _ = service.save_snapshot().await;
-    Ok(())
+    service.terminate_all_ptys().await;
+    std::process::exit(0);
 }
