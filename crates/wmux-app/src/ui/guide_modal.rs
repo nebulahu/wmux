@@ -203,12 +203,22 @@ pub fn render_guide_modal(config: &AppConfig, cx: &mut Context<WmuxApp>) -> impl
         ShortcutRow {
             label: "复制选中文本",
             keys: config.shortcut_label("copy", "ctrl+shift+c"),
-            secondary: None,
+            secondary: Some("或悬浮复制"),
         },
         ShortcutRow {
             label: "粘贴剪贴板",
             keys: config.shortcut_label("paste", "ctrl+shift+v"),
-            secondary: Some("或右键"),
+            secondary: Some("或右键菜单"),
+        },
+        ShortcutRow {
+            label: "切换 AI Agent 模式",
+            keys: config.shortcut_label("toggle_ai_agent", "ctrl+shift+i"),
+            secondary: Some("自然语言转命令"),
+        },
+        ShortcutRow {
+            label: "唤出 AI 命令助手",
+            keys: config.shortcut_label("toggle_ai_assistant", "ctrl+shift+y"),
+            secondary: Some("意图与报错诊断"),
         },
         ShortcutRow {
             label: "打开 / 关闭本说明",

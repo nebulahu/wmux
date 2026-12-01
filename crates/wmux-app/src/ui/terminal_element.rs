@@ -1,4 +1,5 @@
 use crate::ui::app_view::WmuxApp;
+use crate::ui::terminal_links::DetectedUrl;
 use crate::ui::theme::Theme;
 use gpui::{
     App, Bounds, Element, ElementId, ElementInputHandler, Entity, FocusHandle, Font, FontStyle,
@@ -282,6 +283,7 @@ pub struct TerminalCanvas {
     is_active: bool,
     cursor_blink_visible: bool,
     selection: Option<GridSelection>,
+    hovered_link: Option<DetectedUrl>,
     ime_preedit: Option<String>,
     focus_handle: FocusHandle,
     app_entity: Entity<WmuxApp>,
@@ -299,6 +301,7 @@ impl TerminalCanvas {
         is_active: bool,
         cursor_blink_visible: bool,
         selection: Option<GridSelection>,
+        hovered_link: Option<DetectedUrl>,
         ime_preedit: Option<String>,
         focus_handle: FocusHandle,
         app_entity: Entity<WmuxApp>,
@@ -313,6 +316,7 @@ impl TerminalCanvas {
             is_active,
             cursor_blink_visible,
             selection,
+            hovered_link,
             ime_preedit,
             focus_handle,
             app_entity,
@@ -505,6 +509,32 @@ impl Element for TerminalCanvas {
                 );
                 let x = origin.x + cell_w * segment.start_col as f32;
                 let _ = shaped.paint(Point::new(x, y), line_h, window, cx);
+            }
+
+            if let Some(link) = &self.hovered_link
+                && row_idx >= link.start.1
+                && row_idx <= link.end.1
+            {
+                let start_col = if row_idx == link.start.1 {
+                    link.start.0
+                } else {
+                    0
+                };
+                let end_col = if row_idx == link.end.1 {
+                    link.end.0.min(row.len().saturating_sub(1))
+                } else {
+                    row.len().saturating_sub(1)
+                };
+                if end_col >= start_col {
+                    let ul_bounds = Bounds::new(
+                        Point::new(
+                            origin.x + cell_w * start_col as f32,
+                            y + line_h - px(2.0),
+                        ),
+                        Size::new(cell_w * (end_col - start_col + 1) as f32, px(1.5)),
+                    );
+                    window.paint_quad(fill(ul_bounds, Theme::accent_blue()));
+                }
             }
         }
 

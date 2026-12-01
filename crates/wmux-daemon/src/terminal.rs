@@ -346,6 +346,14 @@ impl TerminalEngine {
         self.term.scroll_display(Scroll::Delta(delta_lines));
     }
 
+    pub fn scroll_to_bottom(&mut self) {
+        self.term.scroll_display(Scroll::Bottom);
+    }
+
+    pub fn display_offset(&self) -> usize {
+        self.term.grid().display_offset()
+    }
+
     pub fn title(&self) -> &str {
         &self.title
     }

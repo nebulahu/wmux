@@ -203,3 +203,54 @@ fn parses_edit_command_with_vim_plus_line_and_colon_line_syntax() {
         })
     );
 }
+
+#[test]
+fn parses_open_directory_and_context_menu_commands_and_handles_drive_roots() {
+    use wmux_cli::commands::{CliAction, ContextMenuCmd, resolve_open_directory_arg};
+    use wmux_cli::context_menu::{
+        build_explorer_menu_entries, install_context_menu_under, is_context_menu_installed_under,
+        uninstall_context_menu_under,
+    };
+
+    assert_eq!(resolve_open_directory_arg(r#"D:\."#), r"D:\");
+    assert_eq!(resolve_open_directory_arg(r#"\\?\E:\AiTool\Demo\."#), r"E:\AiTool\Demo");
+
+    let open_inv = parse_args(["wmux", "open", r"D:\."], None).unwrap();
+    assert_eq!(
+        open_inv.action,
+        CliAction::OpenDirectory {
+            cwd: r"D:\".to_string(),
+            shell: None,
+        }
+    );
+
+    let cm_inv = parse_args(["wmux", "context-menu", "install"], None).unwrap();
+    assert_eq!(cm_inv.action, CliAction::ContextMenu(ContextMenuCmd::Install));
+
+    let entries = build_explorer_menu_entries(
+        r"Software\Classes",
+        std::path::Path::new(r"C:\Tools\wmux\wmux.exe"),
+    );
+    assert_eq!(entries.len(), 3);
+    assert_eq!(
+        entries[0].command,
+        r#""C:\Tools\wmux\wmux.exe" --open-dir "%V\.""#
+    );
+
+    #[cfg(windows)]
+    {
+        let test_prefix = format!(
+            r"Software\wmux_test_ctx_{}",
+            std::process::id()
+        );
+        assert!(!is_context_menu_installed_under(&test_prefix));
+        install_context_menu_under(
+            &test_prefix,
+            std::path::Path::new(r"C:\Tools\wmux\wmux.exe"),
+        )
+        .unwrap();
+        assert!(is_context_menu_installed_under(&test_prefix));
+        uninstall_context_menu_under(&test_prefix).unwrap();
+        assert!(!is_context_menu_installed_under(&test_prefix));
+    }
+}

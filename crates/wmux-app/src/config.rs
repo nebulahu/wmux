@@ -116,10 +116,84 @@ pub enum AppAction {
     ToggleZoom,
     ToggleSidebar,
     ToggleHelp,
+    ToggleAiAgentMode,
+    ToggleAiAssistant,
     FocusDirection(Direction),
     SelectWorkspace(usize),
     Copy,
     Paste,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiConfig {
+    pub enabled: bool,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1".to_string(),
+            api_key: String::new(),
+            model: "qwen-plus".to_string(),
+        }
+    }
+}
+
+impl AiConfig {
+    /// Resolves the API key from `config.toml` or standard environment variables
+    /// (`WMUX_AI_API_KEY`, `DASHSCOPE_API_KEY`, `DEEPSEEK_API_KEY`, `OPENAI_API_KEY`).
+    pub fn resolve_api_key(&self) -> Option<String> {
+        let direct = self.api_key.trim();
+        if !direct.is_empty() {
+            return Some(direct.to_string());
+        }
+        for env_name in [
+            "WMUX_AI_API_KEY",
+            "DASHSCOPE_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "OPENAI_API_KEY",
+        ] {
+            if let Ok(val) = std::env::var(env_name) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn is_local_endpoint(&self) -> bool {
+        let lower = self.base_url.trim().to_ascii_lowercase();
+        lower.starts_with("http://localhost")
+            || lower.starts_with("http://127.0.0.1")
+            || lower.starts_with("http://[::1]")
+    }
+
+    pub fn is_ready(&self) -> bool {
+        !self.base_url.trim().is_empty()
+            && !self.model.trim().is_empty()
+            && (self.resolve_api_key().is_some() || self.is_local_endpoint())
+    }
+
+    pub fn masked_api_key(&self) -> String {
+        let Some(key) = self.resolve_api_key() else {
+            return "未配置".to_string();
+        };
+        let chars: Vec<char> = key.chars().collect();
+        if chars.len() <= 8 {
+            "••••••••".to_string()
+        } else {
+            let head: String = chars[..3].iter().collect();
+            let tail: String = chars[chars.len() - 4..].iter().collect();
+            format!("{head}••••••{tail}")
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +218,7 @@ pub struct AppConfig {
     pub tmux_prefix: Option<String>,
     pub keybindings: HashMap<String, String>,
     pub profiles: Vec<ShellProfile>,
+    pub ai: AiConfig,
 }
 
 impl Default for AppConfig {
@@ -158,6 +233,7 @@ impl Default for AppConfig {
             tmux_prefix: None,
             keybindings: HashMap::new(),
             profiles: Vec::new(),
+            ai: AiConfig::default(),
         }
     }
 }
@@ -259,6 +335,51 @@ impl AppConfig {
         std::fs::write(path, out)?;
         Ok(())
     }
+
+    pub fn save_ai_config(ai: &AiConfig) -> Result<()> {
+        Self::save_ai_config_at(&Self::config_path(), ai)
+    }
+
+    /// Updates or appends the `[ai]` section in `config.toml` while keeping other tables intact.
+    pub fn save_ai_config_at(path: &Path, ai: &AiConfig) -> Result<()> {
+        let existing = std::fs::read_to_string(path)
+            .unwrap_or_else(|_| DEFAULT_CONFIG_TEMPLATE.to_string());
+        let mut kept_lines: Vec<String> = Vec::new();
+        let mut in_ai_section = false;
+
+        for line in existing.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+                in_ai_section = trimmed.eq_ignore_ascii_case("[ai]");
+                if in_ai_section {
+                    continue;
+                }
+            }
+            if !in_ai_section {
+                kept_lines.push(line.to_string());
+            }
+        }
+
+        while kept_lines.last().is_some_and(|l| l.trim().is_empty()) {
+            kept_lines.pop();
+        }
+
+        let escape_toml = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        kept_lines.push(String::new());
+        kept_lines.push("[ai]".to_string());
+        kept_lines.push(format!("enabled = {}", ai.enabled));
+        kept_lines.push(format!("base_url = \"{}\"", escape_toml(ai.base_url.trim())));
+        kept_lines.push(format!("model = \"{}\"", escape_toml(ai.model.trim())));
+        kept_lines.push(format!("api_key = \"{}\"", escape_toml(ai.api_key.trim())));
+
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut out = kept_lines.join("\n");
+        out.push('\n');
+        std::fs::write(path, out)?;
+        Ok(())
+    }
 }
 
 const DEFAULT_CONFIG_TEMPLATE: &str = r#"# wmux configuration
@@ -284,8 +405,17 @@ show_guide_on_startup = true
 # toggle_zoom = "ctrl+shift+z"
 # toggle_sidebar = "ctrl+shift+b"
 # toggle_help = "ctrl+shift+h"
+# toggle_ai_agent = "ctrl+shift+i"
+# toggle_ai_assistant = "ctrl+shift+y"
 # copy = "ctrl+shift+c"
 # paste = "ctrl+shift+v"
+
+[ai]
+enabled = true
+base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+model = "qwen-plus"
+# Supports env WMUX_AI_API_KEY / DASHSCOPE_API_KEY / DEEPSEEK_API_KEY / OPENAI_API_KEY:
+api_key = ""
 "#;
 
 pub struct KeymapRouter {
@@ -297,7 +427,7 @@ pub struct KeymapRouter {
 impl KeymapRouter {
     pub fn new(config: &AppConfig) -> Self {
         let mut direct = HashMap::new();
-        let defaults: [(&str, &str, AppAction); 16] = [
+        let defaults: [(&str, &str, AppAction); 18] = [
             ("split_right", "ctrl+shift+d", AppAction::SplitRight),
             ("split_down", "ctrl+shift+e", AppAction::SplitDown),
             ("new_tab", "ctrl+shift+t", AppAction::NewTab),
@@ -308,6 +438,8 @@ impl KeymapRouter {
             ("toggle_zoom", "ctrl+shift+z", AppAction::ToggleZoom),
             ("toggle_sidebar", "ctrl+shift+b", AppAction::ToggleSidebar),
             ("toggle_help", "ctrl+shift+h", AppAction::ToggleHelp),
+            ("toggle_ai_agent", "ctrl+shift+i", AppAction::ToggleAiAgentMode),
+            ("toggle_ai_assistant", "ctrl+shift+y", AppAction::ToggleAiAssistant),
             ("copy", "ctrl+shift+c", AppAction::Copy),
             ("paste", "ctrl+shift+v", AppAction::Paste),
             ("focus_left", "alt+left", AppAction::FocusDirection(Direction::Left)),

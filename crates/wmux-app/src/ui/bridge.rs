@@ -165,7 +165,8 @@ impl DaemonBridge {
                                 }
                             }
                             Ok(ServerResponse::WorkspaceCreated { pane, .. })
-                            | Ok(ServerResponse::TabCreated { pane, .. }) => {
+                            | Ok(ServerResponse::TabCreated { pane, .. })
+                            | Ok(ServerResponse::DirectoryOpened { pane, .. }) => {
                                 if let Ok(ServerResponse::Screen(scr)) = client
                                     .request(ClientRequest::GetScreen { pane_id: pane.id })
                                     .await

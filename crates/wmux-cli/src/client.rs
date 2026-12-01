@@ -7,8 +7,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use wmux_protocol::ipc::{
-    ClientEnvelope, ClientKind, ClientRequest, FrameDecoder, ServerEvent, ServerMessage,
-    ServerResponse, default_pipe_name, encode_frame,
+    ClientEnvelope, ClientKind, ClientRequest, FrameDecoder, PROTOCOL_VERSION, ServerEvent,
+    ServerMessage, ServerResponse, default_pipe_name, encode_frame,
 };
 
 pub struct DaemonClient {
@@ -23,22 +23,42 @@ impl DaemonClient {
         std::env::var("WMUX_PIPE").unwrap_or_else(|_| default_pipe_name())
     }
 
-    /// Connects to an already running `wmuxd`, or spawns `wmuxd.exe` in the background if missing.
+    /// Connects to an already running `wmuxd`, automatically upgrading any stale older `wmuxd`
+    /// instance in the background, or spawns `wmuxd.exe` if missing.
     pub async fn connect_or_spawn(
         pipe_name: Option<String>,
         client_kind: ClientKind,
         subscribe_events: bool,
     ) -> Result<Self> {
         let pipe = pipe_name.unwrap_or_else(Self::resolve_pipe_name);
-        let stream = match open_pipe_with_retry(&pipe, 3).await {
-            Ok(s) => s,
-            Err(_) => {
-                spawn_background_daemon(&pipe)?;
-                open_pipe_with_retry(&pipe, 30)
-                    .await
-                    .with_context(|| format!("failed to connect to wmuxd on {pipe} after spawn"))?
+        if let Ok(stream) = open_pipe_with_retry(&pipe, 3).await {
+            let client = Self::from_pipe(stream, subscribe_events);
+            if client
+                .request(ClientRequest::Hello {
+                    client_kind,
+                    subscribe_events,
+                })
+                .await
+                .is_ok()
+            {
+                let version_matches = matches!(
+                    client.request(ClientRequest::DaemonStatus).await,
+                    Ok(ServerResponse::Status(info)) if info.protocol_version == PROTOCOL_VERSION
+                );
+                if version_matches {
+                    return Ok(client);
+                }
+                // Stale background wmuxd from an older release: gracefully persist snapshot & shut down.
+                let _ = client.request(ClientRequest::ShutdownDaemon).await;
+                drop(client);
+                wait_for_pipe_shutdown(&pipe).await;
             }
-        };
+        }
+
+        spawn_background_daemon(&pipe)?;
+        let stream = open_pipe_with_retry(&pipe, 30)
+            .await
+            .with_context(|| format!("failed to connect to wmuxd on {pipe} after spawn"))?;
         let client = Self::from_pipe(stream, subscribe_events);
         let _ = client
             .request(ClientRequest::Hello {
@@ -148,6 +168,15 @@ impl DaemonClient {
 
         rx.await
             .map_err(|_| anyhow::anyhow!("daemon disconnected before responding"))
+    }
+}
+
+async fn wait_for_pipe_shutdown(pipe_name: &str) {
+    for _ in 0..20 {
+        if ClientOptions::new().open(pipe_name).is_err() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
     }
 }
 

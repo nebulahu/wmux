@@ -1,7 +1,10 @@
 use gpui::{Keystroke, Modifiers};
-use wmux_app::ui::key_encoding::encode_keystroke_to_pty;
+use wmux_app::ui::key_encoding::{encode_keystroke_to_pty, encode_paste_payload};
 use wmux_app::ui::terminal_element::{
     CursorBlinkState, build_row_segments, compute_terminal_metrics, resolve_terminal_font_family,
+};
+use wmux_app::ui::terminal_links::{
+    detect_urls_in_screen, extract_first_url_from_text, find_url_at_cell, validate_http_url,
 };
 use wmux_app::ui::win32_window::should_yield_key_to_ime;
 use wmux_protocol::model::{CellFlags, Rgb, TerminalCell};
@@ -204,4 +207,90 @@ fn yields_backspace_and_control_keys_to_windows_ime_while_composing() {
     // IME has active composition string or open candidate list (e.g., Sogou / Microsoft Pinyin).
     assert!(should_yield_key_to_ime(VK_PROCESSKEY, 6, 0));
     assert!(should_yield_key_to_ime(VK_PROCESSKEY, 0, 128));
+}
+
+#[test]
+fn normalizes_multiline_paste_and_modified_enter_keys_for_conpty() {
+    assert_eq!(
+        encode_paste_payload("echo 1\necho 2\r\necho 3", false),
+        b"echo 1\recho 2\recho 3".to_vec()
+    );
+    assert_eq!(
+        encode_paste_payload("line1\nline2", true),
+        b"\x1b[200~line1\rline2\x1b[201~".to_vec()
+    );
+
+    let shift_enter = Keystroke {
+        modifiers: Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+        key: "enter".to_string(),
+        key_char: None,
+    };
+    assert_eq!(encode_keystroke_to_pty(&shift_enter), Some(b"\n".to_vec()));
+
+    let alt_enter = Keystroke {
+        modifiers: Modifiers {
+            alt: true,
+            ..Default::default()
+        },
+        key: "enter".to_string(),
+        key_char: None,
+    };
+    assert_eq!(encode_keystroke_to_pty(&alt_enter), Some(b"\x1b\r".to_vec()));
+}
+
+#[test]
+fn detects_single_and_wrapped_terminal_urls_and_validates_http_schemes() {
+    let fg = Rgb::new(226, 232, 240);
+    let bg = Rgb::new(15, 18, 25);
+    let to_cells = |s: &str, width: usize| -> Vec<TerminalCell> {
+        let mut v: Vec<TerminalCell> = s
+            .chars()
+            .map(|ch| TerminalCell {
+                ch,
+                fg,
+                bg,
+                flags: CellFlags::default(),
+            })
+            .collect();
+        while v.len() < width {
+            v.push(TerminalCell {
+                ch: ' ',
+                fg,
+                bg,
+                flags: CellFlags::default(),
+            });
+        }
+        v
+    };
+
+    // Row 0 has parenthesized URL; Row 1..2 has a soft-wrapped URL across column boundary (width=30)
+    let rows = vec![
+        to_cells("See (https://github.com/wmux).", 30),
+        to_cells("Visit https://example.com/very", 30),
+        to_cells("/long/path?x=1&y=2 now", 30),
+    ];
+
+    let urls = detect_urls_in_screen(&rows);
+    assert_eq!(urls.len(), 2);
+    assert_eq!(urls[0].url, "https://github.com/wmux");
+    assert_eq!(urls[0].start, (5, 0));
+    assert_eq!(urls[0].end, (27, 0));
+
+    assert_eq!(urls[1].url, "https://example.com/very/long/path?x=1&y=2");
+    assert_eq!(urls[1].start, (6, 1));
+    assert_eq!(urls[1].end, (17, 2));
+
+    assert!(find_url_at_cell(&rows, 10, 0).is_some());
+    assert!(find_url_at_cell(&rows, 3, 2).is_some());
+    assert!(find_url_at_cell(&rows, 0, 0).is_none());
+
+    assert_eq!(
+        extract_first_url_from_text("error details: https://docs.rs/gpui/latest/gpui/!"),
+        Some("https://docs.rs/gpui/latest/gpui/".to_string())
+    );
+    assert_eq!(validate_http_url("javascript:alert(1)"), None);
+    assert_eq!(validate_http_url("file:///C:/Windows/System32/cmd.exe"), None);
 }

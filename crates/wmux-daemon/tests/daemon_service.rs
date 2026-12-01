@@ -790,3 +790,119 @@ async fn migrates_legacy_v1_snapshot_without_top_tabs_into_main_tab() {
     assert_eq!(state.active_top_tab, Some(state.top_tabs[0].id));
     assert_eq!(state.active_workspace, Some(ws_id));
 }
+
+#[tokio::test]
+async fn open_directory_merges_into_single_gui_window_and_isolates_tab_and_workspace() {
+    let dir = TempDir::new().unwrap();
+    let pty = FakePtyBackend::default();
+    let daemon = make_service(&dir, pty.clone(), RecordingNotifier::default());
+
+    // 1. Before any GUI connects, OpenDirectory reports `gui_already_open = false`.
+    let (cli, _) = daemon.register_client(ClientKind::Cli, false).await;
+    let (tab1_id, ws1_id, pane1_id) = match daemon
+        .handle_request(
+            cli,
+            ClientRequest::OpenDirectory {
+                cwd: r"D:\webcode\asus-plus\.".to_string(),
+                shell_profile_id: None,
+            },
+        )
+        .await
+    {
+        ServerResponse::DirectoryOpened {
+            tab,
+            workspace,
+            pane,
+            gui_already_open,
+        } => {
+            assert!(!gui_already_open);
+            assert_eq!(tab.title, "asus-plus");
+            assert_eq!(workspace.name, "asus-plus");
+            assert_eq!(pane.cwd.as_deref(), Some(r"D:\webcode\asus-plus"));
+            (tab.id, workspace.id, pane.id)
+        }
+        other => panic!("unexpected response: {other:?}"),
+    };
+
+    // 2. Now a GUI client connects and resizes its viewport to 140x42.
+    let (gui, mut gui_events) = daemon.register_client(ClientKind::Gui, true).await;
+    assert_eq!(
+        daemon
+            .handle_request(
+                gui,
+                ClientRequest::ResizePane {
+                    pane_id: pane1_id,
+                    cols: 140,
+                    rows: 42,
+                },
+            )
+            .await,
+        ServerResponse::Ack
+    );
+    while gui_events.as_mut().unwrap().try_recv().is_ok() {}
+
+    // 3. Second OpenDirectory from Explorer right-click detects `gui_already_open = true`,
+    //    spawns at 140x42 immediately, creates an isolated second TopTab + Workspace, and emits ActivatePane!
+    let (tab2_id, ws2_id, pane2_id) = match daemon
+        .handle_request(
+            cli,
+            ClientRequest::OpenDirectory {
+                cwd: r"D:\.".to_string(),
+                shell_profile_id: None,
+            },
+        )
+        .await
+    {
+        ServerResponse::DirectoryOpened {
+            tab,
+            workspace,
+            pane,
+            gui_already_open,
+        } => {
+            assert!(gui_already_open);
+            assert_eq!(tab.title, "D:");
+            assert_eq!(workspace.name, "D:");
+            assert_eq!(pane.cols, 140);
+            assert_eq!(pane.rows, 42);
+            (tab.id, workspace.id, pane.id)
+        }
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_ne!(tab1_id, tab2_id);
+    assert_ne!(ws1_id, ws2_id);
+
+    let mut saw_activate = false;
+    while let Ok(ev) = gui_events.as_mut().unwrap().try_recv() {
+        if let wmux_protocol::ipc::ServerEvent::ActivatePane { pane_id, .. } = ev
+            && pane_id == pane2_id
+        {
+            saw_activate = true;
+        }
+    }
+    assert!(saw_activate, "GUI should receive ActivatePane to restore & focus window");
+
+    // 4. Creating another workspace in the same folder within tab2 disambiguates name (`D:-2`).
+    let ws2_second = match daemon
+        .handle_request(
+            gui,
+            ClientRequest::CreateWorkspace {
+                name: None,
+                cwd: Some(r"D:\".to_string()),
+                shell_profile_id: None,
+            },
+        )
+        .await
+    {
+        ServerResponse::WorkspaceCreated { workspace, .. } => workspace,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(ws2_second.name, "D:-2");
+
+    let state = match daemon.handle_request(gui, ClientRequest::GetState).await {
+        ServerResponse::State(s) => s,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(state.top_tabs.len(), 2);
+    assert_eq!(state.top_tabs[0].workspace_ids, vec![ws1_id]);
+    assert_eq!(state.top_tabs[1].workspace_ids, vec![ws2_id, ws2_second.id]);
+}

@@ -1,8 +1,9 @@
 # `wmux` 产品需求文档（PRD）
 
-> **版本**：v0.1  
+> **版本**：v0.2  
 > **目标平台**：Windows 10 (1903+) / Windows 11 (x64)  
-> **定位**：Windows 原生 GPU 渲染的 AI Agent / 多项目并行终端工作台，内置真 `tmux` 级后台会话持久化引擎。
+> **定位**：Windows 原生 GPU 渲染的 AI Agent / 多项目并行终端工作台，内置真 `tmux` 级后台会话持久化引擎与 AI 终端意图助手。  
+> **增量规格**：[v0.2 增量需求规格说明书（Issues #4、#5）](./issues-20261201-PRD.md)
 
 ---
 
@@ -81,19 +82,37 @@
 - **快捷键双轨配置（`%APPDATA%\wmux\config.toml`）**：默认类 Mac 直达快捷键（`Ctrl+Shift` / `Alt`）+ 可选 `tmux_prefix` 前缀键模式（`ctrl-b` / `ctrl-a`），全量可自定义。
 - **GPU 终端渲染与输入**：DirectWrite 字体渲染 + 中文字体回退 + 24-bit TrueColor + Windows 中文 IME + 选区复制粘贴 + 滚动回看。
 
+### FR-9：多行输入稳定性与守护进程协议自愈（v0.2）
+- 守护进程协议版本握手（`PROTOCOL_VERSION`），升级后自动平滑热重启旧版 `wmuxd.exe`（先落盘快照再拉起新进程）。
+- 新建 Tab / Workspace / 分屏透传客户端真实初始 `(cols, rows)`，消除首帧 ConPTY 二次重排导致的光标错位与底部残留提示符。
+- 规范化多行粘贴（区分 `bracketed_paste` 与传统 Shell 换行符）及 `Shift+Enter` / `Alt+Enter` 多行按键编码，输入时自动归位滚动视口。
+
+### FR-10：独立顶部 Tab 与侧边栏 Workspace 严格隔离（v0.2）
+- 顶部 Tab 拥有完全独立的 `workspace_ids` 与 `active_workspace`，侧边栏展示与 `Alt+1..9` 严格限定于当前顶部 Tab，同目录新建自动追加序号区分。
+
+### FR-11：终端选区点击复制与链接点击跳转（v0.2）
+- 鼠标拖选文本后浮现“复制 / 打开链接 / 问 AI”操作条，并提供终端右键上下文菜单；自动识别 `http(s)://` 链接，悬停高亮下划线，单击调用默认浏览器安全打开。
+
+### FR-12：Windows 资源管理器右键打开目录并合并到单窗口（v0.2）
+- 支持 `HKCU` 免管理员注册/卸载文件夹与磁盘右键菜单（`wmux context-menu install/uninstall` 及 GUI 一键开关）；触发时在当前目录新增独立顶部 Tab + Workspace，自动合并进已打开的 `wmux` 窗口并置顶聚焦。
+
+### FR-13：阿里云风格 AI 终端意图助手与报错诊断（v0.2）
+- Pane 支持 `Shell` / `Agent` 双模式切换（`Ctrl+Shift+I`）与命令助手（`Ctrl+Shift+Y`）；支持自然语言意图生成命令并确认执行、`Shift+Enter` 强制 AI 解析、`💡` 终端报错自动感知与一键诊断，兼容任意 OpenAI 接口（百炼 Qwen / DeepSeek / OpenAI / Ollama）。
+
 ---
 
 ## 4. 非功能需求（NFR）
 
 - **后台资源占用**：`wmuxd.exe` 空载常驻内存 < 25 MB；关闭 GUI 后 GPU 显存占用 = 0 MB。
 - **渲染流畅度**：60+ FPS DirectX GPU 渲染。
-- **零运行时依赖分发**：Release 静态链接 CRT（`+crt-static`），仅依赖 Windows 10/11 系统原生 API。
-- **稳定性**：单个 Shell 异常退出或非法 ANSI 序列不影响 Daemon 与其他 Workspace。
+- **零运行时依赖分发**：Release 静态链接 CRT（`+crt-static`），仅依赖 Windows 10/11 系统原生 API（含 `winhttp.dll` 原生 HTTPS）。
+- **稳定性与安全性**：单个 Shell 异常退出或非法 ANSI 序列不影响 Daemon 与其他 Workspace；外部链接严格校验 `http/https` 协议，AI 密钥日志脱敏。
 
 ---
 
 ## 5. 版本路线图与非目标
 
 - **v0.1**：FR-1 ~ FR-8。
-- **v0.2**：终端内搜索（`Ctrl+Shift+F`）、命令面板（`Ctrl+Shift+P`）、URL 点击、拖拽重排 Tab/Workspace、多主题热重载、双屏多窗口、广播输入。
+- **v0.2（当前版本）**：FR-9 ~ FR-13（多行输入修复、Tab/Workspace 严格隔离、选区点击复制、URL 点击跳转、资源管理器右键打开目录合并单窗口、阿里云风格 AI 终端助手与报错诊断）。
+- **v0.3 规划**：终端内搜索（`Ctrl+Shift+F`）、命令面板（`Ctrl+Shift+P`）、拖拽重排 Tab/Workspace、多主题热重载、广播输入。
 - **非目标**：内置浏览器分屏、内置 SSH/SFTP 管理器、Windows 7/8 支持。

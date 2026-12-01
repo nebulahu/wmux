@@ -9,6 +9,10 @@ use thiserror::Error;
 /// Default maximum IPC frame payload size (16 MiB) to guard against unbounded reads.
 pub const DEFAULT_MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 
+/// Wire protocol & behavioral version used to detect stale background `wmuxd` instances
+/// after an in-place application upgrade.
+pub const PROTOCOL_VERSION: u32 = 2;
+
 pub fn default_pipe_name() -> String {
     let raw_user = std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
@@ -142,6 +146,13 @@ pub enum ClientRequest {
         path: String,
         line: Option<usize>,
     },
+    /// Opens `cwd` in a new independent top-level Tab + Workspace, merging into any
+    /// already-open GUI window and bringing it to the foreground.
+    OpenDirectory {
+        cwd: String,
+        #[serde(default)]
+        shell_profile_id: Option<String>,
+    },
     DaemonStatus,
     ShutdownDaemon,
 }
@@ -172,6 +183,8 @@ pub struct DaemonStatusInfo {
     pub running_pane_count: usize,
     pub dormant_pane_count: usize,
     pub connected_clients: usize,
+    #[serde(default)]
+    pub protocol_version: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -193,6 +206,12 @@ pub enum ServerResponse {
     },
     PaneCreated {
         pane: PaneInfo,
+    },
+    DirectoryOpened {
+        tab: TabInfo,
+        workspace: WorkspaceInfo,
+        pane: PaneInfo,
+        gui_already_open: bool,
     },
     Screen(TerminalScreen),
     CapturedText {

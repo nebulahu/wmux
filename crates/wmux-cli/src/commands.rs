@@ -1,4 +1,7 @@
 use crate::client::DaemonClient;
+use crate::context_menu::{
+    install_context_menu, is_context_menu_installed, resolve_wmux_gui_exe, uninstall_context_menu,
+};
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use wmux_protocol::ipc::{ClientKind, ClientRequest, ServerResponse};
@@ -71,6 +74,18 @@ enum Command {
         pane: Option<String>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+    /// Open a directory in wmux (merges into existing window with a new Tab + Workspace).
+    Open {
+        /// Target directory (defaults to current working directory).
+        path: Option<String>,
+        #[arg(long)]
+        shell: Option<String>,
+    },
+    /// Manage Windows File Explorer right-click ("Open in wmux") integration.
+    ContextMenu {
+        #[command(subcommand)]
+        cmd: ContextMenuCmd,
     },
     Daemon {
         #[command(subcommand)]
@@ -195,6 +210,16 @@ enum DaemonCmd {
     Stop,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
+pub enum ContextMenuCmd {
+    /// Register "Open in wmux" in Windows File Explorer context menu (current user, no UAC).
+    Install,
+    /// Remove "Open in wmux" from Windows File Explorer context menu.
+    Uninstall,
+    /// Check whether Explorer context menu integration is currently installed.
+    Status,
+}
+
 #[derive(Debug, Subcommand)]
 enum TmuxCmd {
     #[command(name = "new-session", alias = "new")]
@@ -269,6 +294,11 @@ pub enum CliAction {
     TmuxKillSession {
         target: String,
     },
+    OpenDirectory {
+        cwd: String,
+        shell: Option<String>,
+    },
+    ContextMenu(ContextMenuCmd),
     StopDaemon,
 }
 
@@ -352,6 +382,42 @@ fn resolve_editor_path(raw: &str) -> String {
     } else {
         raw.to_string()
     }
+}
+
+pub fn resolve_open_directory_arg(raw: &str) -> String {
+    let mut s = raw.trim().trim_matches('"').trim().to_string();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        s = stripped.to_string();
+    }
+    while s.ends_with(r"\.") || s.ends_with("/.") {
+        s.truncate(s.len() - 2);
+    }
+    if s.len() == 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':' {
+        s.push('\\');
+    } else if s.len() > 3 {
+        s = s.trim_end_matches(['\\', '/']).to_string();
+    }
+    if s.is_empty() || s == "." {
+        return std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| ".".to_string());
+    }
+    let p = std::path::Path::new(&s);
+    let candidate = if p.is_relative()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        cwd.join(p)
+    } else {
+        p.to_path_buf()
+    };
+    if let Ok(canon) = std::fs::canonicalize(&candidate) {
+        let canon_str = canon.to_string_lossy();
+        return canon_str
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&canon_str)
+            .to_string();
+    }
+    candidate.to_string_lossy().into_owned()
 }
 
 fn translate_tmux_keys(keys: &[String]) -> Vec<u8> {
@@ -506,6 +572,12 @@ where
                 line,
             })
         }
+        Command::Open { path, shell } => {
+            let raw = path.unwrap_or_else(|| ".".to_string());
+            let cwd = resolve_open_directory_arg(&raw);
+            CliAction::OpenDirectory { cwd, shell }
+        }
+        Command::ContextMenu { cmd } => CliAction::ContextMenu(cmd),
         Command::Daemon { cmd } => match cmd {
             DaemonCmd::Status => CliAction::Direct(ClientRequest::DaemonStatus),
             DaemonCmd::Stop => CliAction::StopDaemon,
@@ -576,6 +648,44 @@ pub async fn run_cli(args: Vec<String>) -> Result<String> {
         .ok()
         .and_then(|s| PaneId::parse(&s).ok());
     let inv = parse_args(&args, env_pane)?;
+
+    if let CliAction::ContextMenu(cmd) = inv.action {
+        return match cmd {
+            ContextMenuCmd::Install => {
+                let exe = install_context_menu(None)?;
+                if inv.json {
+                    Ok(serde_json::json!({
+                        "installed": true,
+                        "exe": exe.to_string_lossy()
+                    })
+                    .to_string())
+                } else {
+                    Ok(format!(
+                        "Explorer right-click menu installed for {}",
+                        exe.display()
+                    ))
+                }
+            }
+            ContextMenuCmd::Uninstall => {
+                uninstall_context_menu()?;
+                if inv.json {
+                    Ok(serde_json::json!({ "installed": false }).to_string())
+                } else {
+                    Ok("Explorer right-click menu removed".to_string())
+                }
+            }
+            ContextMenuCmd::Status => {
+                let installed = is_context_menu_installed();
+                if inv.json {
+                    Ok(serde_json::json!({ "installed": installed }).to_string())
+                } else if installed {
+                    Ok("installed".to_string())
+                } else {
+                    Ok("not_installed".to_string())
+                }
+            }
+        };
+    }
 
     if matches!(inv.action, CliAction::StopDaemon) {
         let client = DaemonClient::connect_existing(None, ClientKind::Cli, false).await?;
@@ -685,7 +795,26 @@ pub async fn run_cli(args: Vec<String>) -> Result<String> {
                 })
                 .await?
         }
-        CliAction::StopDaemon => unreachable!(),
+        CliAction::OpenDirectory { cwd, shell } => {
+            allow_foreground_handoff();
+            let resp = client
+                .request(ClientRequest::OpenDirectory {
+                    cwd,
+                    shell_profile_id: shell,
+                })
+                .await?;
+            if let ServerResponse::DirectoryOpened {
+                ref pane,
+                gui_already_open,
+                ..
+            } = resp
+                && !gui_already_open
+            {
+                let _ = spawn_detached_gui_for_pane(pane.id);
+            }
+            resp
+        }
+        CliAction::ContextMenu(_) | CliAction::StopDaemon => unreachable!(),
     };
 
     format_response(resp, inv.json)
@@ -730,6 +859,15 @@ fn format_response(resp: ServerResponse, json: bool) -> Result<String> {
         ServerResponse::TabCreated { tab, pane } => {
             Ok(format!("tab {} ({}) created with pane {}", tab.id, tab.title, pane.id))
         }
+        ServerResponse::DirectoryOpened {
+            tab,
+            workspace,
+            pane,
+            gui_already_open,
+        } => Ok(format!(
+            "opened directory in tab {} ({}) / workspace {} ({}) / pane {} (merged={gui_already_open})",
+            tab.id, tab.title, workspace.id, workspace.name, pane.id
+        )),
         ServerResponse::PaneCreated { pane } => Ok(format!("pane {} created", pane.id)),
         ServerResponse::Status(s) => Ok(format!(
             "wmuxd pid={} pipe={} workspaces={} running_panes={} dormant_panes={} clients={}",
@@ -743,4 +881,36 @@ fn format_response(resp: ServerResponse, json: bool) -> Result<String> {
         ServerResponse::Error { code, message } => bail!("[{code}] {message}"),
         other => Ok(serde_json::to_string_pretty(&other)?),
     }
+}
+
+#[cfg(windows)]
+fn allow_foreground_handoff() {
+    const ASFW_ANY: u32 = 0xFFFF_FFFF;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn AllowSetForegroundWindow(process_id: u32) -> i32;
+    }
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+}
+
+#[cfg(not(windows))]
+fn allow_foreground_handoff() {}
+
+fn spawn_detached_gui_for_pane(pane_id: PaneId) -> Result<()> {
+    let exe = resolve_wmux_gui_exe()?;
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(["--focus-pane", &pane_id.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(DETACHED_PROCESS);
+    }
+    cmd.spawn()?;
+    Ok(())
 }

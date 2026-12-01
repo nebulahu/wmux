@@ -8,9 +8,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
 use wmux_protocol::ipc::{
-    ClientKind, ClientRequest, DaemonStateSnapshot, DaemonStatusInfo, ServerEvent, ServerResponse,
+    ClientKind, ClientRequest, DaemonStateSnapshot, DaemonStatusInfo, PROTOCOL_VERSION, ServerEvent,
+    ServerResponse,
 };
-use wmux_protocol::layout::SplitTree;
+use wmux_protocol::layout::{SplitAxis, SplitTree};
 use wmux_protocol::model::{
     AgentStatus, GitInfo, NotificationRecord, PaneId, PaneInfo, PaneLifecycle, ShellProfile, TabId,
     TabInfo, TopTabInfo, WorkspaceId, WorkspaceInfo,
@@ -122,6 +123,7 @@ struct LiveWorkspace {
 
 struct InnerState {
     next_client_id: u64,
+    default_pane_size: (u16, u16),
     top_tab_order: Vec<TabId>,
     active_top_tab: Option<TabId>,
     top_tabs: HashMap<TabId, LiveTopTab>,
@@ -138,6 +140,7 @@ impl InnerState {
     fn new() -> Self {
         Self {
             next_client_id: 1,
+            default_pane_size: (120, 36),
             top_tab_order: Vec::new(),
             active_top_tab: None,
             top_tabs: HashMap::new(),
@@ -177,6 +180,51 @@ impl InnerState {
         loop {
             let candidate = format!("tab-{n}");
             if !self.top_tabs.values().any(|t| t.title == candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    fn unique_top_tab_title(&self, preferred: &str) -> String {
+        let base = preferred.trim();
+        if base.is_empty() {
+            return self.next_auto_top_tab_title();
+        }
+        if !self.top_tabs.values().any(|t| t.title == base) {
+            return base.to_string();
+        }
+        let mut n = 2usize;
+        loop {
+            let candidate = format!("{base}-{n}");
+            if !self.top_tabs.values().any(|t| t.title == candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    fn unique_workspace_name_in_tab(&self, top_tab_id: Option<TabId>, base: &str) -> String {
+        let Some(tid) = top_tab_id else {
+            return base.to_string();
+        };
+        let Some(tt) = self.top_tabs.get(&tid) else {
+            return base.to_string();
+        };
+        let exists = |candidate: &str| {
+            tt.workspace_order.iter().any(|wid| {
+                self.workspaces
+                    .get(wid)
+                    .is_some_and(|w| w.name == candidate)
+            })
+        };
+        if !exists(base) {
+            return base.to_string();
+        }
+        let mut n = 2usize;
+        loop {
+            let candidate = format!("{base}-{n}");
+            if !exists(&candidate) {
                 return candidate;
             }
             n += 1;
@@ -955,16 +1003,19 @@ impl DaemonService {
                 let explicit_name = name
                     .map(|n| n.trim().to_string())
                     .filter(|n| !n.is_empty());
+                let target_top_id = guard
+                    .active_top_tab
+                    .filter(|tid| guard.top_tabs.contains_key(tid));
                 let ws_name = explicit_name.unwrap_or_else(|| {
-                    resolved_cwd
-                        .as_deref()
-                        .and_then(|p| std::path::Path::new(p).file_name())
-                        .and_then(|s| s.to_str())
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| format!("workspace-{}", guard.workspace_order.len() + 1))
+                    let base = folder_display_name(
+                        resolved_cwd.as_deref(),
+                        format!("workspace-{}", guard.workspace_order.len() + 1),
+                    );
+                    guard.unique_workspace_name_in_tab(target_top_id, &base)
                 });
 
-                let mut term = TerminalEngine::new(pane_id, 120, 36);
+                let (init_cols, init_rows) = guard.default_pane_size;
+                let mut term = TerminalEngine::new(pane_id, init_cols, init_rows);
                 term.set_initial_cwd(resolved_cwd.clone());
                 let mut pane = LivePane {
                     id: pane_id,
@@ -1171,14 +1222,13 @@ impl DaemonService {
                 let pane_id = PaneId::new();
 
                 let top_tab_title = explicit_title.unwrap_or_else(|| guard.next_auto_top_tab_title());
-                let ws_name = resolved_cwd
-                    .as_deref()
-                    .and_then(|p| std::path::Path::new(p).file_name())
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| format!("workspace-{}", guard.workspace_order.len() + 1));
+                let ws_name = folder_display_name(
+                    resolved_cwd.as_deref(),
+                    format!("workspace-{}", guard.workspace_order.len() + 1),
+                );
 
-                let mut term = TerminalEngine::new(pane_id, 120, 36);
+                let (init_cols, init_rows) = guard.default_pane_size;
+                let mut term = TerminalEngine::new(pane_id, init_cols, init_rows);
                 term.set_initial_cwd(resolved_cwd.clone());
                 let mut pane = LivePane {
                     id: pane_id,
@@ -1422,13 +1472,15 @@ impl DaemonService {
                 shell_profile_id,
             } => {
                 let mut guard = self.inner.lock().await;
-                let Some((ws_id, tab_id, inherited_cwd, inherited_shell)) =
+                let Some((ws_id, tab_id, inherited_cwd, inherited_shell, parent_cols, parent_rows)) =
                     guard.panes.get(&pane_id).map(|p| {
                         (
                             p.workspace_id,
                             p.tab_id,
                             p.terminal.cwd().map(|s| s.to_string()),
                             p.shell.clone(),
+                            p.terminal.cols(),
+                            p.terminal.rows(),
                         )
                     })
                 else {
@@ -1439,8 +1491,12 @@ impl DaemonService {
                     Some(id) => self.resolve_shell(Some(id)),
                     None => inherited_shell,
                 };
+                let (split_cols, split_rows) = match axis {
+                    SplitAxis::Horizontal => ((parent_cols / 2).max(4), parent_rows.max(2)),
+                    SplitAxis::Vertical => (parent_cols.max(4), (parent_rows / 2).max(2)),
+                };
                 let new_pane_id = PaneId::new();
-                let mut term = TerminalEngine::new(new_pane_id, 80, 24);
+                let mut term = TerminalEngine::new(new_pane_id, split_cols, split_rows);
                 term.set_initial_cwd(cwd.or(inherited_cwd));
                 let mut new_pane = LivePane {
                     id: new_pane_id,
@@ -1623,6 +1679,15 @@ impl DaemonService {
                 rows,
             } => {
                 let mut guard = self.inner.lock().await;
+                let Some(tab_id) = guard.panes.get(&pane_id).map(|p| p.tab_id) else {
+                    return err_not_found("pane");
+                };
+                let is_full_viewport = guard.tabs.get(&tab_id).is_some_and(|t| {
+                    t.layout.zoomed_pane == Some(pane_id) || t.layout.pane_ids().len() == 1
+                });
+                if is_full_viewport && cols >= 20 && rows >= 5 {
+                    guard.default_pane_size = (cols, rows);
+                }
                 let Some(pane) = guard.panes.get_mut(&pane_id) else {
                     return err_not_found("pane");
                 };
@@ -1636,17 +1701,27 @@ impl DaemonService {
             }
             ClientRequest::SendInput { pane_id, data } => {
                 self.ensure_pane_awake(pane_id).await;
-                let guard = self.inner.lock().await;
-                let Some(pane) = guard.panes.get(&pane_id) else {
-                    return err_not_found("pane");
-                };
-                if let Some(pty) = &pane.pty
-                    && let Err(err) = pty.write(&data)
+                let mut guard = self.inner.lock().await;
+                let mut snapped_screen = None;
                 {
-                    return ServerResponse::Error {
-                        code: "pty_write_failed".to_string(),
-                        message: format!("{err:#}"),
+                    let Some(pane) = guard.panes.get_mut(&pane_id) else {
+                        return err_not_found("pane");
                     };
+                    if pane.terminal.display_offset() > 0 {
+                        pane.terminal.scroll_to_bottom();
+                        snapped_screen = Some(pane.terminal.snapshot_screen());
+                    }
+                    if let Some(pty) = &pane.pty
+                        && let Err(err) = pty.write(&data)
+                    {
+                        return ServerResponse::Error {
+                            code: "pty_write_failed".to_string(),
+                            message: format!("{err:#}"),
+                        };
+                    }
+                }
+                if let Some(screen) = snapped_screen {
+                    guard.broadcast(ServerEvent::ScreenUpdated(screen));
                 }
                 ServerResponse::Ack
             }
@@ -1804,6 +1879,119 @@ impl DaemonService {
                 });
                 ServerResponse::Ack
             }
+            ClientRequest::OpenDirectory {
+                cwd,
+                shell_profile_id,
+            } => {
+                let resolved_cwd = normalize_directory_path(&cwd);
+                if resolved_cwd.is_empty() {
+                    return ServerResponse::Error {
+                        code: "invalid_path".to_string(),
+                        message: "directory path cannot be empty".to_string(),
+                    };
+                }
+
+                let shell = self.resolve_shell(shell_profile_id.as_deref());
+                let mut guard = self.inner.lock().await;
+                let gui_already_open = guard
+                    .clients
+                    .values()
+                    .any(|c| c.kind == ClientKind::Gui);
+
+                let top_tab_id = TabId::new();
+                let ws_id = WorkspaceId::new();
+                let inner_tab_id = TabId::new();
+                let pane_id = PaneId::new();
+
+                let base_name = folder_display_name(
+                    Some(&resolved_cwd),
+                    guard.next_auto_top_tab_title(),
+                );
+                let top_tab_title = guard.unique_top_tab_title(&base_name);
+                let ws_name = base_name;
+
+                let (init_cols, init_rows) = guard.default_pane_size;
+                let mut term = TerminalEngine::new(pane_id, init_cols, init_rows);
+                term.set_initial_cwd(Some(resolved_cwd.clone()));
+                let mut pane = LivePane {
+                    id: pane_id,
+                    tab_id: inner_tab_id,
+                    workspace_id: ws_id,
+                    title: shell.name.clone(),
+                    shell,
+                    lifecycle: PaneLifecycle::Dormant,
+                    agent_status: AgentStatus::Idle,
+                    status_message: None,
+                    unread: false,
+                    terminal: term,
+                    pty: None,
+                };
+                if let Err(err) = self.spawn_pty_into_pane(&mut pane) {
+                    return ServerResponse::Error {
+                        code: "spawn_failed".to_string(),
+                        message: format!("{err:#}"),
+                    };
+                }
+                let pane_info = pane.info();
+                guard.panes.insert(pane_id, pane);
+                guard.tabs.insert(
+                    inner_tab_id,
+                    LiveTab {
+                        id: inner_tab_id,
+                        workspace_id: ws_id,
+                        title: top_tab_title.clone(),
+                        active_pane: pane_id,
+                        layout: SplitTree::single(pane_id),
+                    },
+                );
+                guard.workspace_order.push(ws_id);
+                guard.workspaces.insert(
+                    ws_id,
+                    LiveWorkspace {
+                        id: ws_id,
+                        name: ws_name,
+                        active_tab: inner_tab_id,
+                        tab_order: vec![inner_tab_id],
+                        git: None,
+                    },
+                );
+                guard.top_tab_order.push(top_tab_id);
+                guard.top_tabs.insert(
+                    top_tab_id,
+                    LiveTopTab {
+                        id: top_tab_id,
+                        title: top_tab_title.clone(),
+                        active_workspace: Some(ws_id),
+                        workspace_order: vec![ws_id],
+                    },
+                );
+                guard.active_top_tab = Some(top_tab_id);
+                guard.active_workspace = Some(ws_id);
+
+                let tab_info = TabInfo {
+                    id: top_tab_id,
+                    workspace_id: ws_id,
+                    title: top_tab_title,
+                    active_pane: pane_id,
+                    layout: SplitTree::single(pane_id),
+                };
+                let ws_info = guard.build_workspace_info(ws_id).unwrap();
+                let state = guard.state_snapshot();
+                guard.broadcast(ServerEvent::StateChanged(state));
+                guard.broadcast(ServerEvent::ActivatePane {
+                    workspace_id: ws_id,
+                    tab_id: inner_tab_id,
+                    pane_id,
+                });
+                persist_needed = true;
+                git_probe = Some((ws_id, resolved_cwd));
+                ServerResponse::DirectoryOpened {
+                    tab: tab_info,
+                    workspace: ws_info,
+                    pane: pane_info,
+                    gui_already_open,
+                }
+            }
             ClientRequest::DaemonStatus => {
                 let guard = self.inner.lock().await;
                 let running_pane_count = guard
@@ -1823,6 +2011,7 @@ impl DaemonService {
                     running_pane_count,
                     dormant_pane_count,
                     connected_clients: guard.clients.len(),
+                    protocol_version: PROTOCOL_VERSION,
                 })
             }
             ClientRequest::ShutdownDaemon => {
@@ -1862,4 +2051,64 @@ fn err_not_found(kind: &str) -> ServerResponse {
         code: "not_found".to_string(),
         message: format!("{kind} not found"),
     }
+}
+
+/// Cleans up Explorer / CLI directory arguments (including `D:\"`, `D:\.`, `\\?\E:\repo`, etc.)
+/// into a canonical Windows/POSIX path without extended-length `\\?\` prefixes that break `cmd.exe`.
+pub fn normalize_directory_path(raw: &str) -> String {
+    let mut s = raw.trim().trim_matches('"').trim().to_string();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        s = stripped.to_string();
+    }
+    while s.ends_with(r"\.") || s.ends_with("/.") {
+        s.truncate(s.len() - 2);
+    }
+    // Preserve Windows drive root `D:\`, strip trailing slash on normal subdirectories `D:\foo\`.
+    if s.len() == 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':' {
+        s.push('\\');
+    } else if s.len() > 3 {
+        s = s.trim_end_matches(['\\', '/']).to_string();
+    }
+    if s.is_empty() {
+        return String::new();
+    }
+    let path = std::path::Path::new(&s);
+    let resolved = if path.is_relative()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    if let Ok(canon) = std::fs::canonicalize(&resolved) {
+        let canon_str = canon.to_string_lossy();
+        return canon_str
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&canon_str)
+            .to_string();
+    }
+    resolved.to_string_lossy().into_owned()
+}
+
+pub fn folder_display_name(cwd: Option<&str>, fallback: String) -> String {
+    let Some(raw) = cwd else {
+        return fallback;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return fallback;
+    }
+    if let Some(name) = std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+    {
+        return name.to_string();
+    }
+    // Handle Windows drive roots such as `D:\` -> `D:`
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return format!("{}:", bytes[0] as char);
+    }
+    fallback
 }

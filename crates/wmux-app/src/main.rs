@@ -3,18 +3,30 @@ use gpui::{
 };
 use wmux_app::config::AppConfig;
 use wmux_app::ui::app_view::WmuxApp;
+use wmux_app::ui::win32_window;
+use wmux_cli::client::DaemonClient;
+use wmux_cli::commands::resolve_open_directory_arg;
+use wmux_protocol::ipc::{ClientKind, ClientRequest, ServerResponse};
 use wmux_protocol::model::PaneId;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
-    // Unified binary: if invoked with a CLI subcommand (anything other than empty or `--focus-pane`),
-    // run fast headless CLI path without initializing GPU/DirectX.
+    // Unified binary:
+    // - No args or `--focus-pane <id>`: launch GUI window
+    // - `--open-dir <path>` (invoked by Windows Explorer right-click): merge into an existing
+    //   GUI window if one is open, or launch this GUI window directly focused on the new tab
+    // - Any other args: fast headless CLI path without initializing GPU/DirectX
     let mut focus_pane: Option<PaneId> = None;
+    let mut open_dir_target: Option<String> = None;
     let is_gui_launch = match args.as_slice() {
         [_] => true,
         [_, flag, id] if flag == "--focus-pane" => {
             focus_pane = PaneId::parse(id).ok();
+            true
+        }
+        [_, flag, raw_dir] if flag == "--open-dir" => {
+            open_dir_target = Some(resolve_open_directory_arg(raw_dir));
             true
         }
         _ => false,
@@ -41,14 +53,55 @@ fn main() {
 
     detach_console_if_launched_directly();
 
+    let config = AppConfig::load_or_create_default();
+
+    if let Some(dir) = open_dir_target {
+        win32_window::allow_any_foreground_window();
+        let default_shell = config.default_shell.clone();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("failed to start open-dir runtime");
+        let merged = rt.block_on(async move {
+            let client = DaemonClient::connect_or_spawn(None, ClientKind::Cli, false).await?;
+            match client
+                .request(ClientRequest::OpenDirectory {
+                    cwd: dir,
+                    shell_profile_id: default_shell,
+                })
+                .await?
+            {
+                ServerResponse::DirectoryOpened {
+                    pane,
+                    gui_already_open,
+                    ..
+                } => Ok::<(PaneId, bool), anyhow::Error>((pane.id, gui_already_open)),
+                ServerResponse::Error { code, message } => {
+                    anyhow::bail!("[{code}] {message}")
+                }
+                other => anyhow::bail!("unexpected daemon response: {other:?}"),
+            }
+        });
+        match merged {
+            Ok((_, true)) => {
+                // Existing wmux GUI window received the new Tab + Workspace and brought itself forward.
+                return;
+            }
+            Ok((pane_id, false)) => {
+                focus_pane = Some(pane_id);
+            }
+            Err(err) => {
+                eprintln!("failed to open directory in wmux: {err:#}");
+            }
+        }
+    }
+
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .try_init();
-
-    let config = AppConfig::load_or_create_default();
 
     Application::new().run(move |cx: &mut App| {
         cx.on_window_closed(|cx| {
@@ -74,6 +127,7 @@ fn main() {
 
         let cfg_clone = config.clone();
         cx.open_window(options, move |window, cx| {
+            win32_window::register_main_window(window);
             let entity = cx.new(|cx| WmuxApp::new(cfg_clone, focus_pane, window, cx));
             window.on_window_should_close(cx, |_, cx| {
                 cx.quit();

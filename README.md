@@ -3,8 +3,11 @@
 Windows 原生 GPU 渲染（Rust + GPUI / DirectX）的 AI Agent / 多项目并行终端工作台，内置真 `tmux` 级独立后台守护进程（`wmuxd.exe`）。
 
 ## 核心特性
-- **真后台会话持久化**：独立 `wmuxd.exe` 守护进程托管全部 ConPTY 会话与服务端终端状态机（`alacritty_terminal`）；关闭 GUI 窗口后彻底退出 `wmux.exe`（零显存/GUI 内存占用），重新打开瞬间无损恢复所有屏幕内容与滚动历史。
-- **三层工作区管理（1:1 映射 tmux）**：左侧 Workspace 侧边栏（Session）→ 顶部 Tab 栏（Window）→ 自由水平/垂直二叉树分屏（Pane），支持鼠标拖拽调比例与 Pane Zoom 缩放。
+- **真后台会话持久化**：独立 `wmuxd.exe` 守护进程托管全部 ConPTY 会话与服务端终端状态机（`alacritty_terminal`），支持跨版本自动平滑热升级；关闭 GUI 窗口后彻底退出 `wmux.exe`（零显存/GUI 内存占用），重新打开瞬间无损恢复所有屏幕内容与滚动历史。
+- **独立多标签 + 三层工作区隔离**：顶部独立 Tab 栏（每个 Tab 拥有专属隔离的左侧 Workspace 列表）→ 自由水平/垂直二叉树分屏（Pane），支持鼠标拖拽调比例与 Pane Zoom 缩放。
+- **阿里云风格 AI 终端意图助手**：内置 `Shell` / `Agent` 双模式切换（`Ctrl+Shift+I`）、AI 命令助手（`Ctrl+Shift+Y`）与 `💡` 终端报错自动感知诊断；支持自然语言生成适配当前 Shell 的命令并确认执行，兼容百炼通义千问 Qwen、DeepSeek、OpenAI 与本地 Ollama。
+- **Windows 资源管理器右键直达合并**：支持免管理员权限一键注册文件夹/磁盘右键菜单（`在此处打开 wmux`），触发后自动在目标目录创建新 Tab + Workspace 并合并置顶至现有单窗口。
+- **现代交互细节**：拖选文本自动弹出悬浮「复制 / 打开链接 / 问 AI」操作条，自动识别终端内 `http(s)://` 链接悬停高亮并单击跳转默认浏览器，内置轻量代码编辑器（支持 `vi` / `vim` 直调）。
 - **跨重启惰性恢复**：自动落盘工作区骨架快照至 `%APPDATA%\wmux\snapshot.json`，电脑重启后按需惰性唤醒各 Workspace 的 Shell。
 - **AI Agent 状态感知与通知**：自动解析 `OSC 7/9/99/777/133` 与 `BEL`，并提供 `wmux status` / `wmux notify` 供 Claude Code / Codex / Gemini CLI Hooks 上报状态与触发 Windows Toast 系统通知（点击通知直达目标 Pane）。
 - **语义 CLI + `tmux` 子命令兼容**：支持 `--json` 输出以及常用 `tmux` 子命令（`new-session`、`split-window`、`send-keys`、`capture-pane`、`list-panes` 等）。
@@ -21,10 +24,12 @@ Windows 原生 GPU 渲染（Rust + GPUI / DirectX）的 AI Agent / 多项目并�
 | 关闭当前 Pane | `Ctrl+Shift+W` | `Prefix` → `x` |
 | Pane 缩放（Zoom） | `Ctrl+Shift+Z` | `Prefix` → `z` |
 | 折叠/展开侧边栏 | `Ctrl+Shift+B` | — |
+| 切换 AI Agent 终端模式 | `Ctrl+Shift+I` | — |
+| 唤出 AI 命令助手 | `Ctrl+Shift+Y` | — |
 | 打开/关闭使用与快捷键说明 | `Ctrl+Shift+H`（或标题栏 `? 说明`） | `Prefix` → `?` |
 | 切换相邻 Pane 焦点 | `Alt + 方向键` | `Prefix` → 方向键 |
-| 切换 Workspace | `Alt + 1..9` | `Prefix` → `1..9` |
-| 复制 / 粘贴 | `Ctrl+Shift+C` / `Ctrl+Shift+V`（或右键粘贴） | — |
+| 切换当前 Tab 内 Workspace | `Alt + 1..9` | `Prefix` → `1..9` |
+| 复制 / 粘贴 | `Ctrl+Shift+C`（或选区悬浮复制） / `Ctrl+Shift+V`（或右键菜单） | — |
 
 ## 常用 CLI 示例
 
@@ -34,6 +39,13 @@ wmux
 
 # 查看所有工作区（JSON 格式，方便脚本与 AI Agent 编排）
 wmux --json workspace list
+
+# 在指定目录打开并合并到现有 wmux 窗口（新增独立 Tab + Workspace）
+wmux open .
+
+# 注册 / 移除 Windows 资源管理器右键菜单（当前用户免 UAC）
+wmux context-menu install
+wmux context-menu uninstall
 
 # 在 AI Agent Hook 中上报状态与发送系统通知（自动读取 $WMUX_PANE_ID）
 wmux status --state waiting --message "等待审批文件修改"

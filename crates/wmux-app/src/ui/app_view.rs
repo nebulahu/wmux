@@ -1,11 +1,20 @@
+use crate::ai::{
+    AiQueryContext, InputRoute, classify_agent_input, detect_terminal_error, extract_screen_text,
+    query_ai_blocking,
+};
 use crate::config::{AppAction, AppConfig, KeyOutcome, KeymapRouter};
+use crate::ui::ai_panel::{
+    AiAssistantController, AiDialogKeyOutcome, AiInputKeyOutcome, AiSettingsModal,
+    render_ai_mode_help_popover, render_ai_settings_modal, render_pane_ai_footer,
+};
 use crate::ui::bridge::{DaemonBridge, DaemonUpdate};
 use crate::ui::code_editor::{CodeEditorState, EditorKeyOutcome, render_code_editor_modal};
 use crate::ui::guide_modal::render_guide_modal;
-use crate::ui::key_encoding::{encode_keystroke_to_pty, to_config_keystroke};
+use crate::ui::key_encoding::{encode_keystroke_to_pty, encode_paste_payload, to_config_keystroke};
 use crate::ui::terminal_element::{
     CursorBlinkState, GridSelection, TerminalCanvas, TerminalMetrics, resolve_terminal_font_family,
 };
+use crate::ui::terminal_links::{DetectedUrl, extract_first_url_from_text, find_url_at_cell};
 use crate::ui::theme::Theme;
 use crate::ui::win32_window;
 use crate::ui::workspace_dialogs::{
@@ -42,6 +51,13 @@ struct ActiveSplitDrag {
     container_span: f32,
 }
 
+#[derive(Debug, Clone)]
+struct PaneContextMenu {
+    pane_id: PaneId,
+    position: Point<Pixels>,
+    url: Option<String>,
+}
+
 pub struct WmuxApp {
     config: AppConfig,
     resolved_font_family: SharedString,
@@ -58,6 +74,11 @@ pub struct WmuxApp {
     show_guide: bool,
     selection: Option<GridSelection>,
     selecting_pane: Option<PaneId>,
+    had_selection_before_click: bool,
+    hovered_link: Option<(PaneId, DetectedUrl)>,
+    context_menu: Option<PaneContextMenu>,
+    toast_banner: Option<(String, u64)>,
+    explorer_menu_installed: bool,
     ime_preedit: Option<String>,
     active_drag: Option<ActiveSplitDrag>,
     connection_error: Option<String>,
@@ -65,6 +86,7 @@ pub struct WmuxApp {
     cursor_blink: CursorBlinkState,
     dialogs: WorkspaceDialogController,
     editor: Option<CodeEditorState>,
+    pub ai: AiAssistantController,
 }
 
 impl WmuxApp {
@@ -113,7 +135,14 @@ impl WmuxApp {
                     .await;
                 let res = this.update(cx, |app, cx| {
                     let now = app.elapsed_ms();
-                    if app.cursor_blink.advance(now) {
+                    let mut dirty = app.cursor_blink.advance(now);
+                    if let Some((_, expires_ms)) = &app.toast_banner
+                        && now >= *expires_ms
+                    {
+                        app.toast_banner = None;
+                        dirty = true;
+                    }
+                    if dirty {
                         cx.notify();
                     }
                 });
@@ -130,6 +159,8 @@ impl WmuxApp {
             &config.font_family,
             &available_fonts,
         ));
+
+        let explorer_menu_installed = wmux_cli::context_menu::is_context_menu_installed();
 
         Self {
             config,
@@ -153,6 +184,11 @@ impl WmuxApp {
             show_guide,
             selection: None,
             selecting_pane: None,
+            had_selection_before_click: false,
+            hovered_link: None,
+            context_menu: None,
+            toast_banner: None,
+            explorer_menu_installed,
             ime_preedit: None,
             active_drag: None,
             connection_error: None,
@@ -160,6 +196,7 @@ impl WmuxApp {
             cursor_blink: CursorBlinkState::new(0, 530),
             dialogs: WorkspaceDialogController::default(),
             editor: None,
+            ai: AiAssistantController::default(),
         }
     }
 
@@ -338,6 +375,217 @@ impl WmuxApp {
         cx.notify();
     }
 
+    pub fn show_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        let expires = self.elapsed_ms() + 1800;
+        self.toast_banner = Some((message.into(), expires));
+        cx.notify();
+    }
+
+    pub fn copy_text_with_toast(&mut self, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.selection = None;
+        self.context_menu = None;
+        self.show_toast("✓ 已复制到剪贴板", cx);
+    }
+
+    pub fn copy_active_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.extract_selected_text() {
+            self.copy_text_with_toast(text, cx);
+        }
+    }
+
+    pub fn toggle_explorer_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.explorer_menu_installed {
+            match wmux_cli::context_menu::uninstall_context_menu() {
+                Ok(()) => {
+                    self.explorer_menu_installed = false;
+                    self.show_toast("已移除 Windows 资源管理器右键菜单", cx);
+                }
+                Err(err) => {
+                    self.show_toast(format!("移除右键菜单失败: {err}"), cx);
+                }
+            }
+        } else {
+            match wmux_cli::context_menu::install_context_menu(None) {
+                Ok(_) => {
+                    self.explorer_menu_installed = true;
+                    self.show_toast("✓ 已注册右键菜单「在此处打开 wmux」", cx);
+                }
+                Err(err) => {
+                    self.show_toast(format!("注册右键菜单失败: {err}"), cx);
+                }
+            }
+        }
+    }
+
+    pub fn open_ai_settings(&mut self, cx: &mut Context<Self>) {
+        self.show_guide = false;
+        self.context_menu = None;
+        self.ime_preedit = None;
+        self.ai.settings_modal = Some(AiSettingsModal::from_config(&self.config.ai));
+        self.reset_cursor_blink();
+        cx.notify();
+    }
+
+    pub fn close_ai_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ai.settings_modal = None;
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn save_ai_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(modal) = self.ai.settings_modal.take() {
+            let updated = modal.to_config(true);
+            if let Err(err) = AppConfig::save_ai_config(&updated) {
+                tracing::warn!("failed to persist [ai] config: {err}");
+            }
+            self.config.ai = updated;
+            self.ai.error_banner = None;
+            self.show_toast("✓ AI 模型配置已保存", cx);
+        }
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn send_command_to_pane(
+        &mut self,
+        pane_id: PaneId,
+        cmd: &str,
+        execute: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut data = cmd.replace("\r\n", "\r").replace('\n', "\r").into_bytes();
+        if execute {
+            data.push(b'\r');
+        }
+        self.selection = None;
+        self.reset_cursor_blink();
+        self.bridge.send(ClientRequest::SendInput { pane_id, data });
+        cx.notify();
+    }
+
+    pub fn submit_ai_bar_input(
+        &mut self,
+        pane_id: PaneId,
+        raw_input: String,
+        force_ai: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(route) = classify_agent_input(&raw_input, force_ai) else {
+            return;
+        };
+        match route {
+            InputRoute::DirectShellCommand(cmd) => {
+                self.send_command_to_pane(pane_id, &cmd, true, cx);
+            }
+            InputRoute::AiIntentQuery(query) => {
+                let snippet = self
+                    .screens
+                    .get(&pane_id)
+                    .map(|s| extract_screen_text(&s.rows_data, 25))
+                    .unwrap_or_default();
+                self.spawn_ai_query(pane_id, query, snippet, false, cx);
+            }
+        }
+    }
+
+    pub fn diagnose_pane_error(
+        &mut self,
+        pane_id: PaneId,
+        summary_line: String,
+        snippet: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.ai.assistant_drawer_pane = Some(pane_id);
+        let prompt = format!("请分析以下终端报错原因并给出修复命令：{summary_line}");
+        self.spawn_ai_query(pane_id, prompt, snippet, true, cx);
+    }
+
+    pub fn ask_ai_about_selection(&mut self, pane_id: PaneId, selected: String, cx: &mut Context<Self>) {
+        self.selection = None;
+        self.context_menu = None;
+        self.ai.assistant_drawer_pane = Some(pane_id);
+        let prompt = format!("请解释以下终端选中内容，若包含报错或需求请给出对应可执行命令：\n{selected}");
+        let snippet = self
+            .screens
+            .get(&pane_id)
+            .map(|s| extract_screen_text(&s.rows_data, 20))
+            .unwrap_or_default();
+        self.spawn_ai_query(pane_id, prompt, snippet, false, cx);
+    }
+
+    fn spawn_ai_query(
+        &mut self,
+        pane_id: PaneId,
+        user_prompt: String,
+        terminal_snippet: String,
+        is_error_diagnosis: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.config.ai.is_ready() {
+            self.ai.error_banner = Some((
+                pane_id,
+                "尚未配置 AI API Key，请先在「AI 设置」中配置百炼 Qwen / DeepSeek / OpenAI 或本地 Ollama".to_string(),
+            ));
+            self.open_ai_settings(cx);
+            return;
+        }
+
+        let info = self.pane_info(pane_id);
+        let shell_name = info
+            .map(|p| p.shell.name.clone())
+            .unwrap_or_else(|| "PowerShell".to_string());
+        let cwd = info
+            .and_then(|p| p.cwd.clone())
+            .or_else(|| self.active_workspace().and_then(|w| w.cwd.clone()));
+
+        let query_ctx = AiQueryContext {
+            shell_name,
+            cwd,
+            terminal_snippet,
+            user_prompt,
+            is_error_diagnosis,
+        };
+        let ai_cfg = self.config.ai.clone();
+
+        self.ai.request_seq = self.ai.request_seq.wrapping_add(1);
+        let seq = self.ai.request_seq;
+        self.ai.loading_pane = Some(pane_id);
+        self.ai.suggestion = None;
+        self.ai.error_banner = None;
+        cx.notify();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        std::thread::Builder::new()
+            .name("wmux-ai-req".to_string())
+            .spawn(move || {
+                let res = query_ai_blocking(&ai_cfg, &query_ctx);
+                let _ = tx.send(res);
+            })
+            .ok();
+
+        cx.spawn(async move |this, cx| {
+            if let Some(result) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    if app.ai.request_seq != seq || app.ai.loading_pane != Some(pane_id) {
+                        return;
+                    }
+                    app.ai.loading_pane = None;
+                    match result {
+                        Ok(sug) => {
+                            app.ai.suggestion = Some((pane_id, sug));
+                        }
+                        Err(err) => {
+                            app.ai.error_banner = Some((pane_id, format!("{err:#}")));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn notify_window_focus(&self, focused: bool) {
         self.bridge.send(ClientRequest::SetWindowFocus { focused });
     }
@@ -363,6 +611,8 @@ impl WmuxApp {
                 self.screens.insert(screen.pane_id, Arc::new(screen));
             }
             DaemonUpdate::ActivatePane(pane_id) => {
+                win32_window::bring_main_window_to_foreground();
+                self.show_guide = false;
                 self.bridge.send(ClientRequest::FocusPane { pane_id });
             }
             DaemonUpdate::OpenEditor { path, line } => {
@@ -513,6 +763,20 @@ impl WmuxApp {
                 }
                 cx.notify();
             }
+            AppAction::ToggleAiAgentMode => {
+                if let Some((_, _, pane_id)) = self.active_tab_and_pane() {
+                    self.ai.toggle_agent_mode(pane_id);
+                    self.reset_cursor_blink();
+                    cx.notify();
+                }
+            }
+            AppAction::ToggleAiAssistant => {
+                if let Some((_, _, pane_id)) = self.active_tab_and_pane() {
+                    self.ai.toggle_assistant_drawer(pane_id);
+                    self.reset_cursor_blink();
+                    cx.notify();
+                }
+            }
             AppAction::FocusDirection(direction) => {
                 if let Some((_, tab_id, _)) = self.active_tab_and_pane() {
                     self.bridge
@@ -527,11 +791,7 @@ impl WmuxApp {
                 }
             }
             AppAction::Copy => {
-                if let Some(text) = self.extract_selected_text() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    self.selection = None;
-                    cx.notify();
-                }
+                self.copy_active_selection(cx);
             }
             AppAction::Paste => {
                 self.paste_from_clipboard(cx);
@@ -539,7 +799,7 @@ impl WmuxApp {
         }
     }
 
-    fn paste_from_clipboard(&self, cx: &mut Context<Self>) {
+    fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
         let Some((_, _, pane_id)) = self.active_tab_and_pane() else {
             return;
         };
@@ -549,18 +809,18 @@ impl WmuxApp {
         let Some(text) = item.text() else {
             return;
         };
+        if self.ai.is_input_active_for(pane_id) {
+            self.ai.commit_input_text(&text);
+            self.reset_cursor_blink();
+            cx.notify();
+            return;
+        }
         let bracketed = self
             .screens
             .get(&pane_id)
             .is_some_and(|s| s.bracketed_paste);
-        let mut payload = Vec::new();
-        if bracketed {
-            payload.extend_from_slice(b"\x1b[200~");
-        }
-        payload.extend_from_slice(text.replace("\r\n", "\r").as_bytes());
-        if bracketed {
-            payload.extend_from_slice(b"\x1b[201~");
-        }
+        let payload = encode_paste_payload(&text, bracketed);
+        self.context_menu = None;
         self.bridge.send(ClientRequest::SendInput {
             pane_id,
             data: payload,
@@ -623,6 +883,64 @@ impl WmuxApp {
         // calls Win32 `TranslateMessage` and Backspace/Enter/Arrows edit the IME
         // composition instead of mutating already-committed text.
         if win32_window::is_ime_processing_key(window) {
+            return;
+        }
+
+        if self.context_menu.is_some() && event.keystroke.key.eq_ignore_ascii_case("escape") {
+            self.context_menu = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.ai.settings_modal.is_some() {
+            if event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
+                if event.keystroke.key.eq_ignore_ascii_case("v") {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text())
+                        && let Some(modal) = &mut self.ai.settings_modal
+                    {
+                        modal.commit_text(&text);
+                        self.reset_cursor_blink();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                if event.keystroke.key.eq_ignore_ascii_case("c") {
+                    if let Some(modal) = &self.ai.settings_modal
+                        && !modal.active_text().is_empty()
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(
+                            modal.active_text().to_string(),
+                        ));
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+            let outcome = self.ai.settings_modal.as_mut().map(|m| {
+                m.handle_key(
+                    &event.keystroke.key,
+                    event.keystroke.modifiers.control,
+                    event.keystroke.modifiers.alt,
+                )
+            });
+            match outcome {
+                Some(AiDialogKeyOutcome::PassToIme) => {}
+                Some(AiDialogKeyOutcome::Cancel) => {
+                    self.close_ai_settings(window, cx);
+                    cx.stop_propagation();
+                }
+                Some(AiDialogKeyOutcome::Save) => {
+                    self.save_ai_settings_modal(window, cx);
+                    cx.stop_propagation();
+                }
+                Some(AiDialogKeyOutcome::Consumed) | None => {
+                    self.reset_cursor_blink();
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }
             return;
         }
 
@@ -772,16 +1090,61 @@ impl WmuxApp {
                 cx.stop_propagation();
             }
             KeyOutcome::PassThrough => {
-                if let Some((_, _, pane_id)) = self.active_tab_and_pane()
-                    && let Some(bytes) = encode_keystroke_to_pty(&event.keystroke)
-                {
-                    self.selection = None;
-                    self.reset_cursor_blink();
-                    self.bridge.send(ClientRequest::SendInput {
-                        pane_id,
-                        data: bytes,
-                    });
-                    cx.stop_propagation();
+                if let Some((_, _, pane_id)) = self.active_tab_and_pane() {
+                    if self.ai.is_input_active_for(pane_id) {
+                        if event.keystroke.modifiers.control
+                            && !event.keystroke.modifiers.alt
+                            && event.keystroke.key.eq_ignore_ascii_case("v")
+                        {
+                            if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                                self.ai.commit_input_text(&text);
+                                self.reset_cursor_blink();
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                            return;
+                        }
+                        match self.ai.handle_bar_key(
+                            pane_id,
+                            &event.keystroke.key,
+                            event.keystroke.modifiers.control,
+                            event.keystroke.modifiers.alt,
+                            event.keystroke.modifiers.shift,
+                        ) {
+                            AiInputKeyOutcome::PassToIme => {}
+                            AiInputKeyOutcome::Submit { text, force_ai } => {
+                                self.reset_cursor_blink();
+                                self.submit_ai_bar_input(pane_id, text, force_ai, cx);
+                                cx.stop_propagation();
+                            }
+                            AiInputKeyOutcome::ConfirmExecute(cmd) => {
+                                self.send_command_to_pane(pane_id, &cmd, true, cx);
+                                cx.stop_propagation();
+                            }
+                            AiInputKeyOutcome::InsertIntoShell(cmd) => {
+                                self.ai.set_agent_mode(pane_id, false);
+                                self.send_command_to_pane(pane_id, &cmd, false, cx);
+                                cx.stop_propagation();
+                            }
+                            AiInputKeyOutcome::CloseBar | AiInputKeyOutcome::Consumed => {
+                                self.reset_cursor_blink();
+                                cx.notify();
+                                cx.stop_propagation();
+                            }
+                        }
+                        return;
+                    }
+
+                    if let Some(bytes) = encode_keystroke_to_pty(&event.keystroke) {
+                        self.selection = None;
+                        self.context_menu = None;
+                        self.reset_cursor_blink();
+                        self.bridge.send(ClientRequest::SendInput {
+                            pane_id,
+                            data: bytes,
+                        });
+                        cx.stop_propagation();
+                    }
                 }
             }
         }
@@ -1471,6 +1834,72 @@ impl WmuxApp {
                     )
                     .child(
                         div()
+                            .id("btn-explorer-menu")
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(Theme::bg_card())
+                            .hover(|s| s.bg(Theme::bg_card_hover()))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .font_family("Microsoft YaHei UI")
+                            .text_xs()
+                            .child(div().text_color(Theme::text_muted()).child("目录右键菜单"))
+                            .child(
+                                div()
+                                    .text_color(if self.explorer_menu_installed {
+                                        Theme::status_completed()
+                                    } else {
+                                        Theme::accent_blue()
+                                    })
+                                    .child(if self.explorer_menu_installed {
+                                        "已启用"
+                                    } else {
+                                        "点击注册"
+                                    }),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_explorer_context_menu(cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("btn-sidebar-ai-cfg")
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(Theme::bg_card())
+                            .hover(|s| s.bg(Theme::bg_card_hover()))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .font_family("Microsoft YaHei UI")
+                            .text_xs()
+                            .child(div().text_color(Theme::text_muted()).child("AI 终端助手"))
+                            .child(
+                                div()
+                                    .text_color(if self.config.ai.is_ready() {
+                                        Theme::accent_blue()
+                                    } else {
+                                        Theme::status_waiting()
+                                    })
+                                    .child(if self.config.ai.is_ready() {
+                                        self.config.ai.model.clone()
+                                    } else {
+                                        "点击配置".to_string()
+                                    }),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_ai_settings(cx);
+                            })),
+                    )
+                    .child(
+                        div()
                             .text_xs()
                             .text_color(if self.connection_error.is_some() {
                                 Theme::status_error()
@@ -1628,6 +2057,47 @@ impl WmuxApp {
             PaneLifecycle::Running => None,
         });
         let screen = self.screens.get(&pane_id).cloned();
+        let agent_status = info.map(|p| p.agent_status).unwrap_or_default();
+        let pane_cwd = info.and_then(|p| p.cwd.clone());
+        let is_agent_mode = self.ai.is_agent_mode(pane_id);
+        let is_assistant_open = self.ai.assistant_drawer_pane == Some(pane_id);
+        let hovered_for_pane = self
+            .hovered_link
+            .as_ref()
+            .filter(|(pid, _)| *pid == pane_id)
+            .map(|(_, link)| link.clone());
+        let detected_err = screen
+            .as_ref()
+            .and_then(|scr| detect_terminal_error(&scr.rows_data, agent_status));
+
+        // Compute floating selection toolbar info when a non-empty selection has finished dragging.
+        let selection_toolbar = if self.selecting_pane.is_none()
+            && let Some(sel) = self.selection
+            && sel.pane_id == pane_id
+            && sel.start != sel.end
+            && let Some(selected_text) = self.extract_selected_text()
+        {
+            let ((sc, sr), (_, er)) = sel.normalized();
+            let metrics_opt = self.metrics.borrow().get(&pane_id).copied();
+            let (left_px, top_px) = if let Some(m) = metrics_opt {
+                let cell_w = f32::from(m.cell_width).max(6.0);
+                let line_h = f32::from(m.line_height).max(14.0);
+                let max_x = (m.cols as f32 * cell_w - 210.0).max(8.0);
+                let x = (8.0 + sc as f32 * cell_w).clamp(8.0, max_x);
+                let y = if sr >= 2 {
+                    (6.0 + sr as f32 * line_h - 32.0).max(4.0)
+                } else {
+                    6.0 + (er + 1) as f32 * line_h + 4.0
+                };
+                (px(x), px(y))
+            } else {
+                (px(16.0), px(12.0))
+            };
+            let url_in_sel = extract_first_url_from_text(&selected_text);
+            Some((left_px, top_px, selected_text, url_in_sel))
+        } else {
+            None
+        };
 
         let metrics_map = Rc::clone(&self.metrics);
         let sizes_map = Rc::clone(&self.last_sent_sizes);
@@ -1645,6 +2115,10 @@ impl WmuxApp {
             }
         });
 
+        let show_terminal_ime = is_active
+            && !self.ai.is_input_active_for(pane_id)
+            && self.ai.settings_modal.is_none();
+
         let canvas = TerminalCanvas::new(
             pane_id,
             screen,
@@ -1652,9 +2126,10 @@ impl WmuxApp {
             px(self.config.font_size),
             self.config.line_height,
             is_active,
-            self.cursor_blink.is_visible(),
+            self.cursor_blink.is_visible() && !self.ai.is_input_active_for(pane_id),
             self.selection,
-            if is_active {
+            hovered_for_pane.clone(),
+            if show_terminal_ime {
                 self.ime_preedit.clone()
             } else {
                 None
@@ -1664,8 +2139,16 @@ impl WmuxApp {
             on_metrics,
         );
 
+        let show_ai_footer = is_active
+            || is_agent_mode
+            || is_assistant_open
+            || detected_err.is_some()
+            || self.ai.loading_pane == Some(pane_id)
+            || self.ai.suggestion.as_ref().is_some_and(|(p, _)| *p == pane_id);
+
         div()
             .id(SharedString::from(format!("pane-{pane_id}")))
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -1678,7 +2161,7 @@ impl WmuxApp {
             })
             .child(
                 div()
-                    .h(px(24.0))
+                    .h(px(26.0))
                     .w_full()
                     .px(px(8.0))
                     .bg(Theme::bg_sidebar())
@@ -1691,12 +2174,15 @@ impl WmuxApp {
                     .text_xs()
                     .child(
                         div()
+                            .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .w(px(6.0))
                                     .h(px(6.0))
                                     .rounded(px(3.0))
@@ -1708,6 +2194,7 @@ impl WmuxApp {
                             )
                             .child(
                                 div()
+                                    .whitespace_nowrap()
                                     .text_color(if is_active {
                                         Theme::text_primary()
                                     } else {
@@ -1718,6 +2205,7 @@ impl WmuxApp {
                             .when_some(lifecycle_tag, |el, tag| {
                                 el.child(
                                     div()
+                                        .flex_shrink_0()
                                         .text_color(Theme::status_waiting())
                                         .child(format!("[{tag}]")),
                                 )
@@ -1725,14 +2213,123 @@ impl WmuxApp {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(5.0))
+                            // Alibaba Cloud ECS Workbench style `[>_ Shell]` | `[✦ Agent Ctrl+Shift+I]` switch
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .rounded(px(4.0))
+                                    .bg(Theme::bg_canvas())
+                                    .border_1()
+                                    .border_color(Theme::border_subtle())
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("mode-shell-{pane_id}")))
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(3.0))
+                                            .cursor_pointer()
+                                            .bg(if !is_agent_mode {
+                                                Theme::bg_card_active()
+                                            } else {
+                                                Theme::bg_canvas()
+                                            })
+                                            .text_color(if !is_agent_mode {
+                                                Theme::text_primary()
+                                            } else {
+                                                Theme::text_muted()
+                                            })
+                                            .child(">_ Shell")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.ai.set_agent_mode(pane_id, false);
+                                                this.bridge.send(ClientRequest::FocusPane { pane_id });
+                                                window.focus(&this.focus_handle);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("mode-agent-{pane_id}")))
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(3.0))
+                                            .cursor_pointer()
+                                            .bg(if is_agent_mode {
+                                                Theme::bg_card_active()
+                                            } else {
+                                                Theme::bg_canvas()
+                                            })
+                                            .text_color(if is_agent_mode {
+                                                Theme::accent_blue()
+                                            } else {
+                                                Theme::text_muted()
+                                            })
+                                            .child("✦ Agent")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.ai.set_agent_mode(pane_id, true);
+                                                this.bridge.send(ClientRequest::FocusPane { pane_id });
+                                                window.focus(&this.focus_handle);
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("pane-ai-help-{pane_id}")))
+                                    .px(px(4.0))
+                                    .rounded(px(3.0))
+                                    .cursor_pointer()
+                                    .text_color(if self.ai.show_mode_help && is_active {
+                                        Theme::accent_blue()
+                                    } else {
+                                        Theme::text_muted()
+                                    })
+                                    .hover(|s| s.text_color(Theme::text_primary()))
+                                    .child("?")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.bridge.send(ClientRequest::FocusPane { pane_id });
+                                        this.ai.show_mode_help = !this.ai.show_mode_help;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("pane-ai-assist-{pane_id}")))
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(3.0))
+                                    .cursor_pointer()
+                                    .font_family("Microsoft YaHei UI")
+                                    .bg(if is_assistant_open {
+                                        Theme::bg_card_active()
+                                    } else {
+                                        Theme::bg_sidebar()
+                                    })
+                                    .text_color(if is_assistant_open {
+                                        Theme::accent_blue()
+                                    } else {
+                                        Theme::text_secondary()
+                                    })
+                                    .hover(|s| s.text_color(Theme::accent_blue()))
+                                    .child("💡助手")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.bridge.send(ClientRequest::FocusPane { pane_id });
+                                        this.ai.toggle_assistant_drawer(pane_id);
+                                        window.focus(&this.focus_handle);
+                                        cx.notify();
+                                    })),
+                            )
                             .child(
                                 div()
                                     .id(SharedString::from(format!("pane-zoom-{pane_id}")))
                                     .cursor_pointer()
+                                    .px(px(2.0))
                                     .text_color(Theme::text_muted())
                                     .hover(|s| s.text_color(Theme::text_primary()))
                                     .child("⤢")
@@ -1745,6 +2342,7 @@ impl WmuxApp {
                                 div()
                                     .id(SharedString::from(format!("pane-close-{pane_id}")))
                                     .cursor_pointer()
+                                    .px(px(2.0))
                                     .text_color(Theme::text_muted())
                                     .hover(|s| s.text_color(Theme::status_error()))
                                     .child("×")
@@ -1757,16 +2355,25 @@ impl WmuxApp {
             .child(
                 div()
                     .id(SharedString::from(format!("pane-body-{pane_id}")))
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
-                    .cursor(CursorStyle::IBeam)
+                    .cursor(if hovered_for_pane.is_some() {
+                        CursorStyle::PointingHand
+                    } else {
+                        CursorStyle::IBeam
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                             window.focus(&this.focus_handle);
                             this.reset_cursor_blink();
+                            this.context_menu = None;
+                            this.ai.show_mode_help = false;
+                            this.had_selection_before_click =
+                                this.selection.is_some_and(|s| s.start != s.end);
                             this.bridge.send(ClientRequest::FocusPane { pane_id });
                             if let Some(cell) = this.point_to_cell(pane_id, ev.position) {
                                 this.selecting_pane = Some(pane_id);
@@ -1783,11 +2390,28 @@ impl WmuxApp {
                     )
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |this, _, window, cx| {
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                             window.focus(&this.focus_handle);
                             this.reset_cursor_blink();
                             this.bridge.send(ClientRequest::FocusPane { pane_id });
-                            this.paste_from_clipboard(cx);
+                            let clicked_url = this
+                                .point_to_cell(pane_id, ev.position)
+                                .and_then(|(c, r)| {
+                                    this.screens
+                                        .get(&pane_id)
+                                        .and_then(|scr| find_url_at_cell(&scr.rows_data, c, r))
+                                })
+                                .map(|u| u.url)
+                                .or_else(|| {
+                                    this.extract_selected_text()
+                                        .and_then(|t| extract_first_url_from_text(&t))
+                                });
+                            this.context_menu = Some(PaneContextMenu {
+                                pane_id,
+                                position: ev.position,
+                                url: clicked_url,
+                            });
+                            cx.notify();
                         }),
                     )
                     .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _, _| {
@@ -1802,8 +2426,144 @@ impl WmuxApp {
                             });
                         }
                     }))
-                    .child(canvas),
+                    .child(canvas)
+                    // Floating Selection Action Pill: Click to Copy / Open Link / Ask AI
+                    .when_some(
+                        selection_toolbar,
+                        |body_el, (left_px, top_px, selected_text, sel_url)| {
+                            let sel_for_ai = selected_text.clone();
+                            body_el.child(
+                                div()
+                                    .id(SharedString::from(format!("sel-toolbar-{pane_id}")))
+                                    .absolute()
+                                    .left(left_px)
+                                    .top(top_px)
+                                    .px(px(6.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(Theme::bg_modal())
+                                    .border_1()
+                                    .border_color(Theme::border_focus())
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("sel-copy-{pane_id}")))
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .bg(Theme::accent_blue())
+                                            .font_family("Microsoft YaHei UI")
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(Theme::bg_canvas())
+                                            .child("复制")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.copy_text_with_toast(
+                                                    selected_text.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .when_some(sel_url, |bar, url_target| {
+                                        bar.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "sel-open-url-{pane_id}"
+                                                )))
+                                                .px(px(8.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .cursor_pointer()
+                                                .bg(Theme::bg_card_active())
+                                                .hover(|s| s.bg(Theme::bg_card_hover()))
+                                                .font_family("Microsoft YaHei UI")
+                                                .text_xs()
+                                                .text_color(Theme::accent_blue())
+                                                .child("打开链接")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if win32_window::open_external_url(&url_target)
+                                                    {
+                                                        this.selection = None;
+                                                        this.show_toast(
+                                                            "✓ 已在浏览器中打开链接",
+                                                            cx,
+                                                        );
+                                                    }
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "sel-ask-ai-{pane_id}"
+                                            )))
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .bg(Theme::bg_card_active())
+                                            .hover(|s| s.bg(Theme::bg_card_hover()))
+                                            .font_family("Microsoft YaHei UI")
+                                            .text_xs()
+                                            .text_color(Theme::text_primary())
+                                            .child("✦ 问 AI")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.ask_ai_about_selection(
+                                                    pane_id,
+                                                    sel_for_ai.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            )
+                        },
+                    )
+                    // Hovered URL bottom-left tooltip badge
+                    .when_some(hovered_for_pane, |body_el, link| {
+                        let preview: String = link.url.chars().take(72).collect();
+                        body_el.child(
+                            div()
+                                .absolute()
+                                .left(px(8.0))
+                                .bottom(px(6.0))
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .bg(Theme::bg_modal())
+                                .border_1()
+                                .border_color(Theme::border_kbd())
+                                .font_family("Microsoft YaHei UI")
+                                .text_xs()
+                                .text_color(Theme::accent_blue())
+                                .child(format!("单击跳转浏览器: {preview}")),
+                        )
+                    }),
             )
+            .when(show_ai_footer, |el| {
+                el.child(render_pane_ai_footer(
+                    pane_id,
+                    &self.ai,
+                    &self.config.ai,
+                    detected_err.as_ref(),
+                    &self.resolved_font_family,
+                    self.cursor_blink.is_visible(),
+                    cx,
+                ))
+            })
+            .when(is_active && self.ai.show_mode_help, |el| {
+                el.child(render_ai_mode_help_popover(cx))
+            })
+            .when_some(pane_cwd, |el, _| el)
     }
 }
 
@@ -1815,13 +2575,182 @@ impl Focusable for WmuxApp {
 
 impl WmuxApp {
     fn active_ime_preedit(&self) -> Option<&str> {
-        if let Some(ed) = &self.editor {
+        if let Some(modal) = &self.ai.settings_modal {
+            modal.ime_preedit.as_deref()
+        } else if let Some(ed) = &self.editor {
             ed.ime_preedit()
         } else if self.dialogs.is_open() {
             self.dialogs.ime_preedit()
+        } else if let Some((_, _, pane_id)) = self.active_tab_and_pane()
+            && self.ai.is_input_active_for(pane_id)
+        {
+            self.ai.ime_preedit.as_deref()
         } else {
             self.ime_preedit.as_deref()
         }
+    }
+
+    fn find_pane_under_point(&self, pos: Point<Pixels>) -> Option<(PaneId, (usize, usize))> {
+        let map = self.metrics.borrow();
+        for (&pane_id, m) in map.iter() {
+            let left = f32::from(m.origin.x);
+            let top = f32::from(m.origin.y);
+            let right = left + m.cols as f32 * f32::from(m.cell_width);
+            let bottom = top + m.rows as f32 * f32::from(m.line_height);
+            let px_x = f32::from(pos.x);
+            let px_y = f32::from(pos.y);
+            if px_x >= left && px_x <= right && px_y >= top && px_y <= bottom {
+                drop(map);
+                if let Some(cell) = self.point_to_cell(pane_id, pos) {
+                    return Some((pane_id, cell));
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    fn render_context_menu(&self, menu: &PaneContextMenu, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let vp = window.viewport_size();
+        let max_x = (f32::from(vp.width) - 210.0).max(8.0);
+        let max_y = (f32::from(vp.height) - 38.0 - 180.0).max(8.0);
+        let x = px(f32::from(menu.position.x).clamp(8.0, max_x));
+        let y = px((f32::from(menu.position.y) - 38.0).clamp(8.0, max_y));
+
+        let pane_id = menu.pane_id;
+        let has_selection = self.selection.is_some_and(|s| s.start != s.end);
+        let url_opt = menu.url.clone();
+        let selected_for_ai = self.extract_selected_text();
+        let pane_cwd = self.pane_info(pane_id).and_then(|p| p.cwd.clone());
+        let is_agent = self.ai.is_agent_mode(pane_id);
+
+        let menu_item = |id: &'static str, label: &'static str, accent: bool| {
+            div()
+                .id(id)
+                .w_full()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(5.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(Theme::bg_card_active()))
+                .font_family("Microsoft YaHei UI")
+                .text_xs()
+                .text_color(if accent {
+                    Theme::accent_blue()
+                } else {
+                    Theme::text_primary()
+                })
+                .child(label)
+        };
+
+        div()
+            .id("pane-context-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("pane-context-menu")
+                    .absolute()
+                    .left(x)
+                    .top(y)
+                    .w(px(202.0))
+                    .p(px(5.0))
+                    .rounded(px(8.0))
+                    .bg(Theme::bg_modal())
+                    .border_1()
+                    .border_color(Theme::border_kbd())
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .when(has_selection, |el| {
+                        el.child(
+                            menu_item("ctx-copy", "复制选中内容 (Ctrl+Shift+C)", true).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.copy_active_selection(cx);
+                                }),
+                            ),
+                        )
+                    })
+                    .child(
+                        menu_item("ctx-paste", "粘贴剪贴板 (Ctrl+Shift+V)", false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.paste_from_clipboard(cx);
+                            }),
+                        ),
+                    )
+                    .when_some(url_opt, |el, target_url| {
+                        el.child(
+                            menu_item("ctx-open-url", "在浏览器中打开链接", true).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    if win32_window::open_external_url(&target_url) {
+                                        this.show_toast("✓ 已在浏览器中打开链接", cx);
+                                    }
+                                }),
+                            ),
+                        )
+                    })
+                    .when_some(selected_for_ai, |el, sel_txt| {
+                        el.child(
+                            menu_item("ctx-ask-ai", "✦ 让 AI 分析选中内容", false).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.ask_ai_about_selection(pane_id, sel_txt.clone(), cx);
+                                }),
+                            ),
+                        )
+                    })
+                    .child(div().h(px(1.0)).my(px(2.0)).bg(Theme::border_subtle()))
+                    .child(
+                        menu_item("ctx-new-tab-here", "在此目录新建独立 Tab", false).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.bridge.send(ClientRequest::CreateTab {
+                                    workspace_id: this.active_workspace().map(|w| w.id),
+                                    title: None,
+                                    cwd: pane_cwd.clone(),
+                                    shell_profile_id: this.current_shell_profile_id(),
+                                });
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        menu_item(
+                            "ctx-toggle-ai",
+                            if is_agent {
+                                "切回普通 Shell 模式"
+                            } else {
+                                "✦ 开启 AI Agent 模式"
+                            },
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.ai.toggle_agent_mode(pane_id);
+                            cx.notify();
+                        })),
+                    ),
+            )
     }
 }
 
@@ -1864,10 +2793,16 @@ impl EntityInputHandler for WmuxApp {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ed) = &mut self.editor {
+        if let Some(modal) = &mut self.ai.settings_modal {
+            modal.ime_preedit = None;
+        } else if let Some(ed) = &mut self.editor {
             ed.set_ime_preedit(None);
         } else if self.dialogs.is_open() {
             self.dialogs.set_ime_preedit(None);
+        } else if let Some((_, _, pane_id)) = self.active_tab_and_pane()
+            && self.ai.is_input_active_for(pane_id)
+        {
+            self.ai.ime_preedit = None;
         } else {
             self.ime_preedit = None;
         }
@@ -1881,6 +2816,12 @@ impl EntityInputHandler for WmuxApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(modal) = &mut self.ai.settings_modal {
+            modal.commit_text(text);
+            self.reset_cursor_blink();
+            cx.notify();
+            return;
+        }
         if let Some(ed) = &mut self.editor {
             ed.commit_text(text);
             self.reset_cursor_blink();
@@ -1900,6 +2841,12 @@ impl EntityInputHandler for WmuxApp {
         if !text.is_empty()
             && let Some((_, _, pane_id)) = self.active_tab_and_pane()
         {
+            if self.ai.is_input_active_for(pane_id) {
+                self.ai.commit_input_text(text);
+                self.reset_cursor_blink();
+                cx.notify();
+                return;
+            }
             self.selection = None;
             self.reset_cursor_blink();
             self.bridge.send(ClientRequest::SendInput {
@@ -1918,22 +2865,25 @@ impl EntityInputHandler for WmuxApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let next_preedit = if new_text.is_empty() {
+            None
+        } else {
+            Some(new_text.to_string())
+        };
+        if let Some(modal) = &mut self.ai.settings_modal {
+            modal.ime_preedit = next_preedit;
+            self.reset_cursor_blink();
+            cx.notify();
+            return;
+        }
         if let Some(ed) = &mut self.editor {
-            ed.set_ime_preedit(if new_text.is_empty() {
-                None
-            } else {
-                Some(new_text.to_string())
-            });
+            ed.set_ime_preedit(next_preedit);
             self.reset_cursor_blink();
             cx.notify();
             return;
         }
         if self.dialogs.is_open() {
-            self.dialogs.set_ime_preedit(if new_text.is_empty() {
-                None
-            } else {
-                Some(new_text.to_string())
-            });
+            self.dialogs.set_ime_preedit(next_preedit);
             cx.notify();
             return;
         }
@@ -1942,12 +2892,16 @@ impl EntityInputHandler for WmuxApp {
             cx.notify();
             return;
         }
+        if let Some((_, _, pane_id)) = self.active_tab_and_pane()
+            && self.ai.is_input_active_for(pane_id)
+        {
+            self.ai.ime_preedit = next_preedit;
+            self.reset_cursor_blink();
+            cx.notify();
+            return;
+        }
         self.reset_cursor_blink();
-        self.ime_preedit = if new_text.is_empty() {
-            None
-        } else {
-            Some(new_text.to_string())
-        };
+        self.ime_preedit = next_preedit;
         cx.notify();
     }
 
@@ -2042,18 +2996,44 @@ impl Render for WmuxApp {
                 {
                     sel.end = cell;
                     cx.notify();
+                } else {
+                    let next_hover = this.find_pane_under_point(ev.position).and_then(
+                        |(pid, (col, row))| {
+                            this.screens
+                                .get(&pid)
+                                .and_then(|scr| find_url_at_cell(&scr.rows_data, col, row))
+                                .map(|url| (pid, url))
+                        },
+                    );
+                    if this.hovered_link != next_hover {
+                        this.hovered_link = next_hover;
+                        cx.notify();
+                    }
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
                     this.active_drag = None;
-                    this.selecting_pane = None;
+                    let finished_pane = this.selecting_pane.take();
                     if let Some(sel) = this.selection
                         && sel.start == sel.end
                     {
                         this.selection = None;
+                        // Single click (without dragging or clearing an existing selection) on a link opens the browser!
+                        if !this.had_selection_before_click
+                            && let Some(pid) = finished_pane
+                            && let Some((col, row)) = this.point_to_cell(pid, ev.position)
+                            && let Some(link) = this
+                                .screens
+                                .get(&pid)
+                                .and_then(|scr| find_url_at_cell(&scr.rows_data, col, row))
+                            && win32_window::open_external_url(&link.url)
+                        {
+                            this.show_toast("✓ 已在浏览器中打开链接", cx);
+                        }
                     }
+                    this.had_selection_before_click = false;
                     cx.notify();
                 }),
             )
@@ -2100,6 +3080,36 @@ impl Render for WmuxApp {
                             self.cursor_blink.is_visible(),
                             cx,
                         ))
+                    })
+                    .when_some(self.ai.settings_modal.clone(), |el, modal| {
+                        el.child(render_ai_settings_modal(
+                            &modal,
+                            &self.config.ai,
+                            self.cursor_blink.is_visible(),
+                            cx,
+                        ))
+                    })
+                    .when_some(self.context_menu.clone(), |el, menu| {
+                        el.child(self.render_context_menu(&menu, window, cx))
+                    })
+                    .when_some(self.toast_banner.as_ref(), |el, (msg, _)| {
+                        el.child(
+                            div()
+                                .id("toast-banner")
+                                .absolute()
+                                .top(px(12.0))
+                                .right(px(16.0))
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(Theme::bg_modal())
+                                .border_1()
+                                .border_color(Theme::accent_blue())
+                                .font_family("Microsoft YaHei UI")
+                                .text_xs()
+                                .text_color(Theme::text_primary())
+                                .child(msg.clone()),
+                        )
                     }),
             )
     }

@@ -47,6 +47,8 @@ pub fn encode_keystroke_to_pty(ks: &GpuiKeystroke) -> Option<Vec<u8>> {
 
     // Named special keys first.
     let seq: Option<&[u8]> = match ks.key.as_str() {
+        "enter" if alt && !ctrl => Some(b"\x1b\r"),
+        "enter" if shift && !ctrl && !alt => Some(b"\n"),
         "enter" => Some(b"\r"),
         "backspace" => Some(b"\x7f"),
         "tab" => Some(if shift { b"\x1b[Z" } else { b"\t" }),
@@ -120,6 +122,26 @@ pub fn encode_keystroke_to_pty(ks: &GpuiKeystroke) -> Option<Vec<u8>> {
     }
 
     None
+}
+
+/// Normalizes pasted clipboard text into ConPTY-safe bytes.
+///
+/// - Converts both `\r\n` and bare Unix `\n` into `\r` so legacy Windows shells
+///   (`powershell.exe` 5.1 / `PSReadLine 2.0` / `cmd.exe`) never receive raw `0x0A` (`Ctrl+J`),
+///   which otherwise desynchronizes ConPTY multiline cursor row tracking.
+/// - Wraps the payload in xterm bracketed paste sequences (`\x1b[200~...\x1b[201~`) when the
+///   foreground shell / TUI app has enabled `?2004h`.
+pub fn encode_paste_payload(text: &str, bracketed_paste: bool) -> Vec<u8> {
+    let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+    let mut payload = Vec::with_capacity(normalized.len() + if bracketed_paste { 12 } else { 0 });
+    if bracketed_paste {
+        payload.extend_from_slice(b"\x1b[200~");
+    }
+    payload.extend_from_slice(normalized.as_bytes());
+    if bracketed_paste {
+        payload.extend_from_slice(b"\x1b[201~");
+    }
+    payload
 }
 
 #[cfg(test)]
