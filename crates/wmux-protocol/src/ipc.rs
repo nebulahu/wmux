@@ -11,7 +11,7 @@ pub const DEFAULT_MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 
 /// Wire protocol & behavioral version used to detect stale background `wmuxd` instances
 /// after an in-place application upgrade.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 pub fn default_pipe_name() -> String {
     let raw_user = std::env::var("USERNAME")
@@ -240,6 +240,10 @@ pub enum ServerEvent {
         pane_id: Option<PaneId>,
         path: String,
         line: Option<usize>,
+    },
+    PaneCommandFinished {
+        pane_id: PaneId,
+        exit_code: Option<i32>,
     },
 }
 

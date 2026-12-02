@@ -131,6 +131,18 @@ pub struct AiConfig {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    #[serde(default = "default_auto_approve_safe")]
+    pub auto_approve_safe: bool,
+    #[serde(default = "default_ai_sidebar_width")]
+    pub sidebar_width: u16,
+}
+
+fn default_auto_approve_safe() -> bool {
+    true
+}
+
+fn default_ai_sidebar_width() -> u16 {
+    380
 }
 
 impl Default for AiConfig {
@@ -140,6 +152,8 @@ impl Default for AiConfig {
             base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1".to_string(),
             api_key: String::new(),
             model: "qwen-plus".to_string(),
+            auto_approve_safe: true,
+            sidebar_width: 380,
         }
     }
 }
@@ -375,6 +389,11 @@ impl AppConfig {
         kept_lines.push(format!("base_url = \"{}\"", escape_toml(ai.base_url.trim())));
         kept_lines.push(format!("model = \"{}\"", escape_toml(ai.model.trim())));
         kept_lines.push(format!("api_key = \"{}\"", escape_toml(ai.api_key.trim())));
+        kept_lines.push(format!("auto_approve_safe = {}", ai.auto_approve_safe));
+        kept_lines.push(format!(
+            "sidebar_width = {}",
+            ai.sidebar_width.clamp(280, 640)
+        ));
 
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -413,7 +432,6 @@ keep_daemon_on_close = false
 # toggle_sidebar = "ctrl+shift+b"
 # toggle_help = "ctrl+shift+h"
 # toggle_ai_agent = "ctrl+shift+i"
-# toggle_ai_assistant = "ctrl+shift+y"
 # copy = "ctrl+shift+c"
 # paste = "ctrl+shift+v"
 
@@ -423,6 +441,8 @@ base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 model = "qwen-plus"
 # Supports env WMUX_AI_API_KEY / DASHSCOPE_API_KEY / DEEPSEEK_API_KEY / OPENAI_API_KEY:
 api_key = ""
+auto_approve_safe = true
+sidebar_width = 380
 "#;
 
 pub struct KeymapRouter {

@@ -6,7 +6,7 @@ use wmux_cli::client::DaemonClient;
 use wmux_protocol::ipc::{
     ClientKind, ClientRequest, DaemonStateSnapshot, ServerEvent, ServerResponse,
 };
-use wmux_protocol::model::{PaneId, ShellProfile, TerminalScreen};
+use wmux_protocol::model::{PaneId, PaneInfo, ShellProfile, TerminalScreen};
 
 static CONNECTED_DAEMON_PID: AtomicU32 = AtomicU32::new(0);
 static SHUTDOWN_TRIGGERED: AtomicBool = AtomicBool::new(false);
@@ -81,6 +81,15 @@ pub enum DaemonUpdate {
     OpenEditor {
         path: String,
         line: Option<usize>,
+    },
+    PaneCreated(PaneInfo),
+    CapturedPane {
+        pane_id: PaneId,
+        text: String,
+    },
+    PaneCommandFinished {
+        pane_id: PaneId,
+        exit_code: Option<i32>,
     },
     Disconnected(String),
 }
@@ -211,6 +220,14 @@ impl DaemonBridge {
                                         let _ = ui_tx_events
                                             .send(DaemonUpdate::OpenEditor { path, line });
                                     }
+                                    ServerEvent::PaneCommandFinished { pane_id, exit_code } => {
+                                        let _ = ui_tx_events.send(
+                                            DaemonUpdate::PaneCommandFinished {
+                                                pane_id,
+                                                exit_code,
+                                            },
+                                        );
+                                    }
                                     ServerEvent::Notification(_) => {}
                                 }
                             }
@@ -226,12 +243,17 @@ impl DaemonBridge {
                                 let _ = ui_tx.send(DaemonUpdate::StateChanged(s));
                             }
                             Ok(ServerResponse::PaneCreated { pane }) => {
+                                let pane_id = pane.id;
+                                let _ = ui_tx.send(DaemonUpdate::PaneCreated(pane));
                                 if let Ok(ServerResponse::Screen(scr)) = client
-                                    .request(ClientRequest::GetScreen { pane_id: pane.id })
+                                    .request(ClientRequest::GetScreen { pane_id })
                                     .await
                                 {
                                     let _ = ui_tx.send(DaemonUpdate::ScreenUpdated(scr));
                                 }
+                            }
+                            Ok(ServerResponse::CapturedText { pane_id, text }) => {
+                                let _ = ui_tx.send(DaemonUpdate::CapturedPane { pane_id, text });
                             }
                             Ok(ServerResponse::WorkspaceCreated { pane, .. })
                             | Ok(ServerResponse::TabCreated { pane, .. })

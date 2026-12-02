@@ -5,7 +5,7 @@ Windows 原生 GPU 渲染（Rust + GPUI / DirectX）的 AI Agent / 多项目并�
 ## 核心特性
 - **干净彻底退出与骨架快照恢复**：默认关闭窗口（`×` / `Alt+F4`）时自动落盘工作区与路径快照至 `%APPDATA%\wmux\snapshot.json`，并同步终止后台 `wmuxd.exe` 及全部子 Shell / 孙进程树（零残留后台进程；如需关窗保活可在 `config.toml` 开启 `keep_daemon_on_close = true`）。
 - **独立多标签 + 三层工作区隔离**：顶部独立 Tab 栏（每个 Tab 拥有专属隔离的左侧 Workspace 列表）→ 自由水平/垂直二叉树分屏（Pane），支持鼠标拖拽调比例与 Pane Zoom 缩放。
-- **阿里云风格 AI 终端意图助手**：内置 `Shell` / `Agent` 双模式切换（`Ctrl+Shift+I`）、AI 命令助手（`Ctrl+Shift+Y`）与 `💡` 终端报错自动感知诊断；支持自然语言生成适配当前 Shell 的命令并确认执行，兼容百炼通义千问 Qwen、DeepSeek、OpenAI 与本地 Ollama。
+- **多 Pane 工作台 AI 智能体**：右侧独立可调宽 AI 侧边栏（`Ctrl+Shift+I` 或顶栏 `✦ AI`），支持 SSE 流式输出、按工作区隔离的多轮对话、真实 PTY 命令执行结果回传闭环（ReAct）以及 9 个原生工具调用（只读浏览目录/代码/Git、跨分屏读取日志、自动新建分屏编排前后端联调、定位打开内置编辑器），配合 `💡` 终端报错自动感知一键诊断，兼容百炼通义千问 Qwen、DeepSeek、OpenAI 与本地 Ollama。
 - **Windows 资源管理器右键直达合并**：支持免管理员权限一键注册文件夹/磁盘右键菜单（`在此处打开 wmux`），触发后自动在目标目录创建新 Tab + Workspace 并合并置顶至现有单窗口。
 - **现代交互细节**：拖选文本自动弹出悬浮「复制 / 打开链接 / 问 AI」操作条，自动识别终端内 `http(s)://` 链接悬停高亮并单击跳转默认浏览器，内置轻量代码编辑器（支持 `vi` / `vim` 直调）。
 - **跨重启惰性恢复**：自动落盘工作区骨架快照至 `%APPDATA%\wmux\snapshot.json`，电脑重启后按需惰性唤醒各 Workspace 的 Shell。
@@ -24,8 +24,7 @@ Windows 原生 GPU 渲染（Rust + GPUI / DirectX）的 AI Agent / 多项目并�
 | 关闭当前 Pane | `Ctrl+Shift+W` | `Prefix` → `x` |
 | Pane 缩放（Zoom） | `Ctrl+Shift+Z` | `Prefix` → `z` |
 | 折叠/展开侧边栏 | `Ctrl+Shift+B` | — |
-| 切换 AI Agent 终端模式 | `Ctrl+Shift+I` | — |
-| 唤出 AI 命令助手 | `Ctrl+Shift+Y` | — |
+| 打开/聚焦右侧 AI 智能体 | `Ctrl+Shift+I`（或顶栏 `✦ AI`） | — |
 | 打开/关闭使用与快捷键说明 | `Ctrl+Shift+H`（或标题栏 `? 说明`） | `Prefix` → `?` |
 | 切换相邻 Pane 焦点 | `Alt + 方向键` | `Prefix` → 方向键 |
 | 切换当前 Tab 内 Workspace | `Alt + 1..9` | `Prefix` → `1..9` |

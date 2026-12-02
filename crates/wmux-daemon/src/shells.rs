@@ -2,7 +2,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use wmux_protocol::model::ShellProfile;
 
-const POWERSHELL_OSC7_INIT: &str = r#"if (-not $global:__wmuxPromptHooked) { $global:__wmuxPromptHooked = $true; $global:__wmuxOrigPrompt = (Get-Command prompt -ErrorAction SilentlyContinue).ScriptBlock; function global:prompt { $p = $executionContext.SessionState.Path.CurrentLocation.ProviderPath; if ($p) { [Console]::Write("$([char]27)]7;file:///$($p -replace '\\','/')$([char]7)") }; if ($global:__wmuxOrigPrompt) { & $global:__wmuxOrigPrompt } else { "PS $p> " } } }"#;
+const POWERSHELL_OSC7_INIT: &str = r#"if (-not $global:__wmuxPromptHooked) { $global:__wmuxPromptHooked = $true; $global:__wmuxLastHistId = (Get-History -Count 1 -ErrorAction SilentlyContinue).Id; $global:__wmuxOrigPrompt = (Get-Command prompt -ErrorAction SilentlyContinue).ScriptBlock; function global:prompt { $ok = $?; $lastEc = $global:LASTEXITCODE; $h = Get-History -Count 1 -ErrorAction SilentlyContinue; $hid = if ($h) { $h.Id } else { $null }; if ($hid -ne $global:__wmuxLastHistId) { $global:__wmuxLastHistId = $hid; $ec = if (-not $ok -or ($h -and $h.ExecutionStatus -ne 'Completed')) { if ($lastEc -and $lastEc -ne 0) { $lastEc } else { 1 } } else { 0 }; [Console]::Write("$([char]27)]133;D;$ec$([char]7)") }; $p = $executionContext.SessionState.Path.CurrentLocation.ProviderPath; if ($p) { [Console]::Write("$([char]27)]7;file:///$($p -replace '\\','/')$([char]7)") }; if ($global:__wmuxOrigPrompt) { & $global:__wmuxOrigPrompt } else { "PS $p> " } } }"#;
+
+const GIT_BASH_PROMPT_COMMAND: &str = r#"__wmux_ec=$?; if [ -n "${__wmux_hist+x}" ]; then __wmux_cur=$(HISTTIMEFORMAT= history 1); if [ "$__wmux_cur" != "$__wmux_hist" ]; then printf '\033]133;D;%s\007' "$__wmux_ec"; __wmux_hist="$__wmux_cur"; fi; else __wmux_hist=$(HISTTIMEFORMAT= history 1); fi; printf '\033]7;file:///%s\007' "$(pwd -W 2>/dev/null || pwd)""#;
 
 /// Auto-detects installed Windows shells (PowerShell 7, Windows PowerShell, Git Bash, CMD, WSL).
 pub fn detect_shells() -> Vec<ShellProfile> {
@@ -44,7 +46,10 @@ pub fn detect_shells() -> Vec<ShellProfile> {
             name: "Git Bash".to_string(),
             program: bash.to_string_lossy().into_owned(),
             args: vec!["--login".to_string(), "-i".to_string()],
-            env: Vec::new(),
+            env: vec![(
+                "PROMPT_COMMAND".to_string(),
+                GIT_BASH_PROMPT_COMMAND.to_string(),
+            )],
         });
     }
 

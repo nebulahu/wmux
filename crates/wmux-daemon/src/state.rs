@@ -873,6 +873,7 @@ impl DaemonService {
                             }
                             state_dirty = true;
                         }
+                        guard.broadcast(ServerEvent::PaneCommandFinished { pane_id, exit_code });
                     }
                     TerminalSignal::Notification { title, body } => {
                         let ws_name = guard

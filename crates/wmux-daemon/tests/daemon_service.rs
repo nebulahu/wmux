@@ -906,3 +906,48 @@ async fn open_directory_merges_into_single_gui_window_and_isolates_tab_and_works
     assert_eq!(state.top_tabs[0].workspace_ids, vec![ws1_id]);
     assert_eq!(state.top_tabs[1].workspace_ids, vec![ws2_id, ws2_second.id]);
 }
+
+#[tokio::test]
+async fn broadcasts_pane_command_finished_event_on_osc133() {
+    let dir = TempDir::new().unwrap();
+    let pty = FakePtyBackend::default();
+    let notifier = RecordingNotifier::default();
+    let daemon = make_service(&dir, pty.clone(), notifier);
+
+    let (gui, mut gui_events) = daemon.register_client(ClientKind::Gui, true).await;
+    let pane_id = match daemon
+        .handle_request(
+            gui,
+            ClientRequest::CreateWorkspace {
+                name: Some("agent-test".to_string()),
+                cwd: Some("E:\\repo".to_string()),
+                shell_profile_id: None,
+            },
+        )
+        .await
+    {
+        ServerResponse::WorkspaceCreated { pane, .. } => pane.id,
+        other => panic!("unexpected response: {other:?}"),
+    };
+
+    pty.emit_output(pane_id, b"running checks...\r\n\x1b]133;D;42\x07PS E:\\repo> ");
+
+    let rx = gui_events.as_mut().unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut observed_code = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ev)) =
+            tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await
+            && let wmux_protocol::ipc::ServerEvent::PaneCommandFinished {
+                pane_id: pid,
+                exit_code,
+            } = ev
+            && pid == pane_id
+        {
+            observed_code = Some(exit_code);
+            break;
+        }
+    }
+
+    assert_eq!(observed_code, Some(Some(42)));
+}

@@ -211,14 +211,9 @@ pub fn render_guide_modal(config: &AppConfig, cx: &mut Context<WmuxApp>) -> impl
             secondary: Some("或右键菜单"),
         },
         ShortcutRow {
-            label: "切换 AI Agent 模式",
+            label: "打开 / 聚焦右侧 AI 智能体",
             keys: config.shortcut_label("toggle_ai_agent", "ctrl+shift+i"),
-            secondary: Some("自然语言转命令"),
-        },
-        ShortcutRow {
-            label: "唤出 AI 命令助手",
-            keys: config.shortcut_label("toggle_ai_assistant", "ctrl+shift+y"),
-            secondary: Some("意图与报错诊断"),
+            secondary: Some("多轮闭环与分屏编排"),
         },
         ShortcutRow {
             label: "打开 / 关闭本说明",

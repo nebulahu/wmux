@@ -37,7 +37,9 @@ async fn main() -> Result<()> {
 
     let pipe_name = std::env::var("WMUX_PIPE").unwrap_or_else(|_| default_pipe_name());
     let data_dir = app_data_dir();
-    let snapshot_path = data_dir.join("snapshot.json");
+    let snapshot_path = std::env::var("WMUX_SNAPSHOT_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| data_dir.join("snapshot.json"));
     let shells = detect_shells();
 
     let service_slot: Arc<OnceLock<DaemonService>> = Arc::new(OnceLock::new());
