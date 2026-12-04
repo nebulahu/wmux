@@ -4,6 +4,7 @@ pub use crate::ui::ai_settings_modal::*;
 use crate::ai::{
     DetectedTerminalError, MarkdownSegment, RiskLevel, split_markdown_segments,
 };
+use crate::ai_tools::DiffLineKind;
 use crate::config::AiConfig;
 use crate::ui::app_view::WmuxApp;
 use crate::ui::theme::Theme;
@@ -327,6 +328,67 @@ pub fn render_ai_sidebar(
                                 ),
                         ),
                 )
+                // Model Profile quick-switcher bar (always shows active model + protocol; clicks cycle profiles or open settings)
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .border_b_1()
+                        .border_color(Theme::border_subtle())
+                        .bg(Theme::bg_titlebar())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .text_xs()
+                        .child({
+                            let eff = ai_cfg.effective_config();
+                            let active_label = ai_cfg.active_display_label();
+                            let has_profiles = !ai_cfg.profiles.is_empty();
+                            div()
+                                .id("btn-ai-switch-profile")
+                                .min_w_0()
+                                .overflow_hidden()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .bg(Theme::bg_card())
+                                .hover(|s| s.bg(Theme::bg_card_hover()))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_color(Theme::accent_blue())
+                                        .whitespace_nowrap()
+                                        .child(if has_profiles {
+                                            format!("⇄ {active_label}")
+                                        } else {
+                                            active_label
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(Theme::text_muted())
+                                        .whitespace_nowrap()
+                                        .child(format!("· {}", eff.protocol.label())),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cycle_ai_profile(cx);
+                                }))
+                        })
+                        .when(!ai_cfg.profiles.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(Theme::text_muted())
+                                    .child(format!("{} 配置", ai_cfg.profiles.len() + 1)),
+                            )
+                        }),
+                )
                 // Model unconfigured notice banner
                 .when(!ai_cfg.is_ready(), |el| {
                     el.child(
@@ -407,8 +469,56 @@ pub fn render_ai_sidebar(
                 )
                 // Active Run Progress / Command Wait Control Bar
                 .when_some(session.and_then(|s| s.active_run.as_ref()), |el, run| {
-                    el.child(render_active_run_bar(run, &ai_cfg.model, cx))
+                    let eff_model = ai_cfg.effective_config().model;
+                    el.child(render_active_run_bar(run, &eff_model, cx))
                 })
+                // One-click AI File Patch Undo Bar
+                .when_some(
+                    session.and_then(|s| {
+                        s.undo_stack.last().map(|u| (u.label.clone(), s.undo_stack.len()))
+                    }),
+                    |el, (label, count)| {
+                        el.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .border_t_1()
+                                .border_color(Theme::border_subtle())
+                                .bg(Theme::bg_card())
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_color(Theme::text_secondary())
+                                        .child(format!("已修改: {label}（可撤回 {count} 项）")),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-ai-undo-patch")
+                                        .flex_shrink_0()
+                                        .px(px(7.0))
+                                        .py(px(1.5))
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .bg(Theme::bg_card_active())
+                                        .hover(|s| s.bg(Theme::bg_card_hover()))
+                                        .text_color(Theme::status_waiting())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("↶ 撤回最近修改")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.undo_last_ai_file_patch(cx);
+                                        })),
+                                ),
+                        )
+                    },
+                )
                 // Bottom Input Dock
                 .child(
                     div()
@@ -631,7 +741,10 @@ fn render_empty_welcome_card(ai_cfg: &AiConfig, cx: &mut Context<WmuxApp>) -> im
             div()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(Theme::text_primary())
-                .child(format!("✦ 多分屏工作台智能体（{}）", ai_cfg.model)),
+                .child(format!(
+                    "✦ 多分屏工作台智能体（{}）",
+                    ai_cfg.effective_config().model
+                )),
         )
         .child(
             div()
@@ -1045,6 +1158,210 @@ fn render_pending_action_card(
     cx: &mut Context<WmuxApp>,
 ) -> gpui::AnyElement {
     match pending {
+        PendingAgentAction::Approval {
+            target:
+                ApprovalTarget::WritePatch {
+                    patch,
+                    warning,
+                    risk,
+                },
+            ..
+        } => {
+            let (risk_badge, risk_color) = match risk {
+                RiskLevel::Safe => ("变更确认", Theme::status_completed()),
+                RiskLevel::Caution => ("⚠ 请核对 Diff 后写入", Theme::status_waiting()),
+                RiskLevel::Destructive => ("⚠ 高危路径写入：请仔细核对", Theme::status_error()),
+            };
+            let title = if !patch.is_new_file {
+                format!(
+                    "请求修改文件（+{} / -{}）",
+                    patch.added_lines, patch.removed_lines
+                )
+            } else {
+                format!("请求新建文件（+{} 行）", patch.added_lines)
+            };
+            let path_str = patch.path.display().to_string();
+            let patch_for_editor = patch.clone();
+            let open_path = patch.path.clone();
+            let first_changed_line = patch
+                .diff_lines
+                .iter()
+                .find(|dl| dl.kind != DiffLineKind::Context)
+                .and_then(|dl| dl.new_line.or(dl.old_line));
+            let existed = !patch.is_new_file;
+            const MAX_RENDER_DIFF_LINES: usize = 48;
+            let total_lines = patch.diff_lines.len();
+            let truncated = total_lines > MAX_RENDER_DIFF_LINES;
+
+            div()
+                .mx(px(8.0))
+                .mb(px(6.0))
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(Theme::bg_card())
+                .border_1()
+                .border_color(risk_color)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .text_xs()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Theme::text_primary())
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(risk_color)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(risk_badge),
+                        ),
+                )
+                .when_some(warning, |el, warn| {
+                    el.child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(Theme::bg_canvas())
+                            .text_color(Theme::status_error())
+                            .child(warn),
+                    )
+                })
+                .child(
+                    div()
+                        .font_family(mono_font.clone())
+                        .text_color(Theme::accent_blue())
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(path_str),
+                )
+                .child(
+                    div()
+                        .id("ai-write-diff-preview")
+                        .max_h(px(190.0))
+                        .overflow_y_scroll()
+                        .p(px(6.0))
+                        .rounded(px(5.0))
+                        .bg(Theme::bg_canvas())
+                        .font_family(mono_font.clone())
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .children(
+                            patch
+                                .diff_lines
+                                .into_iter()
+                                .take(MAX_RENDER_DIFF_LINES)
+                                .map(|dl| {
+                                    let (prefix, color) = match dl.kind {
+                                        DiffLineKind::Insert => ("+", Theme::status_completed()),
+                                        DiffLineKind::Delete => ("-", Theme::status_error()),
+                                        DiffLineKind::Context => (" ", Theme::text_secondary()),
+                                    };
+                                    div()
+                                        .text_color(color)
+                                        .whitespace_nowrap()
+                                        .child(format!("{prefix} {}", dl.text))
+                                }),
+                        )
+                        .when(truncated, |el| {
+                            el.child(
+                                div()
+                                    .text_color(Theme::text_muted())
+                                    .child(format!(
+                                        "... 还有 {} 行差异已折叠",
+                                        total_lines - MAX_RENDER_DIFF_LINES
+                                    )),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("btn-ai-approve")
+                                .px(px(9.0))
+                                .py(px(3.5))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .bg(Theme::accent_blue())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Theme::bg_canvas())
+                                .child("✓ 批准写入 (Enter)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.approve_pending_ai_action(cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("btn-ai-open-full-diff")
+                                .px(px(8.0))
+                                .py(px(3.5))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .bg(Theme::bg_card_active())
+                                .hover(|s| s.bg(Theme::bg_card_hover()))
+                                .text_color(Theme::accent_blue())
+                                .child("展开完整对比")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_patch_diff_in_editor(&patch_for_editor, cx);
+                                })),
+                        )
+                        .when(existed, |el| {
+                            el.child(
+                                div()
+                                    .id("btn-ai-open-diff-editor")
+                                    .px(px(8.0))
+                                    .py(px(3.5))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .bg(Theme::bg_card_active())
+                                    .hover(|s| s.bg(Theme::bg_card_hover()))
+                                    .text_color(Theme::text_primary())
+                                    .child("打开原文件")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_path_in_editor(
+                                            open_path.clone(),
+                                            first_changed_line,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("btn-ai-reject")
+                                .px(px(8.0))
+                                .py(px(3.5))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .bg(Theme::bg_card_active())
+                                .hover(|s| s.text_color(Theme::status_error()))
+                                .text_color(Theme::text_secondary())
+                                .child("✕ 拒绝 (Esc)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reject_pending_ai_action(cx);
+                                })),
+                        ),
+                )
+                .into_any_element()
+        }
+
         PendingAgentAction::Approval { target, .. } => {
             let (header, detail, risk, is_cmd) = match &target {
                 ApprovalTarget::RunCommand {
@@ -1069,6 +1386,18 @@ fn render_pending_action_card(
                     *risk,
                     false,
                 ),
+                ApprovalTarget::McpTool {
+                    server_name,
+                    tool_name,
+                    arguments_pretty,
+                    risk,
+                } => (
+                    format!("请求调用 MCP 工具 · {server_name} / {tool_name}"),
+                    arguments_pretty.clone(),
+                    *risk,
+                    false,
+                ),
+                ApprovalTarget::WritePatch { .. } => unreachable!(),
             };
 
             let (risk_badge, risk_color) = match risk {

@@ -6,6 +6,16 @@ const POWERSHELL_OSC7_INIT: &str = r#"if (-not $global:__wmuxPromptHooked) { $gl
 
 const GIT_BASH_PROMPT_COMMAND: &str = r#"__wmux_ec=$?; if [ -n "${__wmux_hist+x}" ]; then __wmux_cur=$(HISTTIMEFORMAT= history 1); if [ "$__wmux_cur" != "$__wmux_hist" ]; then printf '\033]133;D;%s\007' "$__wmux_ec"; __wmux_hist="$__wmux_cur"; fi; else __wmux_hist=$(HISTTIMEFORMAT= history 1); fi; printf '\033]7;file:///%s\007' "$(pwd -W 2>/dev/null || pwd)""#;
 
+/// Non-invasive CMD prompt using ConEmu `OSC 9;9;"$p"` CWD reporting without enabling `/V:ON`.
+pub const CMD_OSC9_PROMPT: &str = "$e]9;9;\"$p\"$e\\$p$g";
+
+/// Non-invasive WSL bash `PROMPT_COMMAND` emitting `OSC 133;D;$?` (resilient to
+/// `HISTCONTROL=ignoreboth` repeated commands) and `OSC 7` CWD (converting `/mnt/<drive>/...`
+/// to Windows paths via `wslpath -w` when applicable).
+pub const WSL_PROMPT_COMMAND: &str = r#"__wmux_ec=$?; if [ -n "${__wmux_ready+x}" ]; then printf '\033]133;D;%s\007' "$__wmux_ec"; else __wmux_ready=1; fi; case "$PWD" in /mnt/[a-zA-Z]/*|/mnt/[a-zA-Z]) __wmux_cwd=$(wslpath -w "$PWD" 2>/dev/null || printf '%s' "$PWD"); printf '\033]7;file:///%s\007' "${__wmux_cwd//\\//}" ;; *) printf '\033]7;file://%s\007' "$PWD" ;; esac"#;
+
+pub const WSL_WSLENV: &str = "WMUX_PANE_ID/u:WMUX_WORKSPACE_ID/u:WMUX_TAB_ID/u:PROMPT_COMMAND/u";
+
 /// Auto-detects installed Windows shells (PowerShell 7, Windows PowerShell, Git Bash, CMD, WSL).
 pub fn detect_shells() -> Vec<ShellProfile> {
     let mut profiles = Vec::new();
@@ -59,7 +69,10 @@ pub fn detect_shells() -> Vec<ShellProfile> {
         name: "Command Prompt".to_string(),
         program: cmd_exe.to_string_lossy().into_owned(),
         args: Vec::new(),
-        env: Vec::new(),
+        env: vec![
+            ("PROMPT".to_string(), CMD_OSC9_PROMPT.to_string()),
+            ("WMUX_ESC".to_string(), "\x1b".to_string()),
+        ],
     });
 
     for distro in detect_wsl_distros() {
@@ -68,7 +81,10 @@ pub fn detect_shells() -> Vec<ShellProfile> {
             name: format!("WSL ({distro})"),
             program: "wsl.exe".to_string(),
             args: vec!["-d".to_string(), distro],
-            env: Vec::new(),
+            env: vec![
+                ("PROMPT_COMMAND".to_string(), WSL_PROMPT_COMMAND.to_string()),
+                ("WSLENV".to_string(), WSL_WSLENV.to_string()),
+            ],
         });
     }
 

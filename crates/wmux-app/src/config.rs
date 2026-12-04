@@ -127,10 +127,69 @@ pub enum AppAction {
     Paste,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProtocol {
+    #[default]
+    #[serde(alias = "openai", alias = "openai_compatible")]
+    OpenAiCompatible,
+    #[serde(alias = "anthropic", alias = "claude")]
+    AnthropicMessages,
+    #[serde(alias = "google")]
+    Gemini,
+}
+
+impl AiProtocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenAiCompatible => "OpenAI 兼容",
+            Self::AnthropicMessages => "Anthropic Claude",
+            Self::Gemini => "Google Gemini",
+        }
+    }
+
+    pub fn as_toml_str(self) -> &'static str {
+        match self {
+            Self::OpenAiCompatible => "openai_compatible",
+            Self::AnthropicMessages => "anthropic_messages",
+            Self::Gemini => "gemini",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiModelProfile {
+    pub name: String,
+    #[serde(default)]
+    pub protocol: AiProtocol,
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub api_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerConfig {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(default = "default_mcp_enabled")]
+    pub enabled: bool,
+}
+
+fn default_mcp_enabled() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiConfig {
     pub enabled: bool,
+    #[serde(default)]
+    pub protocol: AiProtocol,
     pub base_url: String,
     pub api_key: String,
     pub model: String,
@@ -138,6 +197,12 @@ pub struct AiConfig {
     pub auto_approve_safe: bool,
     #[serde(default = "default_ai_sidebar_width")]
     pub sidebar_width: u16,
+    #[serde(default)]
+    pub active_profile: Option<String>,
+    #[serde(default)]
+    pub profiles: Vec<AiModelProfile>,
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerConfig>,
 }
 
 fn default_auto_approve_safe() -> bool {
@@ -152,29 +217,121 @@ impl Default for AiConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            protocol: AiProtocol::OpenAiCompatible,
             base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1".to_string(),
             api_key: String::new(),
             model: "qwen-plus".to_string(),
             auto_approve_safe: true,
             sidebar_width: 380,
+            active_profile: None,
+            profiles: Vec::new(),
+            mcp_servers: Vec::new(),
         }
     }
 }
 
 impl AiConfig {
-    /// Resolves the API key from `config.toml` or standard environment variables
-    /// (`WMUX_AI_API_KEY`, `DASHSCOPE_API_KEY`, `DEEPSEEK_API_KEY`, `OPENAI_API_KEY`).
+    /// Returns the active runtime AI configuration, resolving `active_profile` if configured.
+    /// Never inherits top-level `[ai].api_key` into a named profile so cross-provider keys cannot
+    /// leak and protocol-specific environment variables (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`)
+    /// are honored cleanly when a profile leaves `api_key = ""`.
+    pub fn effective_config(&self) -> AiConfig {
+        if let Some(active_name) = self.active_profile.as_deref()
+            && let Some(prof) = self
+                .profiles
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(active_name.trim()))
+        {
+            let mut eff = self.clone();
+            eff.protocol = prof.protocol;
+            eff.base_url = prof.base_url.clone();
+            eff.model = prof.model.clone();
+            eff.api_key = prof.api_key.clone();
+            return eff;
+        }
+        self.clone()
+    }
+
+    /// Collects all non-empty configured API keys across top-level `[ai]` and `[[ai.profiles]]`
+    /// plus the currently resolved key, for exact-match redaction when persisting transcripts.
+    pub fn all_known_api_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        let mut push_if = |k: &str| {
+            let trimmed = k.trim();
+            if trimmed.len() >= 6 && !keys.iter().any(|x| x == trimmed) {
+                keys.push(trimmed.to_string());
+            }
+        };
+        push_if(&self.api_key);
+        for p in &self.profiles {
+            push_if(&p.api_key);
+        }
+        if let Some(resolved) = self.resolve_api_key() {
+            push_if(&resolved);
+        }
+        keys
+    }
+
+    /// Switches `active_profile` to a named profile in `self.profiles` (or `None` for default `[ai]`).
+    pub fn switch_profile(&mut self, name: Option<&str>) -> bool {
+        match name {
+            None => {
+                self.active_profile = None;
+                true
+            }
+            Some(target) => {
+                if let Some(prof) = self
+                    .profiles
+                    .iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(target.trim()))
+                    .cloned()
+                {
+                    self.active_profile = Some(prof.name);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    pub fn active_display_label(&self) -> String {
+        if let Some(active) = self.active_profile.as_deref()
+            && self
+                .profiles
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(active.trim()))
+        {
+            return active.to_string();
+        }
+        self.model.clone()
+    }
+
+    /// Resolves the API key from `config.toml` (including active profile) or standard env vars.
     pub fn resolve_api_key(&self) -> Option<String> {
-        let direct = self.api_key.trim();
+        let eff = self.effective_config();
+        let direct = eff.api_key.trim();
         if !direct.is_empty() {
             return Some(direct.to_string());
         }
-        for env_name in [
-            "WMUX_AI_API_KEY",
-            "DASHSCOPE_API_KEY",
-            "DEEPSEEK_API_KEY",
-            "OPENAI_API_KEY",
-        ] {
+        let env_candidates: &[&str] = match eff.protocol {
+            AiProtocol::AnthropicMessages => &[
+                "ANTHROPIC_API_KEY",
+                "WMUX_AI_API_KEY",
+            ],
+            AiProtocol::Gemini => &[
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "WMUX_AI_API_KEY",
+            ],
+            AiProtocol::OpenAiCompatible => &[
+                "WMUX_AI_API_KEY",
+                "DASHSCOPE_API_KEY",
+                "DEEPSEEK_API_KEY",
+                "OPENAI_API_KEY",
+            ],
+        };
+        for env_name in env_candidates {
             if let Ok(val) = std::env::var(env_name) {
                 let trimmed = val.trim();
                 if !trimmed.is_empty() {
@@ -186,15 +343,17 @@ impl AiConfig {
     }
 
     pub fn is_local_endpoint(&self) -> bool {
-        let lower = self.base_url.trim().to_ascii_lowercase();
+        let eff = self.effective_config();
+        let lower = eff.base_url.trim().to_ascii_lowercase();
         lower.starts_with("http://localhost")
             || lower.starts_with("http://127.0.0.1")
             || lower.starts_with("http://[::1]")
     }
 
     pub fn is_ready(&self) -> bool {
-        !self.base_url.trim().is_empty()
-            && !self.model.trim().is_empty()
+        let eff = self.effective_config();
+        !eff.base_url.trim().is_empty()
+            && !eff.model.trim().is_empty()
             && (self.resolve_api_key().is_some() || self.is_local_endpoint())
     }
 
@@ -280,10 +439,14 @@ impl AppConfig {
 
     pub fn load_or_create_default() -> Self {
         let path = Self::config_path();
-        if let Ok(raw) = std::fs::read_to_string(&path)
-            && let Ok(cfg) = Self::from_toml(&raw)
-        {
-            return cfg;
+        if path.exists() {
+            if let Ok(raw) = std::fs::read_to_string(&path)
+                && let Ok(cfg) = Self::from_toml(&raw)
+            {
+                return cfg;
+            }
+            // Never overwrite an existing user config.toml on transient read/parse failure.
+            return Self::default();
         }
         let cfg = Self::default();
         if let Some(parent) = path.parent() {
@@ -385,7 +548,8 @@ impl AppConfig {
         Self::save_ai_config_at(&Self::config_path(), ai)
     }
 
-    /// Updates or appends the `[ai]` section in `config.toml` while keeping other tables intact.
+    /// Updates or appends `[ai]`, `[[ai.profiles]]`, and `[[ai.mcp_servers]]` in `config.toml`
+    /// while keeping all other root keys and tables intact.
     pub fn save_ai_config_at(path: &Path, ai: &AiConfig) -> Result<()> {
         let existing = std::fs::read_to_string(path)
             .unwrap_or_else(|_| DEFAULT_CONFIG_TEMPLATE.to_string());
@@ -394,8 +558,17 @@ impl AppConfig {
 
         for line in existing.lines() {
             let trimmed = line.trim();
-            if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
-                in_ai_section = trimmed.eq_ignore_ascii_case("[ai]");
+            if trimmed.starts_with('[') {
+                let header = trimmed
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                in_ai_section = header == "[ai]"
+                    || header == "[[ai.profiles]]"
+                    || header == "[[ai.mcp_servers]]"
+                    || header.starts_with("[ai.");
                 if in_ai_section {
                     continue;
                 }
@@ -409,25 +582,75 @@ impl AppConfig {
             kept_lines.pop();
         }
 
-        let escape_toml = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let toml_str = |s: &str| toml::Value::String(s.to_string()).to_string();
         kept_lines.push(String::new());
         kept_lines.push("[ai]".to_string());
         kept_lines.push(format!("enabled = {}", ai.enabled));
-        kept_lines.push(format!("base_url = \"{}\"", escape_toml(ai.base_url.trim())));
-        kept_lines.push(format!("model = \"{}\"", escape_toml(ai.model.trim())));
-        kept_lines.push(format!("api_key = \"{}\"", escape_toml(ai.api_key.trim())));
+        kept_lines.push(format!("protocol = {}", toml_str(ai.protocol.as_toml_str())));
+        kept_lines.push(format!("base_url = {}", toml_str(ai.base_url.trim())));
+        kept_lines.push(format!("model = {}", toml_str(ai.model.trim())));
+        kept_lines.push(format!("api_key = {}", toml_str(ai.api_key.trim())));
         kept_lines.push(format!("auto_approve_safe = {}", ai.auto_approve_safe));
         kept_lines.push(format!(
             "sidebar_width = {}",
             ai.sidebar_width.clamp(280, 640)
         ));
+        if let Some(active) = ai.active_profile.as_deref().filter(|s| !s.trim().is_empty()) {
+            kept_lines.push(format!("active_profile = {}", toml_str(active.trim())));
+        }
+
+        for prof in &ai.profiles {
+            kept_lines.push(String::new());
+            kept_lines.push("[[ai.profiles]]".to_string());
+            kept_lines.push(format!("name = {}", toml_str(prof.name.trim())));
+            kept_lines.push(format!("protocol = {}", toml_str(prof.protocol.as_toml_str())));
+            kept_lines.push(format!("base_url = {}", toml_str(prof.base_url.trim())));
+            kept_lines.push(format!("model = {}", toml_str(prof.model.trim())));
+            if !prof.api_key.trim().is_empty() {
+                kept_lines.push(format!("api_key = {}", toml_str(prof.api_key.trim())));
+            }
+        }
+
+        for srv in &ai.mcp_servers {
+            kept_lines.push(String::new());
+            kept_lines.push("[[ai.mcp_servers]]".to_string());
+            kept_lines.push(format!("name = {}", toml_str(srv.name.trim())));
+            kept_lines.push(format!("command = {}", toml_str(srv.command.trim())));
+            if !srv.args.is_empty() {
+                let args_str: Vec<String> = srv.args.iter().map(|a| toml_str(a)).collect();
+                kept_lines.push(format!("args = [{}]", args_str.join(", ")));
+            }
+            kept_lines.push(format!("enabled = {}", srv.enabled));
+            if !srv.env.is_empty() {
+                let mut pairs: Vec<(&String, &String)> = srv.env.iter().collect();
+                pairs.sort_by(|a, b| a.0.cmp(b.0));
+                let env_parts: Vec<String> = pairs
+                    .into_iter()
+                    .map(|(k, v)| format!("{} = {}", toml_str(k), toml_str(v)))
+                    .collect();
+                kept_lines.push(format!("env = {{ {} }}", env_parts.join(", ")));
+            }
+        }
 
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let mut out = kept_lines.join("\n");
         out.push('\n');
-        std::fs::write(path, out)?;
+        let unique = format!(
+            "tmp.{}.{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let tmp_path = path.with_extension(unique);
+        std::fs::write(&tmp_path, &out)?;
+        if std::fs::rename(&tmp_path, path).is_err() {
+            std::fs::write(path, &out)?;
+            let _ = std::fs::remove_file(&tmp_path);
+        }
         Ok(())
     }
 }
@@ -466,12 +689,29 @@ keep_daemon_on_close = false
 
 [ai]
 enabled = true
+# Protocol: "openai_compatible", "anthropic_messages", or "gemini"
+protocol = "openai_compatible"
 base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 model = "qwen-plus"
-# Supports env WMUX_AI_API_KEY / DASHSCOPE_API_KEY / DEEPSEEK_API_KEY / OPENAI_API_KEY:
+# Supports env WMUX_AI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY / DASHSCOPE_API_KEY / DEEPSEEK_API_KEY / OPENAI_API_KEY:
 api_key = ""
 auto_approve_safe = true
 sidebar_width = 380
+
+# Optional multi-model profiles (switchable in AI sidebar header or Ctrl+Shift+P):
+# [[ai.profiles]]
+# name = "Claude Sonnet"
+# protocol = "anthropic_messages"
+# base_url = "https://api.anthropic.com"
+# model = "claude-sonnet-4-20250514"
+# api_key = ""
+
+# Optional local Stdio MCP servers (JSON-RPC 2.0):
+# [[ai.mcp_servers]]
+# name = "filesystem"
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+# enabled = true
 "#;
 
 pub struct KeymapRouter {

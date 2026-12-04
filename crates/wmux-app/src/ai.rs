@@ -1,4 +1,4 @@
-use crate::config::AiConfig;
+use crate::config::{AiConfig, AiProtocol};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -13,6 +13,314 @@ const MAX_AI_STREAM_BYTES: usize = 4 * 1024 * 1024;
 
 pub const MAX_AUTO_AGENT_STEPS: usize = 10;
 pub const MAX_CONVERSATION_TURNS: usize = 20;
+pub const COMPACTION_TRIGGER_BYTES: usize = 48 * 1024;
+pub const COMPACTION_KEEP_RECENT_MESSAGES: usize = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionReport {
+    pub compacted_messages: usize,
+    pub kept_messages: usize,
+}
+
+/// Redacts API keys, Bearer tokens, and common credential assignments before persisting
+/// AI transcripts to disk.
+pub fn redact_sensitive_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    fn is_token_char(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+    }
+
+    fn starts_with_ci(hay: &[u8], pos: usize, needle: &[u8]) -> bool {
+        pos + needle.len() <= hay.len() && hay[pos..pos + needle.len()].eq_ignore_ascii_case(needle)
+    }
+
+    while i < len {
+        // 1. "Bearer <token>" or "Basic <token>"
+        let auth_prefix_len = if starts_with_ci(bytes, i, b"bearer ") {
+            Some(7)
+        } else if starts_with_ci(bytes, i, b"basic ") {
+            Some(6)
+        } else {
+            None
+        };
+        if let Some(plen) = auth_prefix_len {
+            let mut j = i + plen;
+            while j < len && bytes[j] == b' ' {
+                j += 1;
+            }
+            let tok_start = j;
+            while j < len && is_token_char(bytes[j]) {
+                j += 1;
+            }
+            if j - tok_start >= 8 {
+                out.push_str(&text[i..tok_start]);
+                out.push_str("[REDACTED]");
+                i = j;
+                continue;
+            }
+        }
+
+        // 2. Well-known API key prefixes (OpenAI/Anthropic/DashScope/Gemini/GitHub/Slack/AWS)
+        let prefixes: &[(&[u8], usize)] = &[
+            (b"sk-", 12),
+            (b"AIza", 20),
+            (b"ghp_", 16),
+            (b"gho_", 16),
+            (b"github_pat_", 16),
+            (b"xoxb-", 12),
+            (b"xoxp-", 12),
+            (b"AKIA", 16),
+        ];
+        let mut matched_prefix = false;
+        let at_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if at_boundary {
+            for &(prefix, min_tail) in prefixes {
+                if i + prefix.len() <= len && &bytes[i..i + prefix.len()] == prefix {
+                    let mut j = i + prefix.len();
+                    while j < len && is_token_char(bytes[j]) {
+                        j += 1;
+                    }
+                    if j - (i + prefix.len()) >= min_tail {
+                        out.push_str(&text[i..i + prefix.len()]);
+                        out.push_str("[REDACTED]");
+                        i = j;
+                        matched_prefix = true;
+                        break;
+                    }
+                }
+            }
+            if matched_prefix {
+                continue;
+            }
+        }
+
+        // 3. Key-value & JSON/HTTP header secret assignments (`api_key=...`, `"api_key": "..."`, `x-api-key: ...`)
+        if at_boundary {
+            let kv_keys: &[&[u8]] = &[
+                b"x-goog-api-key",
+                b"x-api-key",
+                b"anthropic_api_key",
+                b"gemini_api_key",
+                b"api-key",
+                b"api_key",
+                b"apikey",
+                b"access_token",
+                b"auth_token",
+                b"private_key",
+                b"secret_key",
+                b"client_secret",
+                b"token",
+                b"secret",
+                b"password",
+            ];
+            let mut matched_kv = false;
+            for &k in kv_keys {
+                if starts_with_ci(bytes, i, k) {
+                    let mut sep = i + k.len();
+                    while sep < len && matches!(bytes[sep], b' ' | b'\t' | b'"' | b'\'' | b'\\') {
+                        sep += 1;
+                    }
+                    if sep < len && matches!(bytes[sep], b'=' | b':') {
+                        let mut v_start = sep + 1;
+                        while v_start < len
+                            && matches!(bytes[v_start], b' ' | b'\t' | b'"' | b'\'' | b'\\')
+                        {
+                            v_start += 1;
+                        }
+                        let mut v_end = v_start;
+                        while v_end < len && is_token_char(bytes[v_end]) {
+                            v_end += 1;
+                        }
+                        if v_end - v_start >= 8
+                            && !&text[v_start..v_end].eq_ignore_ascii_case("[REDACTED]")
+                        {
+                            out.push_str(&text[i..v_start]);
+                            out.push_str("[REDACTED]");
+                            i = v_end;
+                            matched_kv = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if matched_kv {
+                continue;
+            }
+        }
+
+        // Advance one UTF-8 char
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Compacts long workspace AI histories into a structured `[历史任务上下文摘要]` system message
+/// while preserving recent turns and never splitting `Assistant(tool_calls)` from their `Tool` replies.
+pub fn compact_conversation_messages(
+    messages: &mut Vec<ChatMessage>,
+    max_messages: usize,
+    max_bytes: usize,
+    keep_recent: usize,
+) -> Option<CompactionReport> {
+    let total_bytes: usize = messages
+        .iter()
+        .map(|m| {
+            m.content.len()
+                + m.reasoning.len()
+                + m.tool_calls
+                    .iter()
+                    .map(|tc| tc.name.len() + tc.arguments.len())
+                    .sum::<usize>()
+        })
+        .sum();
+    if messages.len() <= max_messages && total_bytes <= max_bytes {
+        return None;
+    }
+
+    // Never count leading `System` summaries as compressible turns (prevents no-op compaction loops).
+    let first_non_sys = messages
+        .iter()
+        .position(|m| m.role != ChatRole::System)
+        .unwrap_or(messages.len());
+    if messages.len().saturating_sub(first_non_sys) <= keep_recent.max(2) {
+        return None;
+    }
+
+    let target_split = messages.len().saturating_sub(keep_recent.max(2));
+    // Prefer splitting at a `ChatRole::User` boundary strictly past `first_non_sys` so at least one
+    // real non-system turn is compacted.
+    let mut split_idx = ((first_non_sys + 1)..=target_split)
+        .rev()
+        .find(|&idx| messages[idx].role == ChatRole::User);
+    if split_idx.is_none() {
+        split_idx = (target_split + 1..messages.len().saturating_sub(1))
+            .find(|&idx| messages[idx].role == ChatRole::User);
+    }
+
+    // Fallback for a very long single user turn (many Assistant+Tool steps): split at a safe
+    // boundary where `messages[idx]` is an `Assistant` (never a `Tool` message).
+    let mut inject_user_anchor = false;
+    if split_idx.is_none() {
+        split_idx = ((first_non_sys + 1)..=target_split)
+            .rev()
+            .find(|&idx| messages[idx].role == ChatRole::Assistant);
+        if split_idx.is_some() {
+            inject_user_anchor = true;
+        }
+    }
+
+    let split_idx = split_idx?;
+    if split_idx <= first_non_sys {
+        return None;
+    }
+
+    let mut summary_lines: Vec<String> = Vec::new();
+    for msg in &messages[..split_idx] {
+        match msg.role {
+            ChatRole::System => {
+                if msg.content.contains("[历史任务上下文摘要]") {
+                    for line in msg.content.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty()
+                            || trimmed.starts_with("[历史任务上下文摘要]")
+                            || trimmed.starts_with("以下为本工作区早前对话的自动压缩要点")
+                        {
+                            continue;
+                        }
+                        if summary_lines.len() < 18 {
+                            summary_lines.push(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+            ChatRole::User => {
+                let first_line = msg
+                    .content
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("")
+                    .trim();
+                if !first_line.is_empty() {
+                    let clipped: String = first_line.chars().take(120).collect();
+                    summary_lines.push(format!("- 用户任务: {clipped}"));
+                }
+            }
+            ChatRole::Assistant => {
+                if !msg.tool_calls.is_empty() {
+                    let names: Vec<&str> = msg.tool_calls.iter().map(|tc| tc.name.as_str()).collect();
+                    summary_lines.push(format!("- 调用工具: {}", names.join(", ")));
+                }
+                let first_line = msg
+                    .content
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("")
+                    .trim();
+                if !first_line.is_empty() {
+                    let clipped: String = first_line.chars().take(140).collect();
+                    summary_lines.push(format!("- 阶段结论: {clipped}"));
+                }
+            }
+            ChatRole::Tool => {
+                let name = msg.tool_name.as_deref().unwrap_or("tool");
+                let first_line = msg
+                    .content
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("")
+                    .trim();
+                if !first_line.is_empty() {
+                    let clipped: String = first_line.chars().take(100).collect();
+                    summary_lines.push(format!("- 工具结果({name}): {clipped}"));
+                }
+            }
+        }
+    }
+
+    // Keep the most recent 32 bullets and cap total summary at ~6 KiB.
+    if summary_lines.len() > 32 {
+        let drop_n = summary_lines.len() - 32;
+        summary_lines.drain(..drop_n);
+    }
+    let mut summary = String::from("[历史任务上下文摘要]\n以下为本工作区早前对话的自动压缩要点：\n");
+    for line in summary_lines {
+        if summary.len() + line.len() + 2 > 6 * 1024 {
+            break;
+        }
+        summary.push_str(&line);
+        summary.push('\n');
+    }
+
+    let compacted_non_sys = split_idx.saturating_sub(first_non_sys);
+    let tail: Vec<ChatMessage> = messages.split_off(split_idx);
+    let kept_messages = tail.len();
+    messages.clear();
+    messages.push(ChatMessage {
+        role: ChatRole::System,
+        content: summary,
+        reasoning: String::new(),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        tool_name: None,
+    });
+    if inject_user_anchor {
+        messages.push(ChatMessage::user(
+            "[继续当前任务] 以上摘要包含本轮早期步骤，请基于下方近期工具结果继续推进。",
+        ));
+    }
+    messages.extend(tail);
+
+    Some(CompactionReport {
+        compacted_messages: compacted_non_sys,
+        kept_messages,
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -148,15 +456,43 @@ pub enum MarkdownSegment {
     CodeBlock { language: String, code: String },
 }
 
-pub const AI_PROVIDER_PRESETS: &[(&str, &str, &str)] = &[
+pub const AI_PROVIDER_PRESETS: &[(&str, AiProtocol, &str, &str)] = &[
     (
         "阿里云百炼 (Qwen)",
+        AiProtocol::OpenAiCompatible,
         "https://dashscope.aliyuncs.com/compatible-mode/v1",
         "qwen-plus",
     ),
-    ("DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat"),
-    ("OpenAI", "https://api.openai.com/v1", "gpt-4o-mini"),
-    ("本地 Ollama", "http://localhost:11434/v1", "qwen2.5-coder:7b"),
+    (
+        "DeepSeek",
+        AiProtocol::OpenAiCompatible,
+        "https://api.deepseek.com/v1",
+        "deepseek-chat",
+    ),
+    (
+        "OpenAI",
+        AiProtocol::OpenAiCompatible,
+        "https://api.openai.com/v1",
+        "gpt-4o-mini",
+    ),
+    (
+        "Claude (Anthropic)",
+        AiProtocol::AnthropicMessages,
+        "https://api.anthropic.com",
+        "claude-sonnet-4-20250514",
+    ),
+    (
+        "Gemini (Google)",
+        AiProtocol::Gemini,
+        "https://generativelanguage.googleapis.com/v1beta",
+        "gemini-2.5-flash",
+    ),
+    (
+        "本地 Ollama",
+        AiProtocol::OpenAiCompatible,
+        "http://localhost:11434/v1",
+        "qwen2.5-coder:7b",
+    ),
 ];
 
 const KNOWN_SHELL_COMMANDS: &[&str] = &[
@@ -544,7 +880,14 @@ pub fn prune_conversation_messages(
     }
 
     let start_idx = user_indices[user_indices.len() - max_user_turns];
-    messages[start_idx..].to_vec()
+    // Preserve leading `ChatRole::System` compaction summaries across turn pruning.
+    let mut out: Vec<ChatMessage> = messages
+        .iter()
+        .take_while(|m| m.role == ChatRole::System)
+        .cloned()
+        .collect();
+    out.extend_from_slice(&messages[start_idx..]);
+    out
 }
 
 /// Splits an assistant Markdown message into prose blocks and fenced code blocks for rich UI rendering.
@@ -792,7 +1135,7 @@ pub struct ParsedHttpEndpoint {
     pub path: String,
 }
 
-pub fn parse_chat_completions_endpoint(base_url: &str) -> Result<ParsedHttpEndpoint> {
+fn parse_base_url(base_url: &str) -> Result<(bool, String, u16, String)> {
     let trimmed = base_url.trim().trim_end_matches('/');
     let (https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         (true, r)
@@ -831,19 +1174,66 @@ pub fn parse_chat_completions_endpoint(base_url: &str) -> Result<ParsedHttpEndpo
         (authority.to_string(), if https { 443 } else { 80 })
     };
 
+    Ok((https, host, port, base_path.trim_end_matches('/').to_string()))
+}
+
+pub fn parse_chat_completions_endpoint(base_url: &str) -> Result<ParsedHttpEndpoint> {
+    let (https, host, port, base_path) = parse_base_url(base_url)?;
     let normalized_path = if base_path.ends_with("/chat/completions") {
-        base_path.to_string()
+        base_path
     } else if base_path.is_empty() {
         "/v1/chat/completions".to_string()
     } else {
-        format!("{}/chat/completions", base_path.trim_end_matches('/'))
+        format!("{base_path}/chat/completions")
     };
-
     Ok(ParsedHttpEndpoint {
         https,
         host,
         port,
         path: normalized_path,
+    })
+}
+
+pub fn parse_anthropic_messages_endpoint(base_url: &str) -> Result<ParsedHttpEndpoint> {
+    let (https, host, port, base_path) = parse_base_url(base_url)?;
+    let normalized_path = if base_path.ends_with("/messages") {
+        base_path
+    } else if base_path.ends_with("/v1") {
+        format!("{base_path}/messages")
+    } else if base_path.is_empty() {
+        "/v1/messages".to_string()
+    } else {
+        format!("{base_path}/v1/messages")
+    };
+    Ok(ParsedHttpEndpoint {
+        https,
+        host,
+        port,
+        path: normalized_path,
+    })
+}
+
+pub fn parse_gemini_stream_endpoint(base_url: &str, model: &str) -> Result<ParsedHttpEndpoint> {
+    let (https, host, port, base_path) = parse_base_url(base_url)?;
+    let clean_model = model.trim().trim_start_matches("models/");
+    if clean_model.is_empty()
+        || clean_model
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '?' | '#' | '/' | '\\'))
+    {
+        bail!("Gemini model name is invalid: `{clean_model}`");
+    }
+    let prefix = if base_path.is_empty() {
+        "/v1beta".to_string()
+    } else {
+        base_path
+    };
+    let path = format!("{prefix}/models/{clean_model}:streamGenerateContent?alt=sse");
+    Ok(ParsedHttpEndpoint {
+        https,
+        host,
+        port,
+        path,
     })
 }
 
@@ -860,7 +1250,7 @@ pub fn build_agent_system_prompt(
          当前焦点分屏：{active_pane_desc}（默认 Shell：{shell_name}）\n\n\
          工作准则：\n\
          1. 若用户仅咨询简单命令写法、参数含义或概念解答，无需多余调用工具，直接用精炼中文回答，并将可执行命令放在带语言标记的三反引号代码块中（适配当前 Shell 语法，如 PowerShell 优先使用原生语法，避免不兼容 Bash 的连接符）。\n\
-         2. 若用户需要排查环境/报错、检查代码配置、运行测试或编排前后端多服务联调，请主动组合调用工具（list_directory、read_file、search_files、git_inspect、list_panes、capture_pane、split_pane、run_command、open_editor）逐步完成闭环。\n\
+         2. 若用户需要排查环境/报错、检查或修改代码、运行测试或编排前后端多服务联调，请主动组合调用工具（list_directory、read_file、search_files、git_inspect、edit_file、write_file、list_panes、capture_pane、split_pane、run_command、open_editor）逐步完成闭环；修改已有源码优先使用 `edit_file` 提交精确最小补丁（经用户 Diff 确认落盘），避免用脆弱的 Shell 重定向改文件。\n\
          3. 分屏与防冲突：若目标分屏正在运行其他服务或程序，严禁直接向该分屏发送命令，应先调用 `split_pane` 新建空闲分屏再执行；启动 `npm run dev`、`cargo run` 等常驻不退出的服务时，`run_command` 的 `wait_mode` 必须设为 `\"startup\"`。\n\
          4. 回答保持简明扼要、结论先行，定位到具体报错文件与行号时可调用 `open_editor` 方便用户查看。"
     )
@@ -983,7 +1373,9 @@ impl SseStreamParser {
             return events;
         }
         self.raw_buf.extend_from_slice(bytes);
-        self.non_sse_buf.extend_from_slice(bytes);
+        if !self.saw_sse_frame {
+            self.non_sse_buf.extend_from_slice(bytes);
+        }
 
         while let Some(nl_pos) = self.raw_buf.iter().position(|&b| b == b'\n') {
             let mut line_bytes: Vec<u8> = self.raw_buf.drain(..=nl_pos).collect();
@@ -1191,8 +1583,624 @@ fn is_tools_unsupported_http_error(status_code: u32, body: &str) -> bool {
             || lower.contains("invalid"))
 }
 
-/// Streams a multi-turn OpenAI-compatible Chat Completions request (with optional `tools` and
-/// automatic HTTP 400 fallback for local/legacy models that do not implement Function Calling).
+fn sanitize_gemini_schema(schema: &Value) -> Value {
+    match schema {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "$schema" | "$id" | "$defs" | "additionalProperties" | "default" | "title"
+                ) {
+                    continue;
+                }
+                if k == "properties" {
+                    if let Value::Object(props) = v {
+                        let mut clean_props = serde_json::Map::new();
+                        for (pk, pv) in props {
+                            clean_props.insert(pk.clone(), sanitize_gemini_schema(pv));
+                        }
+                        out.insert(k.clone(), Value::Object(clean_props));
+                    }
+                } else {
+                    out.insert(k.clone(), sanitize_gemini_schema(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(sanitize_gemini_schema).collect()),
+        other => other.clone(),
+    }
+}
+
+fn ensure_json_object(raw: &str) -> Value {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Object(map)) => Value::Object(map),
+        _ => json!({}),
+    }
+}
+
+fn build_anthropic_request_body(
+    system_prompt: &str,
+    messages: &[ChatMessage],
+    model: &str,
+    tools: &[Value],
+) -> Value {
+    let mut system_parts = Vec::new();
+    if !system_prompt.trim().is_empty() {
+        system_parts.push(system_prompt.trim().to_string());
+    }
+    let mut anth_msgs: Vec<(String, Vec<Value>)> = Vec::new();
+    let push_block = |list: &mut Vec<(String, Vec<Value>)>, role: &str, block: Value| {
+        if let Some((last_role, blocks)) = list.last_mut()
+            && last_role == role
+        {
+            blocks.push(block);
+        } else {
+            list.push((role.to_string(), vec![block]));
+        }
+    };
+
+    for msg in messages {
+        match msg.role {
+            ChatRole::System => {
+                if !msg.content.trim().is_empty() {
+                    system_parts.push(msg.content.trim().to_string());
+                }
+            }
+            ChatRole::User => {
+                let text = if msg.content.is_empty() {
+                    "(empty)"
+                } else {
+                    msg.content.as_str()
+                };
+                push_block(&mut anth_msgs, "user", json!({ "type": "text", "text": text }));
+            }
+            ChatRole::Assistant => {
+                if !msg.content.is_empty() {
+                    push_block(
+                        &mut anth_msgs,
+                        "assistant",
+                        json!({ "type": "text", "text": msg.content }),
+                    );
+                }
+                for tc in &msg.tool_calls {
+                    push_block(
+                        &mut anth_msgs,
+                        "assistant",
+                        json!({
+                            "type": "tool_use",
+                            "id": tc.id,
+                            "name": tc.name,
+                            "input": ensure_json_object(&tc.arguments),
+                        }),
+                    );
+                }
+            }
+            ChatRole::Tool => {
+                let tool_use_id = msg
+                    .tool_call_id
+                    .clone()
+                    .unwrap_or_else(|| "toolu_0".to_string());
+                push_block(
+                    &mut anth_msgs,
+                    "user",
+                    json!({
+                        "type": "tool_result",
+                        "tool_use_id": tool_use_id,
+                        "content": msg.content,
+                    }),
+                );
+            }
+        }
+    }
+
+    if anth_msgs
+        .first()
+        .is_some_and(|(role, _)| role != "user")
+    {
+        anth_msgs.insert(
+            0,
+            (
+                "user".to_string(),
+                vec![json!({ "type": "text", "text": "[继续对话]" })],
+            ),
+        );
+    }
+
+    let wire_messages: Vec<Value> = anth_msgs
+        .into_iter()
+        .map(|(role, content)| json!({ "role": role, "content": content }))
+        .collect();
+
+    let mut body = json!({
+        "model": model,
+        "max_tokens": 4096,
+        "stream": true,
+        "messages": wire_messages,
+    });
+    if !system_parts.is_empty() {
+        body["system"] = Value::String(system_parts.join("\n\n"));
+    }
+    if !tools.is_empty() {
+        let anth_tools: Vec<Value> = tools
+            .iter()
+            .filter_map(|t| {
+                let func = t.get("function")?;
+                Some(json!({
+                    "name": func.get("name")?.as_str()?,
+                    "description": func.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+                    "input_schema": func.get("parameters").cloned().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                }))
+            })
+            .collect();
+        if !anth_tools.is_empty() {
+            body["tools"] = Value::Array(anth_tools);
+        }
+    }
+    body
+}
+
+#[derive(Default)]
+struct AnthropicSseParser {
+    raw_buf: Vec<u8>,
+    non_sse_buf: Vec<u8>,
+    saw_sse_frame: bool,
+    done: bool,
+    stream_error: Option<String>,
+    content: String,
+    reasoning: String,
+    tool_calls: BTreeMap<usize, ToolCallAccum>,
+}
+
+impl AnthropicSseParser {
+    fn push_bytes(&mut self, bytes: &[u8]) -> Vec<AiStreamEvent> {
+        let mut events = Vec::new();
+        if self.done || bytes.is_empty() {
+            return events;
+        }
+        self.raw_buf.extend_from_slice(bytes);
+        if !self.saw_sse_frame {
+            self.non_sse_buf.extend_from_slice(bytes);
+        }
+
+        while let Some(nl_pos) = self.raw_buf.iter().position(|&b| b == b'\n') {
+            let mut line_bytes: Vec<u8> = self.raw_buf.drain(..=nl_pos).collect();
+            while matches!(line_bytes.last(), Some(b'\n' | b'\r')) {
+                line_bytes.pop();
+            }
+            let line = String::from_utf8_lossy(&line_bytes);
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("data:") {
+                self.saw_sse_frame = true;
+                self.parse_event_json(rest.trim(), &mut events);
+            }
+        }
+        events
+    }
+
+    fn parse_event_json(&mut self, data: &str, events: &mut Vec<AiStreamEvent>) {
+        let Ok(val) = serde_json::from_str::<Value>(data) else {
+            return;
+        };
+        let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match ev_type {
+            "error" => {
+                let msg = val
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Anthropic SSE error");
+                self.stream_error = Some(msg.to_string());
+                self.done = true;
+            }
+            "content_block_start" => {
+                let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                if let Some(block) = val.get("content_block")
+                    && block.get("type").and_then(|v| v.as_str()) == Some("tool_use")
+                {
+                    let entry = self.tool_calls.entry(idx).or_default();
+                    if let Some(id) = block.get("id").and_then(|v| v.as_str()) {
+                        entry.id = id.to_string();
+                    }
+                    if let Some(name) = block.get("name").and_then(|v| v.as_str()) {
+                        entry.name = name.to_string();
+                        if !entry.notified_start {
+                            entry.notified_start = true;
+                            events.push(AiStreamEvent::ToolCallStarted {
+                                index: idx,
+                                name: entry.name.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            "content_block_delta" => {
+                let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                if let Some(delta) = val.get("delta") {
+                    match delta.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                        "text_delta" => {
+                            if let Some(t) = delta.get("text").and_then(|v| v.as_str())
+                                && !t.is_empty()
+                            {
+                                self.content.push_str(t);
+                                events.push(AiStreamEvent::ContentDelta(t.to_string()));
+                            }
+                        }
+                        "thinking_delta" => {
+                            if let Some(t) = delta.get("thinking").and_then(|v| v.as_str())
+                                && !t.is_empty()
+                            {
+                                self.reasoning.push_str(t);
+                                events.push(AiStreamEvent::ReasoningDelta(t.to_string()));
+                            }
+                        }
+                        "input_json_delta" => {
+                            if let Some(part) = delta.get("partial_json").and_then(|v| v.as_str()) {
+                                self.tool_calls.entry(idx).or_default().arguments.push_str(part);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "message_stop" => {
+                self.done = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(mut self, extra_events: &mut Vec<AiStreamEvent>) -> Result<AssistantTurnOutput> {
+        if !self.raw_buf.is_empty() {
+            let tail = String::from_utf8_lossy(&self.raw_buf).into_owned();
+            if let Some(rest) = tail.trim().strip_prefix("data:") {
+                self.saw_sse_frame = true;
+                self.parse_event_json(rest.trim(), extra_events);
+            }
+        }
+        if !self.saw_sse_frame && !self.non_sse_buf.is_empty()
+            && let Ok(val) = serde_json::from_slice::<Value>(&self.non_sse_buf)
+        {
+            if val.get("type").and_then(|v| v.as_str()) == Some("error")
+                && let Some(msg) = val
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|v| v.as_str())
+            {
+                bail!("Anthropic API 错误: {msg}");
+            }
+            if let Some(blocks) = val.get("content").and_then(|v| v.as_array()) {
+                for (idx, block) in blocks.iter().enumerate() {
+                    match block.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                        "text" => {
+                            if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
+                                self.content.push_str(t);
+                                extra_events.push(AiStreamEvent::ContentDelta(t.to_string()));
+                            }
+                        }
+                        "thinking" => {
+                            if let Some(t) = block.get("thinking").and_then(|v| v.as_str()) {
+                                self.reasoning.push_str(t);
+                                extra_events.push(AiStreamEvent::ReasoningDelta(t.to_string()));
+                            }
+                        }
+                        "tool_use" => {
+                            let id = block
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| format!("toolu_{idx}"));
+                            let name = block
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let arguments = block
+                                .get("input")
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "{}".to_string());
+                            if !name.is_empty() {
+                                extra_events.push(AiStreamEvent::ToolCallStarted {
+                                    index: idx,
+                                    name: name.clone(),
+                                });
+                                self.tool_calls.insert(
+                                    idx,
+                                    ToolCallAccum {
+                                        id,
+                                        name,
+                                        arguments,
+                                        notified_start: true,
+                                    },
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some(err_msg) = self.stream_error {
+            bail!("Anthropic API 流式错误: {err_msg}");
+        }
+        let tool_calls = self
+            .tool_calls
+            .into_iter()
+            .filter_map(|(idx, tc)| {
+                let name = tc.name.trim().to_string();
+                if name.is_empty() {
+                    return None;
+                }
+                let id = if tc.id.trim().is_empty() {
+                    format!("toolu_{idx}")
+                } else {
+                    tc.id
+                };
+                let arguments = if tc.arguments.trim().is_empty() {
+                    "{}".to_string()
+                } else {
+                    tc.arguments
+                };
+                Some(ToolCall {
+                    id,
+                    name,
+                    arguments,
+                })
+            })
+            .collect();
+        Ok(AssistantTurnOutput {
+            content: self.content,
+            reasoning: self.reasoning,
+            tool_calls,
+            tools_downgraded: false,
+        })
+    }
+}
+
+fn build_gemini_request_body(
+    system_prompt: &str,
+    messages: &[ChatMessage],
+    tools: &[Value],
+) -> Value {
+    let mut system_parts = Vec::new();
+    if !system_prompt.trim().is_empty() {
+        system_parts.push(system_prompt.trim().to_string());
+    }
+    let mut contents: Vec<(String, Vec<Value>)> = Vec::new();
+    let push_part = |list: &mut Vec<(String, Vec<Value>)>, role: &str, part: Value| {
+        if let Some((last_role, parts)) = list.last_mut()
+            && last_role == role
+        {
+            parts.push(part);
+        } else {
+            list.push((role.to_string(), vec![part]));
+        }
+    };
+
+    for msg in messages {
+        match msg.role {
+            ChatRole::System => {
+                if !msg.content.trim().is_empty() {
+                    system_parts.push(msg.content.trim().to_string());
+                }
+            }
+            ChatRole::User => {
+                push_part(&mut contents, "user", json!({ "text": msg.content }));
+            }
+            ChatRole::Assistant => {
+                if !msg.content.is_empty() {
+                    push_part(&mut contents, "model", json!({ "text": msg.content }));
+                }
+                for tc in &msg.tool_calls {
+                    push_part(
+                        &mut contents,
+                        "model",
+                        json!({
+                            "functionCall": {
+                                "name": tc.name,
+                                "args": ensure_json_object(&tc.arguments),
+                            }
+                        }),
+                    );
+                }
+            }
+            ChatRole::Tool => {
+                let name = msg
+                    .tool_name
+                    .clone()
+                    .unwrap_or_else(|| "tool".to_string());
+                push_part(
+                    &mut contents,
+                    "user",
+                    json!({
+                        "functionResponse": {
+                            "name": name,
+                            "response": { "output": msg.content }
+                        }
+                    }),
+                );
+            }
+        }
+    }
+
+    let wire_contents: Vec<Value> = contents
+        .into_iter()
+        .map(|(role, parts)| json!({ "role": role, "parts": parts }))
+        .collect();
+
+    let mut body = json!({
+        "contents": wire_contents,
+        "generationConfig": { "temperature": 0.2 },
+    });
+    if !system_parts.is_empty() {
+        body["systemInstruction"] = json!({
+            "parts": [{ "text": system_parts.join("\n\n") }]
+        });
+    }
+    if !tools.is_empty() {
+        let decls: Vec<Value> = tools
+            .iter()
+            .filter_map(|t| {
+                let func = t.get("function")?;
+                let name = func.get("name")?.as_str()?;
+                let desc = func
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let mut decl = json!({
+                    "name": name,
+                    "description": desc,
+                });
+                // Gemini `v1beta` rejects `parameters: { type: "object", properties: {} }` with HTTP 400.
+                // Omit `parameters` when the sanitized object schema has no properties.
+                if let Some(raw_params) = func.get("parameters") {
+                    let clean = sanitize_gemini_schema(raw_params);
+                    let has_non_empty_props = clean
+                        .get("properties")
+                        .and_then(|p| p.as_object())
+                        .is_some_and(|m| !m.is_empty());
+                    if has_non_empty_props {
+                        decl["parameters"] = clean;
+                    }
+                }
+                Some(decl)
+            })
+            .collect();
+        if !decls.is_empty() {
+            body["tools"] = json!([{ "functionDeclarations": decls }]);
+        }
+    }
+    body
+}
+
+#[derive(Default)]
+struct GeminiSseParser {
+    raw_buf: Vec<u8>,
+    non_sse_buf: Vec<u8>,
+    saw_sse_frame: bool,
+    stream_error: Option<String>,
+    content: String,
+    reasoning: String,
+    tool_calls: Vec<ToolCall>,
+}
+
+impl GeminiSseParser {
+    fn push_bytes(&mut self, bytes: &[u8]) -> Vec<AiStreamEvent> {
+        let mut events = Vec::new();
+        if bytes.is_empty() {
+            return events;
+        }
+        self.raw_buf.extend_from_slice(bytes);
+        if !self.saw_sse_frame {
+            self.non_sse_buf.extend_from_slice(bytes);
+        }
+
+        while let Some(nl_pos) = self.raw_buf.iter().position(|&b| b == b'\n') {
+            let mut line_bytes: Vec<u8> = self.raw_buf.drain(..=nl_pos).collect();
+            while matches!(line_bytes.last(), Some(b'\n' | b'\r')) {
+                line_bytes.pop();
+            }
+            let line = String::from_utf8_lossy(&line_bytes);
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("data:") {
+                self.saw_sse_frame = true;
+                self.parse_payload(rest.trim(), &mut events);
+            }
+        }
+        events
+    }
+
+    fn parse_payload(&mut self, data: &str, events: &mut Vec<AiStreamEvent>) {
+        let Ok(val) = serde_json::from_str::<Value>(data) else {
+            return;
+        };
+        if let Some(err) = val.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Gemini API error");
+            self.stream_error = Some(msg.to_string());
+            return;
+        }
+        let Some(parts) = val
+            .get("candidates")
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("content"))
+            .and_then(|c| c.get("parts"))
+            .and_then(|p| p.as_array())
+        else {
+            return;
+        };
+        for part in parts {
+            let is_thought = part.get("thought").and_then(|v| v.as_bool()).unwrap_or(false);
+            if let Some(txt) = part.get("text").and_then(|v| v.as_str())
+                && !txt.is_empty()
+            {
+                if is_thought {
+                    self.reasoning.push_str(txt);
+                    events.push(AiStreamEvent::ReasoningDelta(txt.to_string()));
+                } else {
+                    self.content.push_str(txt);
+                    events.push(AiStreamEvent::ContentDelta(txt.to_string()));
+                }
+            }
+            if let Some(fc) = part.get("functionCall")
+                && let Some(name) = fc.get("name").and_then(|v| v.as_str())
+                && !name.is_empty()
+            {
+                let idx = self.tool_calls.len();
+                let args = fc
+                    .get("args")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "{}".to_string());
+                events.push(AiStreamEvent::ToolCallStarted {
+                    index: idx,
+                    name: name.to_string(),
+                });
+                self.tool_calls.push(ToolCall {
+                    id: format!("gemini_call_{idx}"),
+                    name: name.to_string(),
+                    arguments: args,
+                });
+            }
+        }
+    }
+
+    fn finish(mut self, extra_events: &mut Vec<AiStreamEvent>) -> Result<AssistantTurnOutput> {
+        if !self.raw_buf.is_empty() {
+            let tail = String::from_utf8_lossy(&self.raw_buf).into_owned();
+            if let Some(rest) = tail.trim().strip_prefix("data:") {
+                self.saw_sse_frame = true;
+                self.parse_payload(rest.trim(), extra_events);
+            }
+        }
+        if !self.saw_sse_frame && !self.non_sse_buf.is_empty()
+            && let Ok(val) = serde_json::from_slice::<Value>(&self.non_sse_buf)
+        {
+            if let Some(arr) = val.as_array() {
+                for item in arr {
+                    self.parse_payload(&item.to_string(), extra_events);
+                }
+            } else {
+                self.parse_payload(&val.to_string(), extra_events);
+            }
+        }
+        if let Some(err_msg) = self.stream_error {
+            bail!("Gemini API 流式错误: {err_msg}");
+        }
+        Ok(AssistantTurnOutput {
+            content: self.content,
+            reasoning: self.reasoning,
+            tool_calls: self.tool_calls,
+            tools_downgraded: false,
+        })
+    }
+}
+
+/// Streams a multi-turn AI chat request over Windows native `winhttp.dll`, dispatching cleanly
+/// across OpenAI-compatible, native Anthropic Messages API (Claude), and Google Gemini protocols.
 pub fn stream_ai_chat<F>(
     config: &AiConfig,
     system_prompt: &str,
@@ -1204,48 +2212,144 @@ pub fn stream_ai_chat<F>(
 where
     F: FnMut(AiStreamEvent),
 {
+    let eff = config.effective_config();
     let api_key = config.resolve_api_key();
-    if api_key.is_none() && !config.is_local_endpoint() {
+    if api_key.is_none() && !eff.is_local_endpoint() {
         bail!("尚未配置 AI API Key，请点击「AI 设置」填写 API Key 或配置本地 Ollama 地址");
     }
-    let endpoint = parse_chat_completions_endpoint(&config.base_url)?;
     let pruned = prune_conversation_messages(messages, MAX_CONVERSATION_TURNS);
-    let wire_messages = serialize_openai_messages(system_prompt, &pruned, config.model.trim());
 
-    match stream_once(
-        &endpoint,
-        api_key.as_deref(),
-        config.model.trim(),
-        &wire_messages,
-        tools,
-        cancel,
-        &mut on_event,
-    ) {
-        Ok(output) => Ok(output),
-        Err(StreamAttemptError::ToolsUnsupported) if !tools.is_empty() => {
-            on_event(AiStreamEvent::Notice(
-                "当前模型不支持原生 tools 工具调用，已自动降级为纯流式问答模式".to_string(),
-            ));
-            // Strip any prior tool-call messages when falling back to plain chat mode.
-            let plain_msgs: Vec<ChatMessage> = pruned
-                .into_iter()
-                .filter(|m| m.role == ChatRole::User || (m.role == ChatRole::Assistant && m.tool_calls.is_empty()))
-                .collect();
-            let plain_wire = serialize_openai_messages(system_prompt, &plain_msgs, config.model.trim());
-            let mut out = stream_once(
+    match eff.protocol {
+        AiProtocol::OpenAiCompatible => {
+            let endpoint = parse_chat_completions_endpoint(&eff.base_url)?;
+            let wire_messages = serialize_openai_messages(system_prompt, &pruned, eff.model.trim());
+            match stream_openai_once(
                 &endpoint,
                 api_key.as_deref(),
-                config.model.trim(),
-                &plain_wire,
-                &[],
+                eff.model.trim(),
+                &wire_messages,
+                tools,
                 cancel,
                 &mut on_event,
+            ) {
+                Ok(output) => Ok(output),
+                Err(StreamAttemptError::ToolsUnsupported) if !tools.is_empty() => {
+                    on_event(AiStreamEvent::Notice(
+                        "当前模型不支持原生 tools 工具调用，已自动降级为纯流式问答模式".to_string(),
+                    ));
+                    let plain_msgs: Vec<ChatMessage> = pruned
+                        .into_iter()
+                        .filter(|m| {
+                            m.role == ChatRole::User
+                                || m.role == ChatRole::System
+                                || (m.role == ChatRole::Assistant && m.tool_calls.is_empty())
+                        })
+                        .collect();
+                    let plain_wire =
+                        serialize_openai_messages(system_prompt, &plain_msgs, eff.model.trim());
+                    let mut out = stream_openai_once(
+                        &endpoint,
+                        api_key.as_deref(),
+                        eff.model.trim(),
+                        &plain_wire,
+                        &[],
+                        cancel,
+                        &mut on_event,
+                    )
+                    .map_err(|e| e.into_anyhow(api_key.as_deref()))?;
+                    out.tools_downgraded = true;
+                    Ok(out)
+                }
+                Err(err) => Err(err.into_anyhow(api_key.as_deref())),
+            }
+        }
+        AiProtocol::AnthropicMessages => {
+            let endpoint = parse_anthropic_messages_endpoint(&eff.base_url)?;
+            let req_body =
+                build_anthropic_request_body(system_prompt, &pruned, eff.model.trim(), tools);
+            let body_bytes = serde_json::to_vec(&req_body)?;
+            let mut extra_headers = vec![("anthropic-version".to_string(), "2023-06-01".to_string())];
+            if let Some(key) = api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+                extra_headers.push(("x-api-key".to_string(), key.trim().to_string()));
+            }
+            let mut parser = AnthropicSseParser::default();
+            let status_and_err = send_http_post_streaming(
+                &endpoint,
+                &extra_headers,
+                &body_bytes,
+                cancel,
+                |chunk| {
+                    for ev in parser.push_bytes(chunk) {
+                        on_event(ev);
+                    }
+                },
             )
             .map_err(|e| e.into_anyhow(api_key.as_deref()))?;
-            out.tools_downgraded = true;
-            Ok(out)
+            if let Some((status_code, err_body)) = status_and_err {
+                let preview: String = err_body.chars().take(240).collect();
+                bail!(
+                    "Anthropic API 返回 HTTP {status_code}: {}",
+                    redact_secret(&preview, api_key.as_deref())
+                );
+            }
+            let mut tail_events = Vec::new();
+            let output = parser
+                .finish(&mut tail_events)
+                .map_err(|e| anyhow::anyhow!("{}", redact_secret(&format!("{e:#}"), api_key.as_deref())))?;
+            for ev in tail_events {
+                on_event(ev);
+            }
+            if output.content.trim().is_empty()
+                && output.reasoning.trim().is_empty()
+                && output.tool_calls.is_empty()
+            {
+                bail!("Anthropic API 返回内容为空");
+            }
+            Ok(output)
         }
-        Err(err) => Err(err.into_anyhow(api_key.as_deref())),
+        AiProtocol::Gemini => {
+            let endpoint = parse_gemini_stream_endpoint(&eff.base_url, eff.model.trim())?;
+            let req_body = build_gemini_request_body(system_prompt, &pruned, tools);
+            let body_bytes = serde_json::to_vec(&req_body)?;
+            let mut extra_headers = Vec::new();
+            if let Some(key) = api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+                extra_headers.push(("x-goog-api-key".to_string(), key.trim().to_string()));
+            }
+            let mut parser = GeminiSseParser::default();
+            let status_and_err = send_http_post_streaming(
+                &endpoint,
+                &extra_headers,
+                &body_bytes,
+                cancel,
+                |chunk| {
+                    for ev in parser.push_bytes(chunk) {
+                        on_event(ev);
+                    }
+                },
+            )
+            .map_err(|e| e.into_anyhow(api_key.as_deref()))?;
+            if let Some((status_code, err_body)) = status_and_err {
+                let preview: String = err_body.chars().take(240).collect();
+                bail!(
+                    "Gemini API 返回 HTTP {status_code}: {}",
+                    redact_secret(&preview, api_key.as_deref())
+                );
+            }
+            let mut tail_events = Vec::new();
+            let output = parser
+                .finish(&mut tail_events)
+                .map_err(|e| anyhow::anyhow!("{}", redact_secret(&format!("{e:#}"), api_key.as_deref())))?;
+            for ev in tail_events {
+                on_event(ev);
+            }
+            if output.content.trim().is_empty()
+                && output.reasoning.trim().is_empty()
+                && output.tool_calls.is_empty()
+            {
+                bail!("Gemini API 返回内容为空");
+            }
+            Ok(output)
+        }
     }
 }
 
@@ -1265,7 +2369,7 @@ impl StreamAttemptError {
     }
 }
 
-fn stream_once<F>(
+fn stream_openai_once<F>(
     endpoint: &ParsedHttpEndpoint,
     api_key: Option<&str>,
     model: &str,
@@ -1293,10 +2397,15 @@ where
     let body_bytes =
         serde_json::to_vec(&req_body).map_err(|e| StreamAttemptError::Other(e.into()))?;
 
+    let mut extra_headers = Vec::new();
+    if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
+        extra_headers.push(("Authorization".to_string(), format!("Bearer {}", key.trim())));
+    }
+
     let mut parser = SseStreamParser::new();
     let status_and_err = send_http_post_streaming(
         endpoint,
-        api_key,
+        &extra_headers,
         &body_bytes,
         cancel,
         |chunk| {
@@ -1367,17 +2476,36 @@ pub fn build_ai_messages(ctx: &AiQueryContext) -> (String, String) {
     (system_prompt, user_prompt)
 }
 
-/// Executes a synchronous OpenAI-compatible Chat Completions call via Windows native `winhttp.dll`.
+/// Executes a synchronous single-turn AI query respecting `active_profile` and all configured
+/// protocols (OpenAI-compatible, Anthropic Messages API, Google Gemini) over `winhttp.dll`.
 pub fn query_ai_blocking(config: &AiConfig, ctx: &AiQueryContext) -> Result<AiSuggestion> {
+    let eff = config.effective_config();
+    if eff.protocol != AiProtocol::OpenAiCompatible {
+        let (system_msg, user_msg) = build_ai_messages(ctx);
+        let cancel = AtomicBool::new(false);
+        let out = stream_ai_chat(
+            &eff,
+            &system_msg,
+            &[ChatMessage::user(user_msg)],
+            &[],
+            &cancel,
+            |_| {},
+        )?;
+        if out.content.trim().is_empty() {
+            bail!("AI 返回内容为空");
+        }
+        return Ok(parse_ai_suggestion(&out.content));
+    }
+
     let api_key = config.resolve_api_key();
-    if api_key.is_none() && !config.is_local_endpoint() {
+    if api_key.is_none() && !eff.is_local_endpoint() {
         bail!("尚未配置 AI API Key，请点击「AI 设置」填写 API Key 或配置本地 Ollama 地址");
     }
-    let endpoint = parse_chat_completions_endpoint(&config.base_url)?;
+    let endpoint = parse_chat_completions_endpoint(&eff.base_url)?;
     let (system_msg, user_msg) = build_ai_messages(ctx);
 
     let req_body = json!({
-        "model": config.model.trim(),
+        "model": eff.model.trim(),
         "temperature": 0.2,
         "messages": [
             { "role": "system", "content": system_msg },
@@ -1519,7 +2647,7 @@ mod winhttp_ffi {
 #[cfg(windows)]
 fn send_http_post_streaming<F>(
     endpoint: &ParsedHttpEndpoint,
-    api_key: Option<&str>,
+    extra_headers: &[(String, String)],
     body: &[u8],
     cancel: &AtomicBool,
     mut on_chunk: F,
@@ -1586,10 +2714,12 @@ where
     let mut headers = String::from(
         "Content-Type: application/json\r\nAccept: text/event-stream, application/json\r\n",
     );
-    if let Some(key) = api_key
-        && !key.trim().is_empty()
-    {
-        headers.push_str(&format!("Authorization: Bearer {}\r\n", key.trim()));
+    for (k, v) in extra_headers {
+        let ck = k.trim().replace(['\r', '\n'], "");
+        let cv = v.trim().replace(['\r', '\n'], "");
+        if !ck.is_empty() && !cv.is_empty() {
+            headers.push_str(&format!("{ck}: {cv}\r\n"));
+        }
     }
     let headers_w = wide_null(&headers);
     let headers_len = (headers_w.len() - 1) as u32;
@@ -1695,7 +2825,7 @@ where
 #[cfg(not(windows))]
 fn send_http_post_streaming<F>(
     _endpoint: &ParsedHttpEndpoint,
-    _api_key: Option<&str>,
+    _extra_headers: &[(String, String)],
     _body: &[u8],
     _cancel: &AtomicBool,
     _on_chunk: F,

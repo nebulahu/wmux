@@ -161,7 +161,38 @@ impl PtyBackend for ConPtyBackend {
             }
         }
         for (k, v) in &req.shell.env {
-            cmd.env(k, v);
+            if k.eq_ignore_ascii_case("WSLENV") {
+                let mut entries: Vec<(String, String)> = Vec::new();
+                let mut push_wslenv = |raw: &str| {
+                    for seg in raw.split(':') {
+                        let trimmed = seg.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let var_name = trimmed.split('/').next().unwrap_or(trimmed).to_string();
+                        if let Some(pos) = entries
+                            .iter()
+                            .position(|(n, _)| n.eq_ignore_ascii_case(&var_name))
+                        {
+                            entries[pos].1 = trimmed.to_string();
+                        } else {
+                            entries.push((var_name, trimmed.to_string()));
+                        }
+                    }
+                };
+                if let Ok(existing) = std::env::var("WSLENV") {
+                    push_wslenv(&existing);
+                }
+                push_wslenv(v);
+                let merged = entries
+                    .into_iter()
+                    .map(|(_, seg)| seg)
+                    .collect::<Vec<_>>()
+                    .join(":");
+                cmd.env(k, merged);
+            } else {
+                cmd.env(k, v);
+            }
         }
 
         let mut child = pair

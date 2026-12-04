@@ -577,6 +577,10 @@ impl WmuxApp {
                 Theme::set_active(ThemeId::parse(&updated.theme));
                 self.keymap = KeymapRouter::new(&updated);
                 self.ai.sidebar_width = (updated.ai.sidebar_width.clamp(280, 640)) as f32;
+                if updated.ai.mcp_servers != self.config.ai.mcp_servers {
+                    self.ai.mcp_tools_cache.clear();
+                    self.ai.mcp_tools_loaded = false;
+                }
                 self.config = updated;
                 self.config_error_banner = None;
                 self.show_toast("✓ 已热重载 config.toml 配置", cx);
@@ -774,6 +778,9 @@ impl WmuxApp {
             PaletteCommand::OpenAiSettings => {
                 self.open_ai_settings(cx);
             }
+            PaletteCommand::SwitchAiProfile(name) => {
+                self.switch_ai_profile(name, cx);
+            }
         }
         window.focus(&self.focus_handle);
         cx.notify();
@@ -875,10 +882,42 @@ impl WmuxApp {
         entries.push(PaletteEntry {
             badge: "AI",
             title: "配置 AI 模型与接口 (AI Settings)".to_string(),
-            subtitle: format!("当前模型: {}", self.config.ai.model),
+            subtitle: format!("当前模型: {}", self.config.ai.active_display_label()),
             shortcut: None,
             command: PaletteCommand::OpenAiSettings,
         });
+        if !self.config.ai.profiles.is_empty() {
+            entries.push(PaletteEntry {
+                badge: "AI",
+                title: format!("切换 AI 模型: 默认 ({})", self.config.ai.model),
+                subtitle: if self.config.ai.active_profile.is_none() {
+                    "当前生效".to_string()
+                } else {
+                    self.config.ai.protocol.label().to_string()
+                },
+                shortcut: None,
+                command: PaletteCommand::SwitchAiProfile(None),
+            });
+            for prof in &self.config.ai.profiles {
+                let active = self
+                    .config
+                    .ai
+                    .active_profile
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(&prof.name));
+                entries.push(PaletteEntry {
+                    badge: "AI",
+                    title: format!("切换 AI 模型: {}", prof.name),
+                    subtitle: if active {
+                        format!("当前生效 · {}", prof.model)
+                    } else {
+                        format!("{} · {}", prof.protocol.label(), prof.model)
+                    },
+                    shortcut: None,
+                    command: PaletteCommand::SwitchAiProfile(Some(prof.name.clone())),
+                });
+            }
+        }
 
         // 3. Themes
         let current_theme = Theme::active();
@@ -973,6 +1012,9 @@ impl WmuxApp {
                 self.state = state;
                 self.shells = shells;
                 self.connection_error = None;
+                if let Some(ws_id) = self.state.active_workspace {
+                    self.ensure_ai_session_loaded(ws_id);
+                }
             }
             DaemonUpdate::StateChanged(state) => {
                 // Prune closed panes from client-side caches and broadcast set.
@@ -997,6 +1039,9 @@ impl WmuxApp {
                     }
                 }
                 self.state = state;
+                if let Some(ws_id) = self.state.active_workspace {
+                    self.ensure_ai_session_loaded(ws_id);
+                }
             }
             DaemonUpdate::ScreenUpdated(screen) => {
                 self.screens.insert(screen.pane_id, Arc::new(screen));

@@ -1,8 +1,12 @@
-use crate::ai::{ChatMessage, RiskLevel, ToolCall};
+use crate::ai::{ChatMessage, RiskLevel, ToolCall, redact_secret, redact_sensitive_tokens};
+use crate::ai_tools::{FileUndoEntry, PreparedFilePatch};
+use crate::mcp_client::McpToolSpec;
 use crate::ui::ai_settings_modal::AiSettingsModal;
+use anyhow::Result;
 use gpui::ScrollHandle;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::oneshot;
@@ -36,7 +40,8 @@ pub enum CommandInterruptKind {
     SendCtrlC,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ToolStepStatus {
     Running,
     AwaitingApproval,
@@ -45,7 +50,8 @@ pub enum ToolStepStatus {
     Error,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentDisplayItem {
     UserBubble {
         prompt: String,
@@ -95,6 +101,17 @@ pub enum ApprovalTarget {
         reason: String,
         risk: RiskLevel,
     },
+    WritePatch {
+        patch: Box<PreparedFilePatch>,
+        warning: Option<String>,
+        risk: RiskLevel,
+    },
+    McpTool {
+        server_name: String,
+        tool_name: String,
+        arguments_pretty: String,
+        risk: RiskLevel,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -134,9 +151,217 @@ pub struct WorkspaceAgentSession {
     pub active_run: Option<ActiveAgentRun>,
     pub attach_screen: bool,
     pub next_item_id: u64,
+    pub undo_stack: Vec<FileUndoEntry>,
+}
+
+const MAX_UNDO_ENTRIES: usize = 20;
+
+const PERSISTED_SESSION_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedWorkspaceSession {
+    pub version: u32,
+    pub workspace_id: String,
+    pub messages: Vec<ChatMessage>,
+    pub display_items: Vec<AgentDisplayItem>,
+    pub next_item_id: u64,
+}
+
+pub fn ai_sessions_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("wmux")
+        .join("ai_sessions")
+}
+
+pub fn workspace_session_path(ws_id: WorkspaceId) -> PathBuf {
+    ai_sessions_dir().join(format!("{ws_id}.json"))
+}
+
+pub fn delete_workspace_session_at(path: &Path) {
+    let _ = std::fs::remove_file(path);
 }
 
 impl WorkspaceAgentSession {
+    pub fn save_to_path(&self, ws_id: WorkspaceId, path: &Path) -> Result<()> {
+        self.save_to_path_with_secrets(ws_id, path, &[])
+    }
+
+    pub fn save_to_path_with_secrets(
+        &self,
+        ws_id: WorkspaceId,
+        path: &Path,
+        extra_secrets: &[String],
+    ) -> Result<()> {
+        let scrub = |raw: &str| -> String {
+            let mut s = redact_sensitive_tokens(raw);
+            for secret in extra_secrets {
+                if !secret.trim().is_empty() {
+                    s = redact_secret(&s, Some(secret));
+                }
+            }
+            s
+        };
+
+        let mut clean_messages: Vec<ChatMessage> = self
+            .messages
+            .iter()
+            .map(|m| ChatMessage {
+                role: m.role,
+                content: scrub(&m.content),
+                reasoning: scrub(&m.reasoning),
+                tool_calls: m
+                    .tool_calls
+                    .iter()
+                    .map(|tc| ToolCall {
+                        id: tc.id.clone(),
+                        name: tc.name.clone(),
+                        arguments: scrub(&tc.arguments),
+                    })
+                    .collect(),
+                tool_call_id: m.tool_call_id.clone(),
+                tool_name: m.tool_name.clone(),
+            })
+            .collect();
+
+        // Ensure persisted history never ends with unanswered tool calls.
+        if let Some(last_asst) = clean_messages
+            .iter()
+            .rposition(|m| m.role == crate::ai::ChatRole::Assistant)
+        {
+            let expected = clean_messages[last_asst].tool_calls.clone();
+            if !expected.is_empty() {
+                let answered: HashSet<String> = clean_messages[last_asst + 1..]
+                    .iter()
+                    .filter_map(|m| m.tool_call_id.clone())
+                    .collect();
+                for tc in expected {
+                    if !answered.contains(&tc.id) {
+                        clean_messages.push(ChatMessage::tool(
+                            tc.id,
+                            tc.name,
+                            "会话保存时未完成该工具调用".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let clean_items: Vec<AgentDisplayItem> = self
+            .display_items
+            .iter()
+            .map(|it| match it {
+                AgentDisplayItem::UserBubble {
+                    prompt,
+                    attached_screen,
+                } => AgentDisplayItem::UserBubble {
+                    prompt: scrub(prompt),
+                    attached_screen: *attached_screen,
+                },
+                AgentDisplayItem::AssistantBubble {
+                    id,
+                    reasoning,
+                    reasoning_expanded,
+                    content,
+                    ..
+                } => AgentDisplayItem::AssistantBubble {
+                    id: *id,
+                    reasoning: scrub(reasoning),
+                    reasoning_expanded: *reasoning_expanded,
+                    content: scrub(content),
+                    streaming: false,
+                },
+                AgentDisplayItem::ToolStep {
+                    call_id,
+                    name,
+                    summary,
+                    status,
+                    output_preview,
+                    expanded,
+                } => AgentDisplayItem::ToolStep {
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    summary: scrub(summary),
+                    status: match status {
+                        ToolStepStatus::Running | ToolStepStatus::AwaitingApproval => {
+                            ToolStepStatus::Rejected
+                        }
+                        other => *other,
+                    },
+                    output_preview: output_preview.as_deref().map(&scrub),
+                    expanded: *expanded,
+                },
+                AgentDisplayItem::SystemNotice { text, is_error } => {
+                    AgentDisplayItem::SystemNotice {
+                        text: scrub(text),
+                        is_error: *is_error,
+                    }
+                }
+            })
+            .collect();
+
+        let snapshot = PersistedWorkspaceSession {
+            version: PERSISTED_SESSION_VERSION,
+            workspace_id: ws_id.to_string(),
+            messages: clean_messages,
+            display_items: clean_items,
+            next_item_id: self.next_item_id,
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let payload = serde_json::to_vec_pretty(&snapshot)?;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = path.with_extension(format!("tmp.{}.{nonce}", std::process::id()));
+        std::fs::write(&tmp_path, &payload)?;
+        if std::fs::rename(&tmp_path, path).is_err() {
+            std::fs::write(path, &payload)?;
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        Ok(())
+    }
+
+    pub fn load_from_path(path: &Path) -> Option<Self> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let parsed: PersistedWorkspaceSession = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::warn!(
+                    "ignoring corrupted AI session file {}: {err}",
+                    path.display()
+                );
+                return None;
+            }
+        };
+        if parsed.version != PERSISTED_SESSION_VERSION {
+            return None;
+        }
+        let mut display_items = parsed.display_items;
+        for item in &mut display_items {
+            if let AgentDisplayItem::AssistantBubble { streaming, .. } = item {
+                *streaming = false;
+            }
+        }
+        Some(Self {
+            messages: parsed.messages,
+            display_items,
+            pending_action: None,
+            active_run: None,
+            attach_screen: false,
+            next_item_id: parsed.next_item_id,
+            undo_stack: Vec::new(),
+        })
+    }
+
+    pub fn push_undo(&mut self, entry: FileUndoEntry) {
+        if self.undo_stack.len() >= MAX_UNDO_ENTRIES {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(entry);
+    }
     pub fn alloc_item_id(&mut self) -> u64 {
         self.next_item_id = self.next_item_id.wrapping_add(1);
         self.next_item_id
@@ -229,6 +454,9 @@ pub struct AiAssistantController {
     pub ime_preedit: Option<String>,
     pub run_seq: u64,
     pub sessions: HashMap<WorkspaceId, WorkspaceAgentSession>,
+    pub loaded_persisted_sessions: HashSet<WorkspaceId>,
+    pub mcp_tools_cache: Vec<McpToolSpec>,
+    pub mcp_tools_loaded: bool,
     pub busy_panes: HashSet<PaneId>,
     pub dismissed_errors: HashMap<PaneId, String>,
     pub settings_modal: Option<AiSettingsModal>,
@@ -254,6 +482,9 @@ impl AiAssistantController {
             ime_preedit: None,
             run_seq: 0,
             sessions: HashMap::new(),
+            loaded_persisted_sessions: HashSet::new(),
+            mcp_tools_cache: Vec::new(),
+            mcp_tools_loaded: false,
             busy_panes: HashSet::new(),
             dismissed_errors: HashMap::new(),
             settings_modal: None,
@@ -339,7 +570,10 @@ impl AiAssistantController {
                     ..
                 } => (true, true),
                 PendingAgentAction::Approval {
-                    target: ApprovalTarget::ReadPath { .. },
+                    target:
+                        ApprovalTarget::ReadPath { .. }
+                        | ApprovalTarget::WritePatch { .. }
+                        | ApprovalTarget::McpTool { .. },
                     ..
                 } => (true, false),
                 PendingAgentAction::StepLimitPause { .. } => (false, false),

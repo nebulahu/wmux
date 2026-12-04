@@ -1,18 +1,26 @@
 use crate::ai::{
-    AiStreamEvent, ChatMessage, MAX_AUTO_AGENT_STEPS, ToolCall, build_agent_system_prompt,
-    extract_screen_text, stream_ai_chat, truncate_tool_output,
+    AiStreamEvent, COMPACTION_KEEP_RECENT_MESSAGES, COMPACTION_TRIGGER_BYTES, ChatMessage,
+    MAX_AUTO_AGENT_STEPS, MAX_CONVERSATION_TURNS, ToolCall, build_agent_system_prompt,
+    compact_conversation_messages, extract_screen_text, stream_ai_chat, truncate_tool_output,
 };
 use crate::ai_tools::{
-    MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_READ_LINES, PathAccess, builtin_tool_definitions,
-    check_read_path_access, detect_pane_busy_reason, evaluate_run_command_risk,
+    DiffLineKind, MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_READ_LINES, PathAccess, PreparedFilePatch,
+    apply_prepared_patch, builtin_tool_definitions, check_read_path_access,
+    check_write_path_access, detect_pane_busy_reason, evaluate_run_command_risk,
     execute_git_inspect, execute_list_directory, execute_read_file, execute_search_files,
-    format_panes_list, resolve_pane_in_workspace,
+    format_panes_list, normalize_path, prepare_edit_file, prepare_write_file,
+    resolve_pane_in_workspace, undo_file_patch, wrap_cmd_completion_command,
 };
 use crate::config::AppConfig;
+use crate::mcp_client::{
+    DEFAULT_MCP_TIMEOUT_MS, MCP_DISCOVERY_TIMEOUT_MS, McpToolSpec, call_server_tool_blocking,
+    discover_all_mcp_tools, mcp_tool_to_openai_schema,
+};
 use crate::ui::ai_panel::{
     ActiveAgentRun, ActiveRunPhase, AgentDisplayItem, AiSettingsModal, ApprovalTarget,
     CommandInterruptKind, CommandWaitMode, PendingAgentAction, ToolExecutionQueue, ToolStepStatus,
-    extract_incremental_pane_output,
+    WorkspaceAgentSession, delete_workspace_session_at, extract_incremental_pane_output,
+    workspace_session_path,
 };
 use crate::ui::app_view::WmuxApp;
 use crate::ui::code_editor::CodeEditorState;
@@ -46,6 +54,29 @@ impl WmuxApp {
             let mut updated = modal.to_config(true);
             updated.sidebar_width = (self.ai.sidebar_width.round() as u16).clamp(280, 640);
             updated.auto_approve_safe = self.config.ai.auto_approve_safe;
+            updated.profiles = self.config.ai.profiles.clone();
+            updated.mcp_servers = self.config.ai.mcp_servers.clone();
+            // Editing settings directly applies to default `[ai]` (clears active_profile override)
+            // unless an active profile matches, in which case update that profile in place!
+            if let Some(active_name) = self.config.ai.active_profile.clone()
+                && let Some(prof) = updated
+                    .profiles
+                    .iter_mut()
+                    .find(|p| p.name.eq_ignore_ascii_case(&active_name))
+            {
+                prof.protocol = updated.protocol;
+                prof.base_url = updated.base_url.clone();
+                prof.model = updated.model.clone();
+                prof.api_key = updated.api_key.clone();
+                updated.active_profile = Some(active_name);
+                // Preserve top-level fallback fields
+                updated.protocol = self.config.ai.protocol;
+                updated.base_url = self.config.ai.base_url.clone();
+                updated.model = self.config.ai.model.clone();
+                updated.api_key = self.config.ai.api_key.clone();
+            } else {
+                updated.active_profile = None;
+            }
             if let Err(err) = AppConfig::save_ai_config(&updated) {
                 tracing::warn!("failed to persist [ai] config: {err}");
             } else {
@@ -56,6 +87,49 @@ impl WmuxApp {
         }
         window.focus(&self.focus_handle);
         cx.notify();
+    }
+
+    pub fn switch_ai_profile(&mut self, profile_name: Option<String>, cx: &mut Context<Self>) {
+        if !self.config.ai.switch_profile(profile_name.as_deref()) {
+            return;
+        }
+        if let Err(err) = AppConfig::save_ai_config(&self.config.ai) {
+            tracing::warn!("failed to persist [ai] active_profile: {err}");
+        } else {
+            self.refresh_config_stamp();
+        }
+        let eff = self.config.ai.effective_config();
+        let label = self.config.ai.active_display_label();
+        self.show_toast(
+            format!("✦ 已切换 AI 模型: {label} ({})", eff.protocol.label()),
+            cx,
+        );
+    }
+
+    pub fn cycle_ai_profile(&mut self, cx: &mut Context<Self>) {
+        if self.config.ai.profiles.is_empty() {
+            self.open_ai_settings(cx);
+            return;
+        }
+        // Cycle: None (default) -> profiles[0] -> profiles[1] -> ... -> None
+        let next = match self.config.ai.active_profile.as_deref() {
+            None => Some(self.config.ai.profiles[0].name.clone()),
+            Some(cur) => {
+                let pos = self
+                    .config
+                    .ai
+                    .profiles
+                    .iter()
+                    .position(|p| p.name.eq_ignore_ascii_case(cur));
+                match pos {
+                    Some(i) if i + 1 < self.config.ai.profiles.len() => {
+                        Some(self.config.ai.profiles[i + 1].name.clone())
+                    }
+                    _ => None,
+                }
+            }
+        };
+        self.switch_ai_profile(next, cx);
     }
 
     pub fn toggle_ai_auto_approve_safe(&mut self, cx: &mut Context<Self>) {
@@ -82,10 +156,38 @@ impl WmuxApp {
         }
     }
 
+    pub fn ensure_ai_session_loaded(&mut self, ws_id: WorkspaceId) {
+        if !self.ai.loaded_persisted_sessions.insert(ws_id) {
+            return;
+        }
+        if self.ai.sessions.contains_key(&ws_id) {
+            return;
+        }
+        let path = workspace_session_path(ws_id);
+        if let Some(loaded) = WorkspaceAgentSession::load_from_path(&path) {
+            self.ai.sessions.insert(ws_id, loaded);
+        }
+    }
+
+    pub fn persist_ai_session(&self, ws_id: WorkspaceId) {
+        if let Some(sess) = self.ai.sessions.get(&ws_id) {
+            let path = workspace_session_path(ws_id);
+            if sess.messages.is_empty() && sess.display_items.is_empty() {
+                delete_workspace_session_at(&path);
+            } else {
+                let extra_secrets = self.config.ai.all_known_api_keys();
+                if let Err(err) = sess.save_to_path_with_secrets(ws_id, &path, &extra_secrets) {
+                    tracing::warn!("failed to persist AI session for {ws_id}: {err}");
+                }
+            }
+        }
+    }
+
     pub fn clear_active_ai_conversation(&mut self, cx: &mut Context<Self>) {
         if let Some(ws) = self.active_workspace() {
             let ws_id = ws.id;
             self.ai.session_mut(ws_id).reset_conversation();
+            delete_workspace_session_at(&workspace_session_path(ws_id));
             cx.notify();
         }
     }
@@ -100,6 +202,7 @@ impl WmuxApp {
                     text: "已停止当前智能体执行。".to_string(),
                     is_error: false,
                 });
+                self.persist_ai_session(ws_id);
                 self.ai.scroll_handle.scroll_to_bottom();
                 cx.notify();
             }
@@ -208,6 +311,7 @@ impl WmuxApp {
         let Some((ws_id, _, active_pane_id)) = self.active_tab_and_pane() else {
             return;
         };
+        self.ensure_ai_session_loaded(ws_id);
 
         let auto_snippet = {
             let sess = self.ai.session_mut(ws_id);
@@ -291,9 +395,159 @@ impl WmuxApp {
             .sessions
             .get_mut(&ws_id)
             .and_then(|s| s.pending_action.take());
-        if let Some(PendingAgentAction::Approval { mut queue, .. }) = pending {
-            queue.approved_current = true;
-            self.advance_agent_tool_queue(ws_id, queue, cx);
+        match pending {
+            Some(PendingAgentAction::Approval {
+                call_id,
+                target: ApprovalTarget::WritePatch { patch, .. },
+                mut queue,
+            }) => {
+                let front = queue.pending_calls.pop_front();
+                queue.auto_steps_used += 1;
+                let tool_name = front
+                    .as_ref()
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| "edit_file".to_string());
+                let (status, msg) = match apply_prepared_patch(&patch) {
+                    Ok(undo_entry) => {
+                        let path_disp = patch.path.display().to_string();
+                        if let Some(sess) = self.ai.sessions.get_mut(&ws_id) {
+                            sess.push_undo(undo_entry);
+                        }
+                        if self.editor.as_ref().is_some_and(|ed| {
+                            !ed.is_dirty() && paths_match_case_aware(ed.path(), &patch.path)
+                        }) && let Ok(reloaded) = CodeEditorState::open_file(&patch.path, None)
+                        {
+                            self.editor = Some(reloaded);
+                        }
+                        self.show_toast(
+                            format!("✓ 已写入 {} (+{} / -{})", path_disp, patch.added_lines, patch.removed_lines),
+                            cx,
+                        );
+                        (
+                            ToolStepStatus::Completed,
+                            format!(
+                                "已写入 `{}`（+{} 行 / -{} 行，已加入 AI 撤回栈）。",
+                                path_disp, patch.added_lines, patch.removed_lines
+                            ),
+                        )
+                    }
+                    Err(err) => (ToolStepStatus::Error, format!("写入文件失败: {err:#}")),
+                };
+                self.finish_single_tool_call(
+                    ws_id, &call_id, &tool_name, msg, status, queue, cx,
+                );
+            }
+            Some(PendingAgentAction::Approval { mut queue, .. }) => {
+                queue.approved_current = true;
+                self.advance_agent_tool_queue(ws_id, queue, cx);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn undo_last_ai_file_patch(&mut self, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.active_workspace().map(|w| w.id) else {
+            return;
+        };
+        let entry = self
+            .ai
+            .sessions
+            .get_mut(&ws_id)
+            .and_then(|s| s.undo_stack.pop());
+        let Some(entry) = entry else {
+            return;
+        };
+        let path_disp = entry.path.display().to_string();
+        match undo_file_patch(&entry) {
+            Ok(summary) => {
+                if self.editor.as_ref().is_some_and(|ed| {
+                    !ed.is_dirty() && paths_match_case_aware(ed.path(), &entry.path)
+                }) {
+                    if entry.original_bytes.is_some() {
+                        if let Ok(reloaded) = CodeEditorState::open_file(&entry.path, None) {
+                            self.editor = Some(reloaded);
+                        }
+                    } else {
+                        self.editor = None;
+                    }
+                }
+                if let Some(sess) = self.ai.sessions.get_mut(&ws_id) {
+                    sess.display_items.push(AgentDisplayItem::SystemNotice {
+                        text: format!("↶ {summary}"),
+                        is_error: false,
+                    });
+                }
+                self.persist_ai_session(ws_id);
+                self.show_toast(format!("↶ 已撤回修改: {path_disp}"), cx);
+            }
+            Err(err) => {
+                if let Some(sess) = self.ai.sessions.get_mut(&ws_id) {
+                    sess.display_items.push(AgentDisplayItem::SystemNotice {
+                        text: format!("撤回失败 ({path_disp}): {err:#}"),
+                        is_error: true,
+                    });
+                }
+                self.show_toast("撤回文件修改失败", cx);
+            }
+        }
+        self.ai.scroll_handle.scroll_to_bottom();
+        cx.notify();
+    }
+
+    pub fn open_patch_diff_in_editor(
+        &mut self,
+        patch: &PreparedFilePatch,
+        cx: &mut Context<Self>,
+    ) {
+        let mut lines = Vec::with_capacity(patch.diff_lines.len() + 3);
+        lines.push(format!("--- a/{}", patch.path.display()));
+        lines.push(format!("+++ b/{}", patch.path.display()));
+        lines.push(format!("@@ {} @@", patch.summary));
+        for dl in &patch.diff_lines {
+            let prefix = match dl.kind {
+                DiffLineKind::Insert => "+",
+                DiffLineKind::Delete => "-",
+                DiffLineKind::Context => " ",
+            };
+            let ln = match dl.kind {
+                DiffLineKind::Delete => dl
+                    .old_line
+                    .map(|n| format!("{n:>4}     "))
+                    .unwrap_or_else(|| "         ".to_string()),
+                DiffLineKind::Insert => dl
+                    .new_line
+                    .map(|n| format!("     {n:>4}"))
+                    .unwrap_or_else(|| "         ".to_string()),
+                DiffLineKind::Context => match (dl.old_line, dl.new_line) {
+                    (Some(o), Some(n)) => format!("{o:>4} {n:>4}"),
+                    _ => "         ".to_string(),
+                },
+            };
+            lines.push(format!("{ln} {prefix} {}", dl.text));
+        }
+        let body = lines.join("\n");
+        self.editor = Some(CodeEditorState::open_diff_preview(
+            &patch.path,
+            &patch.summary,
+            &body,
+        ));
+        cx.notify();
+    }
+
+    pub fn open_path_in_editor(
+        &mut self,
+        path: std::path::PathBuf,
+        line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        match CodeEditorState::open_file(&path, line) {
+            Ok(ed) => {
+                self.editor = Some(ed);
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(format!("打开编辑器失败: {err:#}"), cx);
+            }
         }
     }
 
@@ -336,6 +590,7 @@ impl WmuxApp {
                     ));
                 }
             }
+            self.persist_ai_session(ws_id);
             self.ai.unfocus_input();
             self.send_command_to_pane(pane_id, &command, false, cx);
             window.focus(&self.focus_handle);
@@ -379,6 +634,7 @@ impl WmuxApp {
                         is_error: false,
                     });
                 }
+                self.persist_ai_session(ws_id);
                 cx.notify();
             }
             None => {}
@@ -432,10 +688,18 @@ impl WmuxApp {
         let system_prompt =
             build_agent_system_prompt(&shell_name, ws_cwd.as_deref(), &active_pane_desc);
         let ai_cfg = self.config.ai.clone();
-        let tools = if tools_downgraded {
+        let cached_mcp_tools = self.ai.mcp_tools_cache.clone();
+        let need_mcp_discovery = !tools_downgraded
+            && !self.ai.mcp_tools_loaded
+            && ai_cfg.mcp_servers.iter().any(|s| s.enabled);
+        let mut tools = if tools_downgraded {
             Vec::new()
         } else {
-            builtin_tool_definitions()
+            let mut t = builtin_tool_definitions();
+            for spec in &cached_mcp_tools {
+                t.push(mcp_tool_to_openai_schema(spec));
+            }
+            t
         };
 
         let run_id = self.ai.next_run_id();
@@ -444,6 +708,20 @@ impl WmuxApp {
 
         let (messages_snapshot, bubble_id) = {
             let sess = self.ai.session_mut(ws_id);
+            if let Some(report) = compact_conversation_messages(
+                &mut sess.messages,
+                MAX_CONVERSATION_TURNS,
+                COMPACTION_TRIGGER_BYTES,
+                COMPACTION_KEEP_RECENT_MESSAGES,
+            ) {
+                sess.display_items.push(AgentDisplayItem::SystemNotice {
+                    text: format!(
+                        "🗜 已自动压缩较早 {} 条上下文为摘要，保留最近 {} 条对话。",
+                        report.compacted_messages, report.kept_messages
+                    ),
+                    is_error: false,
+                });
+            }
             let bid = sess.alloc_item_id();
             sess.display_items.push(AgentDisplayItem::AssistantBubble {
                 id: bid,
@@ -463,6 +741,7 @@ impl WmuxApp {
         cx.notify();
 
         enum WorkerMsg {
+            McpDiscovered(Vec<McpToolSpec>, Vec<String>),
             Stream(AiStreamEvent),
             Done(anyhow::Result<crate::ai::AssistantTurnOutput>),
         }
@@ -471,6 +750,17 @@ impl WmuxApp {
         std::thread::Builder::new()
             .name("wmux-ai-stream".to_string())
             .spawn(move || {
+                if need_mcp_discovery {
+                    let (discovered, warnings) = discover_all_mcp_tools(
+                        &ai_cfg.mcp_servers,
+                        MCP_DISCOVERY_TIMEOUT_MS,
+                        &cancel_for_thread,
+                    );
+                    for spec in &discovered {
+                        tools.push(mcp_tool_to_openai_schema(spec));
+                    }
+                    let _ = tx.send(WorkerMsg::McpDiscovered(discovered, warnings));
+                }
                 let tx_stream = tx.clone();
                 let res = stream_ai_chat(
                     &ai_cfg,
@@ -487,7 +777,11 @@ impl WmuxApp {
             .ok();
 
         cx.spawn(async move |this, cx| {
+            let mut saw_done = false;
             while let Some(msg) = rx.recv().await {
+                if matches!(msg, WorkerMsg::Done(_)) {
+                    saw_done = true;
+                }
                 let keep_going = this.update(cx, |app, cx| {
                     let is_current = app
                         .ai
@@ -500,6 +794,20 @@ impl WmuxApp {
                     }
 
                     match msg {
+                        WorkerMsg::McpDiscovered(specs, warnings) => {
+                            app.ai.mcp_tools_cache = specs;
+                            app.ai.mcp_tools_loaded = true;
+                            if let Some(sess) = app.ai.sessions.get_mut(&ws_id) {
+                                for w in warnings {
+                                    sess.display_items.push(AgentDisplayItem::SystemNotice {
+                                        text: w,
+                                        is_error: false,
+                                    });
+                                }
+                            }
+                            cx.notify();
+                            true
+                        }
                         WorkerMsg::Stream(ev) => {
                             if let Some(sess) = app.ai.sessions.get_mut(&ws_id) {
                                 match ev {
@@ -619,7 +927,10 @@ impl WmuxApp {
                             app.ai.scroll_handle.scroll_to_bottom();
                             cx.notify();
                             if let Some(q) = next_queue {
+                                app.persist_ai_session(ws_id);
                                 app.advance_agent_tool_queue(ws_id, q, cx);
+                            } else {
+                                app.persist_ai_session(ws_id);
                             }
                             false
                         }
@@ -628,6 +939,29 @@ impl WmuxApp {
                 if keep_going.is_err() || !keep_going.unwrap_or(false) {
                     break;
                 }
+            }
+            // Guarantee cleanup if the worker thread failed to spawn or panicked before `Done`.
+            if !saw_done {
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(sess) = app.ai.sessions.get_mut(&ws_id)
+                        && sess.active_run.as_ref().is_some_and(|r| r.run_id == run_id)
+                    {
+                        sess.active_run = None;
+                        for it in sess.display_items.iter_mut().rev() {
+                            if let AgentDisplayItem::AssistantBubble { id, streaming, .. } = it
+                                && *id == bubble_id
+                            {
+                                *streaming = false;
+                                break;
+                            }
+                        }
+                        sess.display_items.push(AgentDisplayItem::SystemNotice {
+                            text: "AI 请求后台线程意外中止，请重试。".to_string(),
+                            is_error: true,
+                        });
+                        cx.notify();
+                    }
+                });
             }
         })
         .detach();
@@ -734,6 +1068,19 @@ impl WmuxApp {
                 };
 
                 queue.auto_steps_used += 1;
+                let tool_run_id = queue.run_id;
+                if let Some(sess) = self.ai.sessions.get_mut(&ws_id) {
+                    sess.update_tool_step(&call.id, ToolStepStatus::Running, None);
+                    if sess.active_run.is_none() {
+                        sess.active_run = Some(ActiveAgentRun {
+                            run_id: tool_run_id,
+                            cancel_flag: Arc::new(AtomicBool::new(false)),
+                            phase: ActiveRunPhase::StreamingLlm,
+                        });
+                    }
+                }
+                cx.notify();
+
                 let tool_name = call.name.clone();
                 let call_id = call.id.clone();
                 let start_line = args
@@ -775,6 +1122,15 @@ impl WmuxApp {
                         .await
                         .unwrap_or_else(|_| "本地工具执行异常中断".to_string());
                     let _ = this.update(cx, |app, cx| {
+                        let is_current = app
+                            .ai
+                            .sessions
+                            .get(&ws_id)
+                            .and_then(|s| s.active_run.as_ref())
+                            .is_some_and(|r| r.run_id == tool_run_id);
+                        if !is_current {
+                            return;
+                        }
                         app.finish_single_tool_call(
                             ws_id,
                             &call_id,
@@ -801,6 +1157,74 @@ impl WmuxApp {
                     queue,
                     cx,
                 );
+            }
+
+            "edit_file" | "write_file" => {
+                let raw_path = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .trim();
+                let (resolved_path, risk, warning) =
+                    check_write_path_access(raw_path, ws_root_buf.as_deref());
+
+                let patch_res = if call.name == "edit_file" {
+                    let old_text = args
+                        .get("old_text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let new_text = args
+                        .get("new_text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    prepare_edit_file(&resolved_path, old_text, new_text)
+                } else {
+                    let content = args
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let create_only = args
+                        .get("create_only")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    prepare_write_file(&resolved_path, content, create_only)
+                };
+
+                let patch = match patch_res {
+                    Ok(p) => p,
+                    Err(err) => {
+                        queue.auto_steps_used += 1;
+                        self.finish_single_tool_call(
+                            ws_id,
+                            &call.id,
+                            &call.name,
+                            format!("无法准备文件写入补丁：{err:#}"),
+                            ToolStepStatus::Error,
+                            queue,
+                            cx,
+                        );
+                        return;
+                    }
+                };
+
+                // All file writes ALWAYS require explicit user diff approval!
+                let cid = call.id.clone();
+                queue.pending_calls.push_front(call);
+                if let Some(sess) = self.ai.sessions.get_mut(&ws_id) {
+                    sess.active_run = None;
+                    sess.update_tool_step(&cid, ToolStepStatus::AwaitingApproval, None);
+                    sess.pending_action = Some(PendingAgentAction::Approval {
+                        call_id: cid,
+                        target: ApprovalTarget::WritePatch {
+                            patch: Box::new(patch),
+                            warning,
+                            risk,
+                        },
+                        queue,
+                    });
+                }
+                self.ai.scroll_handle.scroll_to_bottom();
+                cx.notify();
             }
 
             "open_editor" => {
@@ -1111,6 +1535,125 @@ impl WmuxApp {
                 );
             }
 
+            other if other.starts_with("mcp__") => {
+                let spec_opt = self
+                    .ai
+                    .mcp_tools_cache
+                    .iter()
+                    .find(|s| s.namespaced_name == other)
+                    .cloned();
+                let Some(spec) = spec_opt else {
+                    queue.auto_steps_used += 1;
+                    self.finish_single_tool_call(
+                        ws_id,
+                        &call.id,
+                        &call.name,
+                        format!("未找到 MCP 工具 `{other}`，请检查 [[ai.mcp_servers]] 配置"),
+                        ToolStepStatus::Error,
+                        queue,
+                        cx,
+                    );
+                    return;
+                };
+                let srv_opt = self
+                    .config
+                    .ai
+                    .mcp_servers
+                    .iter()
+                    .find(|s| s.enabled && s.name == spec.server_name)
+                    .cloned();
+                let Some(srv_cfg) = srv_opt else {
+                    queue.auto_steps_used += 1;
+                    self.finish_single_tool_call(
+                        ws_id,
+                        &call.id,
+                        &call.name,
+                        format!("MCP 服务 `{}` 未启用或不存在", spec.server_name),
+                        ToolStepStatus::Error,
+                        queue,
+                        cx,
+                    );
+                    return;
+                };
+
+                if !was_approved {
+                    let args_pretty = serde_json::to_string_pretty(&args)
+                        .unwrap_or_else(|_| call.arguments.clone());
+                    let cid = call.id.clone();
+                    queue.pending_calls.push_front(call);
+                    if let Some(sess) = self.ai.sessions.get_mut(&ws_id) {
+                        sess.active_run = None;
+                        sess.update_tool_step(&cid, ToolStepStatus::AwaitingApproval, None);
+                        sess.pending_action = Some(PendingAgentAction::Approval {
+                            call_id: cid,
+                            target: ApprovalTarget::McpTool {
+                                server_name: spec.server_name,
+                                tool_name: spec.tool_name,
+                                arguments_pretty: args_pretty,
+                                risk: crate::ai::RiskLevel::Caution,
+                            },
+                            queue,
+                        });
+                    }
+                    self.ai.scroll_handle.scroll_to_bottom();
+                    cx.notify();
+                    return;
+                }
+
+                queue.auto_steps_used += 1;
+                let mcp_run_id = queue.run_id;
+                if let Some(sess) = self.ai.sessions.get_mut(&ws_id) {
+                    sess.update_tool_step(&call.id, ToolStepStatus::Running, None);
+                    sess.active_run = Some(ActiveAgentRun {
+                        run_id: mcp_run_id,
+                        cancel_flag: Arc::new(AtomicBool::new(false)),
+                        phase: ActiveRunPhase::StreamingLlm,
+                    });
+                }
+                cx.notify();
+
+                let call_id = call.id.clone();
+                let call_name = call.name.clone();
+                let tool_name = spec.tool_name.clone();
+                let (tx, rx) = oneshot::channel::<(ToolStepStatus, String)>();
+                std::thread::Builder::new()
+                    .name("wmux-mcp-call".to_string())
+                    .spawn(move || {
+                        let out = match call_server_tool_blocking(
+                            &srv_cfg,
+                            &tool_name,
+                            &args,
+                            DEFAULT_MCP_TIMEOUT_MS,
+                        ) {
+                            Ok(reply) => (ToolStepStatus::Completed, reply),
+                            Err(err) => (ToolStepStatus::Error, format!("MCP 工具执行失败: {err:#}")),
+                        };
+                        let _ = tx.send(out);
+                    })
+                    .ok();
+
+                cx.spawn(async move |this, cx| {
+                    let (status, output) = rx
+                        .await
+                        .unwrap_or((ToolStepStatus::Error, "MCP 工具调用异常中断".to_string()));
+                    let _ = this.update(cx, |app, cx| {
+                        let is_current = app
+                            .ai
+                            .sessions
+                            .get(&ws_id)
+                            .and_then(|s| s.active_run.as_ref())
+                            .is_some_and(|r| r.run_id == mcp_run_id);
+                        if !is_current {
+                            return;
+                        }
+                        app.finish_single_tool_call(
+                            ws_id, &call_id, &call_name, output, status, queue, cx,
+                        );
+                    });
+                })
+                .detach();
+            }
+
             other => {
                 queue.auto_steps_used += 1;
                 let msg = format!("未知工具 `{other}`");
@@ -1147,7 +1690,14 @@ impl WmuxApp {
             .pane_info(pane_id)
             .map(|p| p.shell.id.clone())
             .unwrap_or_default();
+        // Keep idle-prompt fallback enabled for `cmd` and `wsl-*` (in case user's WSL distro uses
+        // zsh/fish or overrides PROMPT_COMMAND); `finish_rx` still fires immediately whenever OSC 133;D arrives.
         let has_osc133_hook = matches!(shell_id.as_str(), "pwsh" | "powershell" | "git-bash");
+        let wire_command = if shell_id == "cmd" && wait_mode == CommandWaitMode::Completion {
+            wrap_cmd_completion_command(&command)
+        } else {
+            command.clone()
+        };
 
         let (finish_tx, mut finish_rx) = oneshot::channel::<Option<i32>>();
         self.ai_cmd_finish_waiters.push((pane_id, finish_tx));
@@ -1171,7 +1721,7 @@ impl WmuxApp {
         }
 
         self.ai.busy_panes.insert(pane_id);
-        self.send_command_to_pane(pane_id, &command, true, cx);
+        self.send_command_to_pane(pane_id, &wire_command, true, cx);
 
         cx.spawn(async move |this, cx| {
             let max_wait_ms: u64 = match wait_mode {
@@ -1369,11 +1919,22 @@ impl WmuxApp {
             sess.messages
                 .push(ChatMessage::tool(call_id, call_name, output));
         }
+        self.persist_ai_session(ws_id);
         self.ai.scroll_handle.scroll_to_bottom();
         cx.notify();
         self.advance_agent_tool_queue(ws_id, queue, cx);
     }
 
+}
+
+fn paths_match_case_aware(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let na = normalize_path(a);
+    let nb = normalize_path(b);
+    if cfg!(windows) {
+        na.to_string_lossy().eq_ignore_ascii_case(&nb.to_string_lossy())
+    } else {
+        na == nb
+    }
 }
 
 fn summarize_tool_call(tc: &ToolCall) -> String {
@@ -1382,7 +1943,7 @@ fn summarize_tool_call(tc: &ToolCall) -> String {
     };
     let raw = match tc.name.as_str() {
         "run_command" => val.get("command").and_then(|v| v.as_str()).unwrap_or(""),
-        "read_file" | "list_directory" | "open_editor" => {
+        "read_file" | "list_directory" | "open_editor" | "edit_file" | "write_file" => {
             val.get("path").and_then(|v| v.as_str()).unwrap_or(".")
         }
         "search_files" => val.get("pattern").and_then(|v| v.as_str()).unwrap_or(""),

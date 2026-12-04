@@ -101,6 +101,38 @@ impl CodeEditorState {
         })
     }
 
+    /// Opens a full line-by-line unified diff comparison inside the built-in editor for AI patch inspection.
+    pub fn open_diff_preview(target_path: &Path, summary: &str, diff_text: &str) -> Self {
+        let mut lines: Vec<String> = diff_text
+            .replace("\r\n", "\n")
+            .split('\n')
+            .map(ToString::to_string)
+            .collect();
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        Self {
+            path: PathBuf::from(format!("{} (Diff 预览)", target_path.display())),
+            language: CodeLanguage::PlainText,
+            lines,
+            use_crlf: false,
+            trailing_newline: true,
+            cursor_line: 0,
+            cursor_col: 0,
+            scroll_top: 0,
+            dirty: false,
+            status_message: Some(format!(
+                "AI 变更完整对比：{summary}（只读预览，按 Esc 返回）"
+            )),
+            ime_preedit: None,
+            overlay_mode: EditorOverlayMode::Normal,
+            find_query: String::new(),
+            find_matches: Vec::new(),
+            find_active_idx: None,
+            goto_input: String::new(),
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

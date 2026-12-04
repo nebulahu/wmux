@@ -369,6 +369,7 @@ fn parses_endpoints_persists_ai_config_and_redacts_secrets() {
         api_key: "sk-test-key-12345678".to_string(),
         auto_approve_safe: false,
         sidebar_width: 420,
+        ..AiConfig::default()
     };
     AppConfig::save_ai_config_at(&cfg_path, &ai).unwrap();
     let loaded = AppConfig::from_toml(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
@@ -383,7 +384,7 @@ fn parses_endpoints_persists_ai_config_and_redacts_secrets() {
         router.handle_key(&KeyStroke::new("y", Modifiers::CTRL | Modifiers::SHIFT)),
         wmux_app::config::KeyOutcome::Action(AppAction::ToggleAiAssistant)
     );
-    assert_eq!(builtin_tool_definitions().len(), 9);
+    assert_eq!(builtin_tool_definitions().len(), 11);
 }
 
 #[cfg(windows)]
@@ -470,6 +471,7 @@ fn winhttp_streaming_client_supports_sse_and_auto_downgrades_when_tools_unsuppor
         model: "legacy-local-model".to_string(),
         auto_approve_safe: true,
         sidebar_width: 380,
+        ..AiConfig::default()
     };
     let cancel = AtomicBool::new(false);
     let mut saw_downgrade_notice = false;
@@ -913,5 +915,751 @@ async fn live_configured_model_drives_real_tools_and_multipane_conpty_closed_loo
     assert!(
         turn2_reply.to_ascii_lowercase().contains("rustc") || turn2_reply.contains("1."),
         "expected final answer to report rustc version, got: {turn2_reply}"
+    );
+}
+
+#[test]
+fn controlled_edit_and_write_file_preserve_crlf_compute_diff_and_undo_cleanly() {
+    use wmux_app::ai_tools::{
+        DiffLineKind, apply_prepared_patch, check_write_path_access, compute_line_diff,
+        prepare_edit_file, prepare_write_file, undo_file_patch,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let file_path = dir.path().join("app.rs");
+    // Original file uses Windows CRLF + UTF-8 BOM.
+    let orig = "\u{feff}fn main() {\r\n    let x = 1;\r\n    println!(\"{x}\");\r\n}\r\n";
+    std::fs::write(&file_path, orig).unwrap();
+
+    // 1. Trust boundary check: inside workspace -> Caution; outside or sensitive (.env) -> Destructive.
+    let (_, risk_in, warn_in) = check_write_path_access("app.rs", Some(dir.path()));
+    assert_eq!(risk_in, RiskLevel::Caution);
+    assert!(warn_in.is_none());
+
+    let (_, risk_secret, warn_secret) = check_write_path_access(".env", Some(dir.path()));
+    assert_eq!(risk_secret, RiskLevel::Destructive);
+    assert!(warn_secret.is_some());
+
+    let (_, risk_escape, warn_escape) = check_write_path_access("../outside.txt", Some(dir.path()));
+    assert_eq!(risk_escape, RiskLevel::Destructive);
+    assert!(warn_escape.is_some());
+
+    // 2. Non-unique or missing `old_text` fails clearly.
+    assert!(prepare_edit_file(&file_path, "non_existent_snippet", "x").is_err());
+
+    // 3. Unique LF `old_text` matches CRLF file, computes crisp diff, preserves BOM & CRLF on disk!
+    let patch = prepare_edit_file(&file_path, "    let x = 1;", "    let x = 42;\n    let y = 2;")
+        .expect("edit patch should prepare");
+    assert_eq!(patch.removed_lines, 1);
+    assert_eq!(patch.added_lines, 2);
+    assert!(patch.diff_lines.iter().any(|l| l.kind == DiffLineKind::Delete && l.text.contains("let x = 1;")));
+    assert!(patch.diff_lines.iter().any(|l| l.kind == DiffLineKind::Insert && l.text.contains("let x = 42;")));
+
+    let undo = apply_prepared_patch(&patch).expect("apply patch");
+    let written = std::fs::read_to_string(&file_path).unwrap();
+    assert!(written.starts_with('\u{feff}'), "must preserve UTF-8 BOM");
+    assert!(written.contains("let x = 42;\r\n    let y = 2;\r\n"), "must preserve CRLF: {written:?}");
+
+    // 4. Undo restores exact original bytes!
+    let _ = undo_file_patch(&undo).expect("undo should restore original bytes");
+    assert_eq!(std::fs::read_to_string(&file_path).unwrap(), orig);
+
+    // 5. write_file creates a new file and undo removes it cleanly.
+    let new_file = dir.path().join("sub").join("new.txt");
+    let w_patch = prepare_write_file(&new_file, "hello\nworld\n", false).unwrap();
+    assert!(w_patch.is_new_file);
+    assert_eq!(w_patch.added_lines, 2);
+    let w_undo = apply_prepared_patch(&w_patch).unwrap();
+    assert!(new_file.is_file());
+    let _ = undo_file_patch(&w_undo).unwrap();
+    assert!(!new_file.exists());
+
+    // 6. Line diff helper sanity check.
+    let diff = compute_line_diff("a\nb\nc", "a\nB\nc\nd");
+    assert!(diff.iter().any(|d| d.kind == DiffLineKind::Delete && d.text == "b"));
+    assert!(diff.iter().any(|d| d.kind == DiffLineKind::Insert && d.text == "B"));
+    assert!(diff.iter().any(|d| d.kind == DiffLineKind::Insert && d.text == "d"));
+}
+
+#[test]
+fn workspace_ai_session_persists_with_redaction_and_recovers_from_corruption() {
+    use wmux_app::ai::{ChatMessage, ToolCall, redact_sensitive_tokens};
+    use wmux_app::ui::ai_session::{
+        AgentDisplayItem, ToolStepStatus, WorkspaceAgentSession, delete_workspace_session_at,
+    };
+    use wmux_protocol::model::WorkspaceId;
+
+    // 1. Secret redaction catches Bearer tokens, OpenAI/Anthropic/DashScope sk- keys, Gemini keys, and kv tokens.
+    let dirty = "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret.sig\n\
+                 OPENAI_API_KEY=sk-proj-1234567890abcdef1234567890\n\
+                 ANTHROPIC=sk-ant-api03-abcdef1234567890abcdef\n\
+                 GEMINI=AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz123456\n\
+                 token=ghp_1234567890abcdef1234567890abcdef1234";
+    let clean = redact_sensitive_tokens(dirty);
+    assert!(!clean.contains("eyJhbGciOiJIUzI1NiJ9"));
+    assert!(!clean.contains("1234567890abcdef1234567890"));
+    assert!(!clean.contains("AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz123456"));
+    assert!(!clean.contains("ghp_1234567890abcdef"));
+    assert!(clean.contains("[REDACTED]"));
+
+    // 2. Save & reload workspace session JSON with redaction and clean streaming reset.
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ws-session.json");
+    let ws_id = WorkspaceId::new();
+
+    let mut sess = WorkspaceAgentSession::default();
+    let bid = sess.alloc_item_id();
+    sess.messages
+        .push(ChatMessage::user("请检查配置 sk-1234567890abcdef1234567890"));
+    sess.messages.push(ChatMessage::assistant(
+        "已读取配置",
+        "思考中...",
+        vec![ToolCall {
+            id: "call_1".to_string(),
+            name: "read_file".to_string(),
+            arguments: r#"{"path":".env","token":"Bearer secret_token_xyz123456"}"#.to_string(),
+        }],
+    ));
+    sess.messages
+        .push(ChatMessage::tool("call_1", "read_file", "API_KEY=supersecretvalue999"));
+    sess.display_items.push(AgentDisplayItem::UserBubble {
+        prompt: "检查 sk-1234567890abcdef1234567890".to_string(),
+        attached_screen: false,
+    });
+    sess.display_items.push(AgentDisplayItem::AssistantBubble {
+        id: bid,
+        reasoning: String::new(),
+        reasoning_expanded: false,
+        content: "完成分析".to_string(),
+        streaming: true,
+    });
+    sess.display_items.push(AgentDisplayItem::ToolStep {
+        call_id: "call_1".to_string(),
+        name: "read_file".to_string(),
+        summary: ".env".to_string(),
+        status: ToolStepStatus::Completed,
+        output_preview: Some("API_KEY=supersecretvalue999".to_string()),
+        expanded: false,
+    });
+
+    sess.save_to_path(ws_id, &path).expect("save session");
+    let raw_disk = std::fs::read_to_string(&path).unwrap();
+    assert!(!raw_disk.contains("sk-1234567890abcdef1234567890"));
+    assert!(!raw_disk.contains("secret_token_xyz123456"));
+    assert!(!raw_disk.contains("supersecretvalue999"));
+
+    let loaded = WorkspaceAgentSession::load_from_path(&path).expect("load session");
+    assert_eq!(loaded.messages.len(), 3);
+    assert_eq!(loaded.display_items.len(), 3);
+    assert!(matches!(
+        &loaded.display_items[1],
+        AgentDisplayItem::AssistantBubble { streaming: false, .. }
+    ));
+
+    // 3. Corrupted JSON degrades gracefully to None without panic.
+    std::fs::write(&path, "{not valid json!!!").unwrap();
+    assert!(WorkspaceAgentSession::load_from_path(&path).is_none());
+
+    // 4. Delete removes file cleanly.
+    delete_workspace_session_at(&path);
+    assert!(!path.exists());
+}
+
+#[test]
+fn context_compaction_summarizes_old_turns_without_splitting_tool_pairs() {
+    use wmux_app::ai::{ChatMessage, ChatRole, ToolCall, compact_conversation_messages};
+
+    let mut msgs = Vec::new();
+    for i in 0..15 {
+        msgs.push(ChatMessage::user(format!("第 {i} 轮任务：检查模块 mod_{i}")));
+        msgs.push(ChatMessage::assistant(
+            "",
+            "",
+            vec![ToolCall {
+                id: format!("call_{i}"),
+                name: "read_file".to_string(),
+                arguments: format!(r#"{{"path":"src/mod_{i}.rs"}}"#),
+            }],
+        ));
+        msgs.push(ChatMessage::tool(
+            format!("call_{i}"),
+            "read_file",
+            format!("mod_{i} content {}", "x".repeat(400)),
+        ));
+        msgs.push(ChatMessage::assistant(
+            format!("第 {i} 轮分析完成：mod_{i} 正常"),
+            "",
+            vec![],
+        ));
+    }
+
+    let original_len = msgs.len();
+    let report = compact_conversation_messages(&mut msgs, 20, 48 * 1024, 10)
+        .expect("should trigger compaction on 60 messages");
+    assert!(report.compacted_messages > 0);
+    assert!(msgs.len() < original_len);
+
+    // First message must be the structured compaction summary.
+    assert_eq!(msgs[0].role, ChatRole::System);
+    assert!(msgs[0].content.contains("[历史任务上下文摘要]"));
+    // Second message must start cleanly at a User boundary (never an orphaned Tool message!).
+    assert_eq!(msgs[1].role, ChatRole::User);
+
+    // Every Tool message in the retained tail must have a preceding Assistant with matching tool_call id.
+    let mut active_ids = std::collections::HashSet::new();
+    for m in &msgs[1..] {
+        match m.role {
+            ChatRole::Assistant => {
+                active_ids.clear();
+                for tc in &m.tool_calls {
+                    active_ids.insert(tc.id.clone());
+                }
+            }
+            ChatRole::Tool => {
+                let id = m.tool_call_id.as_deref().unwrap_or("");
+                assert!(
+                    active_ids.contains(id),
+                    "orphaned tool result `{id}` after compaction"
+                );
+            }
+            _ => active_ids.clear(),
+        }
+    }
+}
+
+#[test]
+fn ai_config_multi_profile_and_mcp_round_trip_and_switching() {
+    use wmux_app::config::{AiProtocol, AppConfig};
+
+    let raw = r#"
+theme = "tokyo_night"
+
+[ai]
+enabled = true
+protocol = "open_ai_compatible"
+base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+model = "qwen-plus"
+api_key = "sk-top"
+active_profile = "Claude Sonnet"
+
+[[ai.profiles]]
+name = "Claude Sonnet"
+protocol = "anthropic_messages"
+base_url = "https://api.anthropic.com"
+model = "claude-sonnet-4-20250514"
+api_key = "sk-ant-123"
+
+[[ai.profiles]]
+name = "Gemini Flash"
+protocol = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+model = "gemini-2.5-flash"
+api_key = "AIza-test"
+
+[[ai.mcp_servers]]
+name = "local-tools"
+command = "node"
+args = ["server.js"]
+enabled = true
+"#;
+
+    let mut cfg = AppConfig::from_toml(raw).expect("parse multi-profile toml");
+    assert_eq!(cfg.ai.profiles.len(), 2);
+    assert_eq!(cfg.ai.mcp_servers.len(), 1);
+
+    let eff = cfg.ai.effective_config();
+    assert_eq!(eff.protocol, AiProtocol::AnthropicMessages);
+    assert_eq!(eff.model, "claude-sonnet-4-20250514");
+    assert_eq!(eff.api_key, "sk-ant-123");
+
+    assert!(cfg.ai.switch_profile(Some("Gemini Flash")));
+    let eff2 = cfg.ai.effective_config();
+    assert_eq!(eff2.protocol, AiProtocol::Gemini);
+    assert_eq!(eff2.model, "gemini-2.5-flash");
+
+    // Saving `[ai]` must preserve `theme`, `[[ai.profiles]]`, and `[[ai.mcp_servers]]`.
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(&cfg_path, raw).unwrap();
+    AppConfig::save_ai_config_at(&cfg_path, &cfg.ai).expect("save_ai_config_at");
+    let reloaded = AppConfig::from_toml(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(reloaded.theme, "tokyo_night");
+    assert_eq!(reloaded.ai.active_profile.as_deref(), Some("Gemini Flash"));
+    assert_eq!(reloaded.ai.profiles.len(), 2);
+    assert_eq!(reloaded.ai.mcp_servers.len(), 1);
+    assert_eq!(reloaded.ai.mcp_servers[0].name, "local-tools");
+}
+
+#[cfg(windows)]
+#[test]
+fn native_anthropic_and_gemini_sse_streaming_over_winhttp() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
+    use wmux_app::ai::{AiStreamEvent, ChatMessage, stream_ai_chat};
+    use wmux_app::ai_tools::builtin_tool_definitions;
+    use wmux_app::config::{AiConfig, AiProtocol};
+
+    // 1. Mock Anthropic Messages API SSE endpoint (verifies x-api-key, anthropic-version, thinking + text + tool_use).
+    let anth_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let anth_addr = anth_listener.local_addr().unwrap();
+    let anth_server = std::thread::spawn(move || {
+        let (mut stream, _) = anth_listener.accept().unwrap();
+        let mut buf = [0u8; 8192];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let req_lower = req.to_ascii_lowercase();
+        assert!(req.contains("POST /v1/messages "), "bad anthropic path: {req}");
+        assert!(req_lower.contains("x-api-key: sk-ant-mock"), "missing x-api-key: {req}");
+        assert!(req_lower.contains("anthropic-version: 2023-06-01"), "missing anthropic-version: {req}");
+
+        let sse = concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"先检查目录\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"好的，马上列出\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01\",\"name\":\"list_directory\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\".\\\"}\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse.len(),
+            sse
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let anth_cfg = AiConfig {
+        protocol: AiProtocol::AnthropicMessages,
+        base_url: format!("http://127.0.0.1:{}", anth_addr.port()),
+        api_key: "sk-ant-mock".to_string(),
+        model: "claude-sonnet-4-20250514".to_string(),
+        ..AiConfig::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let mut anth_events = Vec::new();
+    let anth_out = stream_ai_chat(
+        &anth_cfg,
+        "system",
+        &[ChatMessage::user("列出目录")],
+        &builtin_tool_definitions(),
+        &cancel,
+        |ev| anth_events.push(ev),
+    )
+    .expect("anthropic stream should succeed");
+    anth_server.join().unwrap();
+
+    assert_eq!(anth_out.reasoning, "先检查目录");
+    assert_eq!(anth_out.content, "好的，马上列出");
+    assert_eq!(anth_out.tool_calls.len(), 1);
+    assert_eq!(anth_out.tool_calls[0].id, "toolu_01");
+    assert_eq!(anth_out.tool_calls[0].name, "list_directory");
+    assert!(anth_out.tool_calls[0].arguments.contains(r#""path":".""#));
+    assert!(anth_events.iter().any(|e| matches!(e, AiStreamEvent::ReasoningDelta(_))));
+
+    // 2. Mock Google Gemini SSE endpoint (verifies x-goog-api-key, streamGenerateContent?alt=sse, text + functionCall).
+    let gem_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gem_addr = gem_listener.local_addr().unwrap();
+    let gem_server = std::thread::spawn(move || {
+        let (mut stream, _) = gem_listener.accept().unwrap();
+        let mut buf = [0u8; 8192];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let req_lower = req.to_ascii_lowercase();
+        assert!(
+            req.contains("POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse "),
+            "bad gemini path: {req}"
+        );
+        assert!(
+            req_lower.contains("x-goog-api-key: aiza-mock-key"),
+            "missing x-goog-api-key: {req}"
+        );
+
+        let sse = concat!(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"正在查看状态\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"git_inspect\",\"args\":{\"path\":\".\"}}}]}}]}\n\n"
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse.len(),
+            sse
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let gem_cfg = AiConfig {
+        protocol: AiProtocol::Gemini,
+        base_url: format!("http://127.0.0.1:{}/v1beta", gem_addr.port()),
+        api_key: "AIza-mock-key".to_string(),
+        model: "gemini-2.5-flash".to_string(),
+        ..AiConfig::default()
+    };
+    let gem_out = stream_ai_chat(
+        &gem_cfg,
+        "system",
+        &[ChatMessage::user("看看 git 状态")],
+        &builtin_tool_definitions(),
+        &cancel,
+        |_| {},
+    )
+    .expect("gemini stream should succeed");
+    gem_server.join().unwrap();
+
+    assert_eq!(gem_out.content, "正在查看状态");
+    assert_eq!(gem_out.tool_calls.len(), 1);
+    assert_eq!(gem_out.tool_calls[0].name, "git_inspect");
+    assert!(gem_out.tool_calls[0].arguments.contains(r#""path":".""#));
+}
+
+#[cfg(windows)]
+#[test]
+fn stdio_mcp_client_discovers_invokes_tools_and_enforces_timeout() {
+    use std::collections::HashMap;
+    use wmux_app::config::McpServerConfig;
+    use wmux_app::mcp_client::{
+        call_server_tool_blocking, list_server_tools_blocking, mcp_tool_to_openai_schema,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let script_path = dir.path().join("mock_mcp.ps1");
+    // Tiny JSON-RPC 2.0 Stdio MCP server implemented in Windows PowerShell.
+    let ps_script = r#"
+[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    $req = $line | ConvertFrom-Json
+    if ($req.method -eq 'initialize') {
+        $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ protocolVersion='2024-11-05'; capabilities=@{ tools=@{} }; serverInfo=@{ name='mock'; version='1.0' } } } | ConvertTo-Json -Compress -Depth 6
+        [Console]::Out.WriteLine($resp)
+        [Console]::Out.Flush()
+    } elseif ($req.method -eq 'tools/list') {
+        $resp = @{
+            jsonrpc='2.0'; id=$req.id;
+            result=@{
+                tools=@(
+                    @{
+                        name='echo_upper';
+                        description='Uppercase input text';
+                        inputSchema=@{
+                            type='object';
+                            properties=@{ text=@{ type='string' } };
+                            required=@('text')
+                        }
+                    }
+                )
+            }
+        } | ConvertTo-Json -Compress -Depth 8
+        [Console]::Out.WriteLine($resp)
+        [Console]::Out.Flush()
+    } elseif ($req.method -eq 'tools/call') {
+        $txt = [string]$req.params.arguments.text
+        $out = $txt.ToUpperInvariant()
+        $resp = @{
+            jsonrpc='2.0'; id=$req.id;
+            result=@{
+                content=@(@{ type='text'; text="UPPER:$out" })
+            }
+        } | ConvertTo-Json -Compress -Depth 6
+        [Console]::Out.WriteLine($resp)
+        [Console]::Out.Flush()
+    }
+}
+"#;
+    std::fs::write(&script_path, ps_script).unwrap();
+
+    let cfg = McpServerConfig {
+        name: "mock-local".to_string(),
+        command: "powershell.exe".to_string(),
+        args: vec![
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-ExecutionPolicy".to_string(),
+            "Bypass".to_string(),
+            "-File".to_string(),
+            script_path.to_string_lossy().into_owned(),
+        ],
+        env: HashMap::new(),
+        enabled: true,
+    };
+
+    // 1. tools/list discovery + OpenAI schema conversion
+    let tools = list_server_tools_blocking(&cfg, 10_000).expect("list MCP tools");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].server_name, "mock-local");
+    assert_eq!(tools[0].tool_name, "echo_upper");
+    assert_eq!(tools[0].namespaced_name, "mcp__mock_local__echo_upper");
+    let schema = mcp_tool_to_openai_schema(&tools[0]);
+    assert_eq!(schema["function"]["name"], "mcp__mock_local__echo_upper");
+
+    // 2. tools/call invocation
+    let reply = call_server_tool_blocking(
+        &cfg,
+        "echo_upper",
+        &serde_json::json!({ "text": "hello wmux" }),
+        10_000,
+    )
+    .expect("call MCP tool");
+    assert!(reply.contains("UPPER:HELLO WMUX"), "unexpected MCP reply: {reply}");
+
+    // 3. Timeout protection kills hung MCP subprocess cleanly
+    let hang_cfg = McpServerConfig {
+        name: "hung".to_string(),
+        command: "powershell.exe".to_string(),
+        args: vec![
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-Command".to_string(),
+            "Start-Sleep -Seconds 30".to_string(),
+        ],
+        env: HashMap::new(),
+        enabled: true,
+    };
+    let err = list_server_tools_blocking(&hang_cfg, 500).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("超时") || msg.to_ascii_lowercase().contains("timeout"),
+        "expected timeout error, got: {msg}"
+    );
+}
+
+#[test]
+fn review_regressions_security_compaction_toctou_profiles_and_cmd_wrapping() {
+    use std::sync::atomic::AtomicBool;
+    use wmux_app::ai::{
+        ChatMessage, ChatRole, ToolCall, compact_conversation_messages,
+        prune_conversation_messages, redact_sensitive_tokens,
+    };
+    use wmux_app::ai_tools::{
+        apply_prepared_patch, check_write_path_access, is_sensitive_filename, prepare_edit_file,
+        prepare_write_file, undo_file_patch, wrap_cmd_completion_command,
+    };
+    use wmux_app::config::{AiConfig, AiModelProfile, AiProtocol, McpServerConfig};
+    use wmux_app::mcp_client::discover_all_mcp_tools;
+    use wmux_app::ui::ai_session::WorkspaceAgentSession;
+    use wmux_protocol::model::WorkspaceId;
+
+    // 1. Cross-provider key isolation: profile with empty `api_key` must NOT inherit top-level `[ai].api_key`.
+    let cfg = AiConfig {
+        protocol: AiProtocol::OpenAiCompatible,
+        base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1".to_string(),
+        model: "qwen-plus".to_string(),
+        api_key: "sk-dashscope-top-secret".to_string(),
+        active_profile: Some("Claude".to_string()),
+        profiles: vec![AiModelProfile {
+            name: "Claude".to_string(),
+            protocol: AiProtocol::AnthropicMessages,
+            base_url: "https://api.anthropic.com".to_string(),
+            model: "claude-sonnet-4-20250514".to_string(),
+            api_key: String::new(),
+        }],
+        ..AiConfig::default()
+    };
+    let eff = cfg.effective_config();
+    assert_eq!(eff.protocol, AiProtocol::AnthropicMessages);
+    assert!(
+        eff.api_key.is_empty(),
+        "empty profile api_key must not inherit top-level provider key"
+    );
+
+    // 2. JSON-quoted secrets, HTTP headers, Basic auth, and custom non-prefixed configured keys are all redacted.
+    let json_dirty = r#"{"api_key": "my_super_secret_json_val", "password": "pw_secret_99999"}
+\"token\": \"escaped_secret_token_8888\"
+x-api-key: custom_anthropic_proxy_key_123
+x-goog-api-key: custom_gemini_proxy_key_456
+Authorization: Basic dXNlcjpwYXNzd29yZA==
+raw_custom: MY_CUSTOM_UNPREFIXED_KEY_XYZ"#;
+    let redacted = redact_sensitive_tokens(json_dirty);
+    assert!(!redacted.contains("my_super_secret_json_val"));
+    assert!(!redacted.contains("pw_secret_99999"));
+    assert!(!redacted.contains("escaped_secret_token_8888"));
+    assert!(!redacted.contains("custom_anthropic_proxy_key_123"));
+    assert!(!redacted.contains("custom_gemini_proxy_key_456"));
+    assert!(!redacted.contains("dXNlcjpwYXNzd29yZA=="));
+
+    let dir = TempDir::new().unwrap();
+    let sess_path = dir.path().join("sess.json");
+    let mut sess = WorkspaceAgentSession::default();
+    sess.messages
+        .push(ChatMessage::user("leaked MY_CUSTOM_UNPREFIXED_KEY_XYZ"));
+    sess.save_to_path_with_secrets(
+        WorkspaceId::new(),
+        &sess_path,
+        &["MY_CUSTOM_UNPREFIXED_KEY_XYZ".to_string()],
+    )
+    .unwrap();
+    let disk_json = std::fs::read_to_string(&sess_path).unwrap();
+    assert!(!disk_json.contains("MY_CUSTOM_UNPREFIXED_KEY_XYZ"));
+
+    // 3. Windows ADS / trailing space / trailing dot sensitive filename detection.
+    assert!(is_sensitive_filename(std::path::Path::new(".env ")));
+    assert!(is_sensitive_filename(std::path::Path::new(".env.")));
+    assert!(is_sensitive_filename(std::path::Path::new(".env::$DATA")));
+    assert!(is_sensitive_filename(std::path::Path::new("credentials.json.")));
+    let (_, risk_ads, _) = check_write_path_access(".env::$DATA", Some(dir.path()));
+    assert_eq!(risk_ads, RiskLevel::Destructive);
+
+    // 4. TOCTOU external-edit protection on approve & undo + no-op edit rejection + no double BOM.
+    let f = dir.path().join("bom.txt");
+    std::fs::write(&f, "\u{feff}line1\r\nline2\r\n").unwrap();
+    assert!(prepare_edit_file(&f, "line1", "line1").is_err(), "no-op edit must fail");
+    let patch_bom = prepare_write_file(&f, "\u{feff}line1\nline3\n", false).unwrap();
+    assert!(
+        !patch_bom.new_bytes.starts_with(&[0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF]),
+        "must not write double UTF-8 BOM"
+    );
+    let patch1 = prepare_edit_file(&f, "line2", "line2_edited").unwrap();
+    // Simulate external modification before approval -> apply MUST refuse!
+    std::fs::write(&f, "\u{feff}line1\r\nexternal_edit\r\n").unwrap();
+    assert!(apply_prepared_patch(&patch1).is_err(), "TOCTOU apply must reject externally modified file");
+    // Re-prepare, apply, then externally modify before undo -> undo MUST refuse!
+    let patch2 = prepare_edit_file(&f, "external_edit", "ai_edit").unwrap();
+    let undo2 = apply_prepared_patch(&patch2).unwrap();
+    std::fs::write(&f, "\u{feff}line1\r\nuser_followup\r\n").unwrap();
+    assert!(undo_file_patch(&undo2).is_err(), "TOCTOU undo must reject externally modified file");
+
+    // 5. Compaction idempotency (no infinite loop, no duplicate headers, preserved across prune).
+    let mut long_msgs = vec![ChatMessage::user("主任务")];
+    for i in 0..8 {
+        long_msgs.push(ChatMessage::assistant(
+            "",
+            "",
+            vec![ToolCall {
+                id: format!("c{i}"),
+                name: "read_file".to_string(),
+                arguments: "{}".to_string(),
+            }],
+        ));
+        long_msgs.push(ChatMessage::tool(
+            format!("c{i}"),
+            "read_file",
+            format!("step {i} {}", "a".repeat(200)),
+        ));
+    }
+    let r1 = compact_conversation_messages(&mut long_msgs, 6, 1024, 4).expect("single-turn should compact");
+    assert!(r1.compacted_messages >= 2);
+    // Repeated compaction with generous limits shouldn't loop; and even if triggered again, header appears once.
+    let _ = compact_conversation_messages(&mut long_msgs, 1, 10, 4);
+    assert_eq!(
+        long_msgs[0].content.matches("以下为本工作区早前对话的自动压缩要点").count(),
+        1,
+        "summary header must not duplicate"
+    );
+    let pruned = prune_conversation_messages(&long_msgs, 1);
+    assert_eq!(pruned[0].role, ChatRole::System, "prune must retain leading summary");
+
+    // 6. CMD wrapper skips `if`/`for`/`rem`/`::`/unbalanced quotes and strips trailing `&`.
+    assert_eq!(wrap_cmd_completion_command("if exist a echo b"), "if exist a echo b");
+    assert_eq!(wrap_cmd_completion_command("for %i in (1 2) do echo %i"), "for %i in (1 2) do echo %i");
+    assert_eq!(wrap_cmd_completion_command("rem hello"), "rem hello");
+    assert_eq!(wrap_cmd_completion_command(":: comment"), ":: comment");
+    let wrapped_amp = wrap_cmd_completion_command("echo hi &");
+    assert!(!wrapped_amp.contains("& &"), "must not emit double ampersand: {wrapped_amp}");
+    assert!(wrapped_amp.contains("133;D;"));
+
+    // 7. MCP discovery isolates broken servers cleanly without panicking.
+    let bad_srv = McpServerConfig {
+        name: "missing-bin".to_string(),
+        command: "definitely_nonexistent_mcp_binary_xyz_999".to_string(),
+        args: vec![],
+        env: std::collections::HashMap::new(),
+        enabled: true,
+    };
+    let (tools, warnings) = discover_all_mcp_tools(&[bad_srv], 500, &AtomicBool::new(false));
+    assert!(tools.is_empty());
+    assert_eq!(warnings.len(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn gemini_omits_empty_parameters_for_list_panes_and_surfaces_stream_errors() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
+    use wmux_app::ai::{ChatMessage, stream_ai_chat};
+    use wmux_app::ai_tools::builtin_tool_definitions;
+    use wmux_app::config::{AiConfig, AiProtocol};
+
+    // Verify `list_panes` (empty `properties: {}`) does NOT send empty `parameters` to Gemini,
+    // and verify top-level SSE `"error"` payload is returned as Err instead of silent empty reply.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let (header_end, content_len) = loop {
+            let n = stream.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                break (raw.len(), 0usize);
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let hdrs = String::from_utf8_lossy(&raw[..pos]).to_ascii_lowercase();
+                let cl = hdrs
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                break (pos + 4, cl);
+            }
+        };
+        while raw.len() < header_end + content_len {
+            let n = stream.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        }
+        let req_json: serde_json::Value = serde_json::from_slice(&raw[header_end..]).unwrap();
+        let decls = req_json["tools"][0]["functionDeclarations"]
+            .as_array()
+            .expect("functionDeclarations");
+        let list_panes = decls
+            .iter()
+            .find(|d| d["name"] == "list_panes")
+            .expect("list_panes declaration");
+        assert!(
+            list_panes.get("parameters").is_none(),
+            "Gemini must omit empty `parameters` on list_panes: {list_panes}"
+        );
+
+        let sse = "data: {\"error\":{\"code\":429,\"message\":\"quota exceeded\"}}\n\n";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse.len(),
+            sse
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let cfg = AiConfig {
+        protocol: AiProtocol::Gemini,
+        base_url: format!("http://127.0.0.1:{}/v1beta", addr.port()),
+        api_key: "AIza-test".to_string(),
+        model: "gemini-2.5-flash".to_string(),
+        ..AiConfig::default()
+    };
+    let err = stream_ai_chat(
+        &cfg,
+        "system",
+        &[ChatMessage::user("hi")],
+        &builtin_tool_definitions(),
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap_err();
+    server.join().unwrap();
+    assert!(
+        format!("{err:#}").contains("quota exceeded"),
+        "expected SSE error surfaced, got: {err:#}"
     );
 }

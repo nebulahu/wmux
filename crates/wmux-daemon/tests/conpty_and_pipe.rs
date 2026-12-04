@@ -210,3 +210,113 @@ async fn killing_pty_terminates_both_shell_and_grandchild_background_processes()
         "grandchild process ({pid}) must be terminated when PTY / daemon shuts down"
     );
 }
+
+#[tokio::test]
+async fn cmd_shell_integration_emits_osc9_cwd_preserves_bang_and_reports_osc133_exit_code() {
+    use wmux_daemon::shells::{CMD_OSC9_PROMPT, WSL_PROMPT_COMMAND, WSL_WSLENV, detect_shells};
+    use wmux_daemon::terminal::{TerminalEngine, TerminalSignal};
+
+    // 1. Verify detected CMD profile uses non-invasive PROMPT without `/V:ON`, and WSL constants.
+    let shells = detect_shells();
+    let cmd_profile = shells
+        .iter()
+        .find(|s| s.id == "cmd")
+        .expect("cmd profile must be detected")
+        .clone();
+    assert!(
+        !cmd_profile.args.iter().any(|a| a.eq_ignore_ascii_case("/V:ON")),
+        "cmd profile must NOT pass /V:ON"
+    );
+    assert!(
+        cmd_profile
+            .env
+            .iter()
+            .any(|(k, v)| k == "PROMPT" && v == CMD_OSC9_PROMPT),
+        "cmd profile must configure PROMPT with OSC 9;9"
+    );
+    assert!(WSL_PROMPT_COMMAND.contains("133;D;"));
+    assert!(WSL_PROMPT_COMMAND.contains("wslpath -w"));
+    assert!(WSL_WSLENV.contains("PROMPT_COMMAND/u"));
+
+    // 2. Verify OSC 7 Linux path and Windows /mnt path parsing in TerminalEngine.
+    let mut osc_engine = TerminalEngine::new(PaneId::new(), 80, 24);
+    let linux_sigs = osc_engine.feed(b"\x1b]7;file:///home/dev/repo\x07");
+    assert!(linux_sigs.iter().any(|s| matches!(
+        s,
+        TerminalSignal::CwdChanged(p) if p == "/home/dev/repo"
+    )));
+    let mnt_sigs = osc_engine.feed(b"\x1b]7;file:///E:/Projects/wmux\x07");
+    assert!(mnt_sigs.iter().any(|s| matches!(
+        s,
+        TerminalSignal::CwdChanged(p) if p == r"E:\Projects\wmux"
+    )));
+
+    // 3. Real Windows ConPTY CMD test: verify OSC 9;9 CWD, literal `!`, and OSC 133;D exit code!
+    let tmp = TempDir::new().unwrap();
+    let sub = tmp.path().join("sub_dir");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    let backend = ConPtyBackend::new();
+    let pane_id = PaneId::new();
+    let req = PtySpawnRequest {
+        workspace_id: WorkspaceId::new(),
+        tab_id: TabId::new(),
+        pane_id,
+        pipe_name: r"\\.\pipe\wmux-test-cmd-osc".to_string(),
+        shell: cmd_profile,
+        cwd: Some(tmp.path().to_string_lossy().into_owned()),
+        cols: 120,
+        rows: 30,
+    };
+    let (handle, mut rx) = backend.spawn(req).unwrap();
+    let mut engine = TerminalEngine::new(pane_id, 120, 30);
+
+    // Give cmd.exe a moment to display initial prompt, then run cd + echo with `!` + exit code 7 sentinel.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let cmd_input = "cd sub_dir\r\necho BANG_TEST:hello!world\r\ncmd /c exit 7 & <nul call set /p =%WMUX_ESC%]133;D;^%ERRORLEVEL^%%WMUX_ESC%\\\r\n";
+    handle.write(cmd_input.as_bytes()).unwrap();
+
+    let mut saw_sub_cwd = false;
+    let mut saw_bang_literal = false;
+    let mut saw_exit_7 = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    while tokio::time::Instant::now() < deadline && !(saw_sub_cwd && saw_bang_literal && saw_exit_7)
+    {
+        match tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await {
+            Ok(Some(PtyEvent::Output(chunk))) => {
+                for sig in engine.feed(&chunk) {
+                    match sig {
+                        TerminalSignal::PtyWrite(reply) => {
+                            let _ = handle.write(reply.as_bytes());
+                        }
+                        TerminalSignal::CwdChanged(cwd) => {
+                            if cwd.to_ascii_lowercase().ends_with("sub_dir") {
+                                saw_sub_cwd = true;
+                            }
+                        }
+                        TerminalSignal::CommandFinished { exit_code: Some(7) } => {
+                            saw_exit_7 = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if engine.capture_text(Some(30)).contains("BANG_TEST:hello!world") {
+                    saw_bang_literal = true;
+                }
+            }
+            Ok(None) => break,
+            _ => {}
+        }
+    }
+
+    let _ = handle.kill();
+    assert!(saw_sub_cwd, "expected CMD OSC 9;9 to report CWD change to sub_dir");
+    assert!(
+        saw_bang_literal,
+        "expected literal `!` to be preserved in CMD without /V:ON"
+    );
+    assert!(
+        saw_exit_7,
+        "expected wrapped CMD completion command to emit OSC 133;D;7"
+    );
+}

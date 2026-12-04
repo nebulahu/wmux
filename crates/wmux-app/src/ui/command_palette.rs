@@ -28,6 +28,7 @@ pub enum PaletteCommand {
     ClearBroadcast,
     SelectTheme(ThemeId),
     OpenAiSettings,
+    SwitchAiProfile(Option<String>),
 }
 
 #[derive(Debug, Clone)]

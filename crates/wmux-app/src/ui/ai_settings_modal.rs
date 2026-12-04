@@ -1,5 +1,5 @@
 use crate::ai::AI_PROVIDER_PRESETS;
-use crate::config::AiConfig;
+use crate::config::{AiConfig, AiProtocol};
 use crate::ui::ai_session::char_to_byte;
 use crate::ui::app_view::WmuxApp;
 use crate::ui::theme::Theme;
@@ -18,6 +18,7 @@ pub enum AiSettingsField {
 
 #[derive(Debug, Clone)]
 pub struct AiSettingsModal {
+    pub protocol: AiProtocol,
     pub base_url: String,
     pub model: String,
     pub api_key: String,
@@ -32,21 +33,23 @@ pub struct AiSettingsModal {
 
 impl AiSettingsModal {
     pub fn from_config(cfg: &AiConfig) -> Self {
-        let cursor = cfg.api_key.chars().count();
-        let active_field = if cfg.api_key.trim().is_empty() && !cfg.is_local_endpoint() {
+        let eff = cfg.effective_config();
+        let cursor = eff.api_key.chars().count();
+        let active_field = if eff.api_key.trim().is_empty() && !eff.is_local_endpoint() {
             AiSettingsField::ApiKey
         } else {
             AiSettingsField::BaseUrl
         };
         let init_cursor = match active_field {
-            AiSettingsField::BaseUrl => cfg.base_url.chars().count(),
-            AiSettingsField::Model => cfg.model.chars().count(),
+            AiSettingsField::BaseUrl => eff.base_url.chars().count(),
+            AiSettingsField::Model => eff.model.chars().count(),
             AiSettingsField::ApiKey => cursor,
         };
         Self {
-            base_url: cfg.base_url.clone(),
-            model: cfg.model.clone(),
-            api_key: cfg.api_key.clone(),
+            protocol: eff.protocol,
+            base_url: eff.base_url,
+            model: eff.model,
+            api_key: eff.api_key,
             auto_approve_safe: cfg.auto_approve_safe,
             sidebar_width: cfg.sidebar_width,
             active_field,
@@ -60,15 +63,18 @@ impl AiSettingsModal {
     pub fn to_config(&self, enabled: bool) -> AiConfig {
         AiConfig {
             enabled,
+            protocol: self.protocol,
             base_url: self.base_url.trim().to_string(),
             model: self.model.trim().to_string(),
             api_key: self.api_key.trim().to_string(),
             auto_approve_safe: self.auto_approve_safe,
             sidebar_width: self.sidebar_width.clamp(280, 640),
+            ..AiConfig::default()
         }
     }
 
-    pub fn apply_preset(&mut self, base_url: &str, model: &str) {
+    pub fn apply_preset(&mut self, protocol: AiProtocol, base_url: &str, model: &str) {
+        self.protocol = protocol;
         self.base_url = base_url.to_string();
         self.model = model.to_string();
         self.active_field = AiSettingsField::ApiKey;
@@ -326,7 +332,7 @@ pub fn render_ai_settings_modal(
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(Theme::text_primary())
-                                .child("✦ AI 工作台智能体配置（兼容 OpenAI 协议）"),
+                                .child("✦ AI 工作台智能体配置（OpenAI / Claude / Gemini）"),
                         )
                         .child(
                             div()
@@ -348,7 +354,8 @@ pub fn render_ai_settings_modal(
                         .flex_wrap()
                         .gap(px(6.0))
                         .children(AI_PROVIDER_PRESETS.iter().enumerate().map(
-                            |(idx, (name, url, model_name))| {
+                            |(idx, (name, proto, url, model_name))| {
+                                let proto = *proto;
                                 let u = (*url).to_string();
                                 let m = (*model_name).to_string();
                                 div()
@@ -370,12 +377,63 @@ pub fn render_ai_settings_modal(
                                     .child(*name)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(modal) = &mut this.ai.settings_modal {
-                                            modal.apply_preset(&u, &m);
+                                            modal.apply_preset(proto, &u, &m);
                                             cx.notify();
                                         }
                                     }))
                             },
                         )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .font_family("Microsoft YaHei UI")
+                        .text_xs()
+                        .child(div().text_color(Theme::text_secondary()).child("通信协议:"))
+                        .children(
+                            [
+                                AiProtocol::OpenAiCompatible,
+                                AiProtocol::AnthropicMessages,
+                                AiProtocol::Gemini,
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, proto)| {
+                                let selected = modal.protocol == proto;
+                                div()
+                                    .id(SharedString::from(format!("ai-proto-{idx}")))
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .bg(if selected {
+                                        Theme::bg_card_active()
+                                    } else {
+                                        Theme::bg_card()
+                                    })
+                                    .border_1()
+                                    .border_color(if selected {
+                                        Theme::accent_blue()
+                                    } else {
+                                        Theme::border_subtle()
+                                    })
+                                    .text_color(if selected {
+                                        Theme::accent_blue()
+                                    } else {
+                                        Theme::text_secondary()
+                                    })
+                                    .child(proto.label())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(m) = &mut this.ai.settings_modal {
+                                            m.protocol = proto;
+                                            cx.notify();
+                                        }
+                                    }))
+                            }),
+                        ),
                 )
                 .child(render_field(
                     "ai-field-url",
@@ -395,7 +453,7 @@ pub fn render_ai_settings_modal(
                 ))
                 .child(render_field(
                     "ai-field-key",
-                    "API Key（留空则自动读取环境变量 WMUX_AI_API_KEY / DASHSCOPE_API_KEY / DEEPSEEK_API_KEY / OPENAI_API_KEY）",
+                    "API Key（留空则自动读取环境变量 WMUX_AI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY / OPENAI_API_KEY 等）",
                     &modal.api_key,
                     AiSettingsField::ApiKey,
                     !modal.reveal_key,

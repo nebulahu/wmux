@@ -3,4 +3,5 @@
 pub mod ai;
 pub mod ai_tools;
 pub mod config;
+pub mod mcp_client;
 pub mod ui;
