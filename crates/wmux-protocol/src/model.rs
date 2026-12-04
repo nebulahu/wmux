@@ -171,6 +171,46 @@ pub struct CellFlags {
     pub wide_spacer: bool,
 }
 
+impl CellFlags {
+    pub fn to_bits(self) -> u8 {
+        let mut bits = 0u8;
+        if self.bold {
+            bits |= 1 << 0;
+        }
+        if self.italic {
+            bits |= 1 << 1;
+        }
+        if self.underline {
+            bits |= 1 << 2;
+        }
+        if self.inverse {
+            bits |= 1 << 3;
+        }
+        if self.dim {
+            bits |= 1 << 4;
+        }
+        if self.wide {
+            bits |= 1 << 5;
+        }
+        if self.wide_spacer {
+            bits |= 1 << 6;
+        }
+        bits
+    }
+
+    pub fn from_bits(bits: u8) -> Self {
+        Self {
+            bold: (bits & (1 << 0)) != 0,
+            italic: (bits & (1 << 1)) != 0,
+            underline: (bits & (1 << 2)) != 0,
+            inverse: (bits & (1 << 3)) != 0,
+            dim: (bits & (1 << 4)) != 0,
+            wide: (bits & (1 << 5)) != 0,
+            wide_spacer: (bits & (1 << 6)) != 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalCell {
     pub ch: char,
@@ -186,9 +226,40 @@ pub struct CursorSnapshot {
     pub visible: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalSearchMatch {
+    /// Grid line index (`-history_size .. screen_lines - 1`; `0` is top of live viewport when `display_offset == 0`).
+    pub grid_line: i32,
+    pub start_col: u16,
+    pub end_col: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirtyRow {
+    pub row: u16,
+    pub cells: Vec<TerminalCell>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalScreenDelta {
+    pub pane_id: PaneId,
+    pub seq: u64,
+    pub full: bool,
+    pub cols: u16,
+    pub rows: u16,
+    pub display_offset: usize,
+    pub history_size: usize,
+    pub cursor: CursorSnapshot,
+    pub title: String,
+    pub bracketed_paste: bool,
+    pub dirty_rows: Vec<DirtyRow>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalScreen {
     pub pane_id: PaneId,
+    #[serde(default)]
+    pub seq: u64,
     pub cols: u16,
     pub rows: u16,
     pub display_offset: usize,
@@ -197,4 +268,79 @@ pub struct TerminalScreen {
     pub rows_data: Vec<Vec<TerminalCell>>,
     pub title: String,
     pub bracketed_paste: bool,
+}
+
+impl TerminalScreen {
+    pub fn from_full_delta(delta: &TerminalScreenDelta) -> Option<Self> {
+        if !delta.full || delta.dirty_rows.len() != delta.rows as usize {
+            return None;
+        }
+        let mut rows_data = vec![Vec::new(); delta.rows as usize];
+        for dr in &delta.dirty_rows {
+            let r = dr.row as usize;
+            if r >= rows_data.len() || dr.cells.len() != delta.cols as usize {
+                return None;
+            }
+            rows_data[r] = dr.cells.clone();
+        }
+        if rows_data.iter().any(|r| r.len() != delta.cols as usize) {
+            return None;
+        }
+        Some(Self {
+            pane_id: delta.pane_id,
+            seq: delta.seq,
+            cols: delta.cols,
+            rows: delta.rows,
+            display_offset: delta.display_offset,
+            history_size: delta.history_size,
+            cursor: delta.cursor,
+            rows_data,
+            title: delta.title.clone(),
+            bracketed_paste: delta.bracketed_paste,
+        })
+    }
+
+    /// Applies an incremental or full `TerminalScreenDelta` in place.
+    /// Returns `false` if sequence numbers or dimensions are out of sync so the caller can
+    /// request a full baseline `GetScreen` snapshot.
+    pub fn apply_delta(&mut self, delta: &TerminalScreenDelta) -> bool {
+        if self.pane_id != delta.pane_id {
+            return false;
+        }
+        if delta.full {
+            if let Some(rebuilt) = Self::from_full_delta(delta) {
+                *self = rebuilt;
+                return true;
+            }
+            return false;
+        }
+        if self.cols != delta.cols
+            || self.rows != delta.rows
+            || self.rows_data.len() != delta.rows as usize
+        {
+            return false;
+        }
+        if self.seq != 0 && delta.seq == self.seq {
+            // Already synced to this exact sequence (e.g. concurrent GetScreen/ScrollPane response).
+            return true;
+        }
+        if self.seq != 0 && delta.seq != self.seq.wrapping_add(1) {
+            return false;
+        }
+        for dr in &delta.dirty_rows {
+            if (dr.row as usize) >= self.rows_data.len() || dr.cells.len() != delta.cols as usize {
+                return false;
+            }
+        }
+        for dr in &delta.dirty_rows {
+            self.rows_data[dr.row as usize] = dr.cells.clone();
+        }
+        self.seq = delta.seq;
+        self.display_offset = delta.display_offset;
+        self.history_size = delta.history_size;
+        self.cursor = delta.cursor;
+        self.title = delta.title.clone();
+        self.bracketed_paste = delta.bracketed_paste;
+        true
+    }
 }

@@ -294,3 +294,93 @@ fn detects_single_and_wrapped_terminal_urls_and_validates_http_schemes() {
     assert_eq!(validate_http_url("javascript:alert(1)"), None);
     assert_eq!(validate_http_url("file:///C:/Windows/System32/cmd.exe"), None);
 }
+
+#[test]
+fn box_drawing_geometry_and_scaled_dpi_metrics_align_cleanly() {
+    use wmux_app::ui::terminal_element::{
+        BoxStrokes, box_drawing_strokes, build_row_segments, compute_terminal_metrics_scaled,
+    };
+
+    assert_eq!(box_drawing_strokes('┌'), Some(BoxStrokes::new(0, 1, 0, 1)));
+    assert_eq!(box_drawing_strokes('╋'), Some(BoxStrokes::new(2, 2, 2, 2)));
+    assert_eq!(box_drawing_strokes('A'), None);
+
+    let fg = Rgb::new(200, 200, 200);
+    let bg = Rgb::new(15, 18, 25);
+    let row: Vec<TerminalCell> = "┌─Title─┐"
+        .chars()
+        .map(|ch| TerminalCell {
+            ch,
+            fg,
+            bg,
+            flags: CellFlags::default(),
+        })
+        .collect();
+    let segs = build_row_segments(&row);
+    // Box-drawing chars are blanked in text segments so DirectWrite doesn't draw gapped glyphs over quad lines.
+    assert_eq!(segs.len(), 1);
+    assert_eq!(segs[0].text, "  Title  ");
+
+    // Verify origin & line_height snap to device pixels on 125% / 150% DPI while preserving subpixel glyph advance.
+    let m125 = compute_terminal_metrics_scaled(0.3, 0.3, 800.0, 600.0, 14.0, 1.35, Some(8.42), Some(8.42), 1.25);
+    assert!((f32::from(m125.cell_width) - 8.42).abs() < 1e-3);
+    let ox_dev = f32::from(m125.origin.x) * 1.25;
+    assert!(
+        (ox_dev - ox_dev.round()).abs() < 1e-3,
+        "origin.x should snap to integer device pixel at 125% DPI, got {ox_dev}"
+    );
+    let m150 = compute_terminal_metrics_scaled(0.3, 0.3, 800.0, 600.0, 14.0, 1.35, Some(8.42), Some(8.42), 1.5);
+    let lh_dev = f32::from(m150.line_height) * 1.5;
+    assert!(
+        (lh_dev - lh_dev.round()).abs() < 1e-3,
+        "line_height should snap to integer device pixel at 150% DPI, got {lh_dev}"
+    );
+}
+
+#[test]
+fn pane_search_state_cycles_matches_projects_viewport_and_computes_scroll_offset() {
+    use wmux_app::ui::search_bar::{PaneSearchState, SearchKeyOutcome};
+    use wmux_protocol::model::{PaneId, TerminalSearchMatch};
+
+    let pane_id = PaneId::new();
+    let mut st = PaneSearchState::default();
+    st.open_for_pane(pane_id, Some("error".to_string()));
+    assert!(st.open);
+    assert_eq!(st.query, "error");
+
+    st.apply_results(
+        pane_id,
+        vec![
+            TerminalSearchMatch {
+                grid_line: -40,
+                start_col: 2,
+                end_col: 7,
+            },
+            TerminalSearchMatch {
+                grid_line: 3,
+                start_col: 0,
+                end_col: 5,
+            },
+        ],
+        false,
+        None,
+    );
+    // Defaults to most recent match (index 1, grid_line=3).
+    assert_eq!(st.active_idx, Some(1));
+    // Match at row 3 in a 10-row screen (offset=0) is already comfortably visible -> None.
+    assert_eq!(st.desired_scroll_offset(0, 10, 100), None);
+    let vis = st.visible_highlights(pane_id, 0, 10);
+    assert_eq!(vis.len(), 1);
+    assert_eq!(vis[0].row, 3);
+    assert!(vis[0].is_current);
+
+    // Shift+Enter steps backward to match 0 at grid_line = -40 -> needs scroll offset ~45!
+    assert_eq!(st.handle_key("enter", false, false, true), SearchKeyOutcome::StepMatch(-1));
+    let _ = st.step_match(-1);
+    assert_eq!(st.active_idx, Some(0));
+    let target_off = st.desired_scroll_offset(0, 10, 100).expect("should scroll into history");
+    assert_eq!(target_off, 45);
+    let vis_scrolled = st.visible_highlights(pane_id, target_off, 10);
+    assert_eq!(vis_scrolled.len(), 1);
+    assert_eq!(vis_scrolled[0].row, 5);
+}

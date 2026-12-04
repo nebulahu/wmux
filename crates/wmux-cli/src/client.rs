@@ -119,7 +119,7 @@ impl DaemonClient {
                     Err(_) => break,
                 };
                 decoder.push(&buf[..n]);
-                while let Ok(Some(msg)) = decoder.try_decode::<ServerMessage>() {
+                while let Ok(Some(msg)) = decoder.try_decode_server_message() {
                     match msg {
                         ServerMessage::Response {
                             request_id,

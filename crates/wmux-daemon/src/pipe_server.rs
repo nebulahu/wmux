@@ -5,7 +5,7 @@ use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use wmux_protocol::ipc::{
-    ClientEnvelope, ClientKind, ClientRequest, FrameDecoder, ServerMessage, encode_frame,
+    ClientEnvelope, ClientKind, ClientRequest, FrameDecoder, ServerMessage, encode_server_message,
 };
 
 /// Starts the multi-client Windows Named Pipe IPC server for `wmuxd`.
@@ -105,7 +105,7 @@ async fn handle_client_connection(pipe: NamedPipeServer, service: DaemonService)
                     }
                     event_forward_task = Some(tokio::spawn(async move {
                         while let Some(ev) = rx.recv().await {
-                            match encode_frame(&ServerMessage::Event(ev)) {
+                            match encode_server_message(&ServerMessage::Event(ev)) {
                                 Ok(frame) => {
                                     if tx_clone.send(frame).is_err() {
                                         break;
@@ -125,7 +125,7 @@ async fn handle_client_connection(pipe: NamedPipeServer, service: DaemonService)
                 request_id: envelope.request_id,
                 response,
             };
-            let frame = match encode_frame(&msg) {
+            let frame = match encode_server_message(&msg) {
                 Ok(f) => f,
                 Err(err) => {
                     tracing::error!(
@@ -139,7 +139,7 @@ async fn handle_client_connection(pipe: NamedPipeServer, service: DaemonService)
                             message: err.to_string(),
                         },
                     };
-                    match encode_frame(&fallback) {
+                    match encode_server_message(&fallback) {
                         Ok(f) => f,
                         Err(_) => break,
                     }

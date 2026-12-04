@@ -177,6 +177,21 @@ pub fn render_guide_modal(config: &AppConfig, cx: &mut Context<WmuxApp>) -> impl
             keys: config.shortcut_label("toggle_zoom", "ctrl+shift+z"),
             secondary: Some("Prefix z"),
         },
+        ShortcutRow {
+            label: "搜索终端历史",
+            keys: config.shortcut_label("find_in_pane", "ctrl+shift+f"),
+            secondary: Some("Prefix /"),
+        },
+        ShortcutRow {
+            label: "全局命令面板（跳转/动作/主题）",
+            keys: config.shortcut_label("command_palette", "ctrl+shift+p"),
+            secondary: Some("Prefix :"),
+        },
+        ShortcutRow {
+            label: "多 Pane 广播输入",
+            keys: config.shortcut_label("toggle_broadcast", "ctrl+alt+b"),
+            secondary: Some("同步输入多窗格"),
+        },
     ];
 
     let right_shortcuts = vec![

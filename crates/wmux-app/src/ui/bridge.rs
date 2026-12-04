@@ -6,7 +6,9 @@ use wmux_cli::client::DaemonClient;
 use wmux_protocol::ipc::{
     ClientKind, ClientRequest, DaemonStateSnapshot, ServerEvent, ServerResponse,
 };
-use wmux_protocol::model::{PaneId, PaneInfo, ShellProfile, TerminalScreen};
+use wmux_protocol::model::{
+    PaneId, PaneInfo, ShellProfile, TerminalScreen, TerminalScreenDelta, TerminalSearchMatch,
+};
 
 static CONNECTED_DAEMON_PID: AtomicU32 = AtomicU32::new(0);
 static SHUTDOWN_TRIGGERED: AtomicBool = AtomicBool::new(false);
@@ -77,6 +79,7 @@ pub enum DaemonUpdate {
     },
     StateChanged(DaemonStateSnapshot),
     ScreenUpdated(TerminalScreen),
+    ScreenDelta(TerminalScreenDelta),
     ActivatePane(PaneId),
     OpenEditor {
         path: String,
@@ -86,6 +89,12 @@ pub enum DaemonUpdate {
     CapturedPane {
         pane_id: PaneId,
         text: String,
+    },
+    SearchResults {
+        pane_id: PaneId,
+        matches: Vec<TerminalSearchMatch>,
+        truncated: bool,
+        error: Option<String>,
     },
     PaneCommandFinished {
         pane_id: PaneId,
@@ -213,6 +222,9 @@ impl DaemonBridge {
                                     ServerEvent::ScreenUpdated(scr) => {
                                         let _ = ui_tx_events.send(DaemonUpdate::ScreenUpdated(scr));
                                     }
+                                    ServerEvent::ScreenDelta(delta) => {
+                                        let _ = ui_tx_events.send(DaemonUpdate::ScreenDelta(delta));
+                                    }
                                     ServerEvent::ActivatePane { pane_id, .. } => {
                                         let _ = ui_tx_events.send(DaemonUpdate::ActivatePane(pane_id));
                                     }
@@ -254,6 +266,19 @@ impl DaemonBridge {
                             }
                             Ok(ServerResponse::CapturedText { pane_id, text }) => {
                                 let _ = ui_tx.send(DaemonUpdate::CapturedPane { pane_id, text });
+                            }
+                            Ok(ServerResponse::SearchResults {
+                                pane_id,
+                                matches,
+                                truncated,
+                                error,
+                            }) => {
+                                let _ = ui_tx.send(DaemonUpdate::SearchResults {
+                                    pane_id,
+                                    matches,
+                                    truncated,
+                                    error,
+                                });
                             }
                             Ok(ServerResponse::WorkspaceCreated { pane, .. })
                             | Ok(ServerResponse::TabCreated { pane, .. })

@@ -143,6 +143,7 @@ fn detects_terminal_command_errors_and_busy_panes() {
     let idle_pane = sample_pane_info(AgentStatus::Idle);
     let idle_screen = TerminalScreen {
         pane_id: idle_pane.id,
+        seq: 0,
         cols: 60,
         rows: 3,
         display_offset: 0,

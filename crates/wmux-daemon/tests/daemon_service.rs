@@ -951,3 +951,241 @@ async fn broadcasts_pane_command_finished_event_on_osc133() {
 
     assert_eq!(observed_code, Some(Some(42)));
 }
+
+#[tokio::test]
+async fn coalesces_burst_pty_output_into_screen_deltas_and_throttles_hidden_workspaces() {
+    let dir = TempDir::new().unwrap();
+    let pty = FakePtyBackend::default();
+    let notifier = RecordingNotifier::default();
+    let svc = make_service(&dir, pty.clone(), notifier);
+
+    let (gui, mut gui_events) = svc.register_client(ClientKind::Gui, true).await;
+    let (ws1_id, p1_id) = match svc
+        .handle_request(
+            gui,
+            ClientRequest::CreateWorkspace {
+                name: Some("ws-1".to_string()),
+                cwd: None,
+                shell_profile_id: None,
+            },
+        )
+        .await
+    {
+        ServerResponse::WorkspaceCreated { workspace, pane } => (workspace.id, pane.id),
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    // Sync initial baseline via GetScreen.
+    let mut screen1 = match svc
+        .handle_request(gui, ClientRequest::GetScreen { pane_id: p1_id })
+        .await
+    {
+        ServerResponse::Screen(s) => s,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    // Burst 40 tiny PTY chunks back-to-back: 10ms coalescer must merge them into very few deltas!
+    for i in 0..40 {
+        pty.emit_output(p1_id, format!("burst-{i}\r\n").as_bytes());
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+    let rx = gui_events.as_mut().unwrap();
+    let mut delta_count = 0usize;
+    while let Ok(ev) = rx.try_recv() {
+        if let wmux_protocol::ipc::ServerEvent::ScreenDelta(delta) = ev
+            && delta.pane_id == p1_id
+        {
+            assert!(screen1.apply_delta(&delta));
+            delta_count += 1;
+        }
+    }
+    assert!(
+        (1..=5).contains(&delta_count),
+        "expected 40 burst chunks to coalesce into 1..=5 deltas, got {delta_count}"
+    );
+    let last_visible: String = screen1
+        .rows_data
+        .iter()
+        .map(|r| r.iter().map(|c| c.ch).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        last_visible.contains("burst-39"),
+        "expected final burst line in applied screen, got:\n{last_visible}"
+    );
+
+    // Create ws-2 (which becomes active). Output on hidden ws-1 must NOT emit ScreenDelta until refocused!
+    let (_ws2_id, _p2_id) = match svc
+        .handle_request(
+            gui,
+            ClientRequest::CreateWorkspace {
+                name: Some("ws-2".to_string()),
+                cwd: None,
+                shell_profile_id: None,
+            },
+        )
+        .await
+    {
+        ServerResponse::WorkspaceCreated { workspace, pane } => (workspace.id, pane.id),
+        other => panic!("unexpected: {other:?}"),
+    };
+    while rx.try_recv().is_ok() {}
+
+    pty.emit_output(p1_id, b"background-job-done\r\n");
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    while let Ok(ev) = rx.try_recv() {
+        if let wmux_protocol::ipc::ServerEvent::ScreenDelta(d) = ev {
+            assert_ne!(
+                d.pane_id, p1_id,
+                "hidden workspace pane must not stream realtime ScreenDelta"
+            );
+        }
+    }
+
+    // Focusing ws-1 immediately flushes the accumulated delta for p1_id!
+    let _ = svc
+        .handle_request(gui, ClientRequest::FocusWorkspace { workspace_id: ws1_id })
+        .await;
+    let mut caught_up = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let wmux_protocol::ipc::ServerEvent::ScreenDelta(d) = ev
+            && d.pane_id == p1_id
+        {
+            assert!(screen1.apply_delta(&d));
+            caught_up = true;
+        }
+    }
+    assert!(caught_up, "expected catch-up ScreenDelta upon focusing ws-1");
+}
+
+#[tokio::test]
+async fn reorders_top_tabs_and_workspaces_and_persists_across_snapshot_restore() {
+    let dir = TempDir::new().unwrap();
+    let pty = FakePtyBackend::default();
+    let notifier = RecordingNotifier::default();
+    let svc = make_service(&dir, pty.clone(), notifier);
+
+    let (gui, _) = svc.register_client(ClientKind::Gui, false).await;
+
+    // Create 3 top-level tabs: t1, t2, t3.
+    let t1 = match svc
+        .handle_request(
+            gui,
+            ClientRequest::CreateTab {
+                workspace_id: None,
+                title: Some("alpha".to_string()),
+                cwd: None,
+                shell_profile_id: None,
+            },
+        )
+        .await
+    {
+        ServerResponse::TabCreated { tab, .. } => tab.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    // Add two extra workspaces inside t1 so t1 has [ws_a, ws_b, ws_c].
+    let _ = svc
+        .handle_request(
+            gui,
+            ClientRequest::CreateWorkspace {
+                name: Some("ws-b".to_string()),
+                cwd: None,
+                shell_profile_id: None,
+            },
+        )
+        .await;
+    let ws_c = match svc
+        .handle_request(
+            gui,
+            ClientRequest::CreateWorkspace {
+                name: Some("ws-c".to_string()),
+                cwd: None,
+                shell_profile_id: None,
+            },
+        )
+        .await
+    {
+        ServerResponse::WorkspaceCreated { workspace, .. } => workspace.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    let t2 = match svc
+        .handle_request(
+            gui,
+            ClientRequest::CreateTab {
+                workspace_id: None,
+                title: Some("beta".to_string()),
+                cwd: None,
+                shell_profile_id: None,
+            },
+        )
+        .await
+    {
+        ServerResponse::TabCreated { tab, .. } => tab.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let t3 = match svc
+        .handle_request(
+            gui,
+            ClientRequest::CreateTab {
+                workspace_id: None,
+                title: Some("gamma".to_string()),
+                cwd: None,
+                shell_profile_id: None,
+            },
+        )
+        .await
+    {
+        ServerResponse::TabCreated { tab, .. } => tab.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    // Move t3 to index 0 -> [t3, t1, t2].
+    let state_after_tab = match svc
+        .handle_request(
+            gui,
+            ClientRequest::ReorderTopTab {
+                tab_id: t3,
+                target_index: 0,
+            },
+        )
+        .await
+    {
+        ServerResponse::State(s) => s,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let top_ids: Vec<_> = state_after_tab.top_tabs.iter().map(|t| t.id).collect();
+    assert_eq!(top_ids, vec![t3, t1, t2]);
+
+    // Move ws_c inside t1 to index 0 -> [ws_c, ws_a, ws_b].
+    let state_after_ws = match svc
+        .handle_request(
+            gui,
+            ClientRequest::ReorderWorkspace {
+                top_tab_id: Some(t1),
+                workspace_id: ws_c,
+                target_index: 0,
+            },
+        )
+        .await
+    {
+        ServerResponse::State(s) => s,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let t1_info = state_after_ws.top_tabs.iter().find(|t| t.id == t1).unwrap();
+    assert_eq!(t1_info.workspace_ids[0], ws_c);
+
+    // Verify new order survives full daemon snapshot restore!
+    let svc2 = make_service(&dir, FakePtyBackend::default(), RecordingNotifier::default());
+    svc2.restore_snapshot_if_present().await.unwrap();
+    let (gui2, _) = svc2.register_client(ClientKind::Gui, false).await;
+    let restored = match svc2.handle_request(gui2, ClientRequest::GetState).await {
+        ServerResponse::State(s) => s,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let restored_top_ids: Vec<_> = restored.top_tabs.iter().map(|t| t.id).collect();
+    assert_eq!(restored_top_ids, vec![t3, t1, t2]);
+    let restored_t1 = restored.top_tabs.iter().find(|t| t.id == t1).unwrap();
+    assert_eq!(restored_t1.workspace_ids[0], ws_c);
+}

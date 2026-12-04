@@ -1,17 +1,24 @@
 use crate::layout::{Direction, SplitAxis, SplitBranch};
 use crate::model::{
-    AgentStatus, NotificationRecord, PaneId, PaneInfo, ShellProfile, TabId, TabInfo,
-    TerminalScreen, TopTabInfo, WorkspaceId, WorkspaceInfo,
+    AgentStatus, CellFlags, CursorSnapshot, DirtyRow, NotificationRecord, PaneId, PaneInfo, Rgb,
+    ShellProfile, TabId, TabInfo, TerminalCell, TerminalScreen, TerminalScreenDelta,
+    TerminalSearchMatch, TopTabInfo, WorkspaceId, WorkspaceInfo,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
+use uuid::Uuid;
 
 /// Default maximum IPC frame payload size (16 MiB) to guard against unbounded reads.
 pub const DEFAULT_MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 
 /// Wire protocol & behavioral version used to detect stale background `wmuxd` instances
 /// after an in-place application upgrade.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
+
+/// Leading payload byte marking a compact binary `ServerEvent::ScreenDelta` frame.
+/// JSON frames always start with `{` (0x7B) or ASCII whitespace, never 0x01.
+const BINARY_SCREEN_DELTA_MAGIC: u8 = 0x01;
+const RUN_ALL_SPACES_FLAG: u8 = 1 << 7;
 
 pub fn default_pipe_name() -> String {
     let raw_user = std::env::var("USERNAME")
@@ -30,6 +37,8 @@ pub enum CodecError {
     FrameTooLarge { size: usize, max: usize },
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("invalid binary screen delta frame: {0}")]
+    InvalidBinaryFrame(&'static str),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -82,6 +91,16 @@ pub enum ClientRequest {
     CloseTab {
         tab_id: TabId,
     },
+    ReorderTopTab {
+        tab_id: TabId,
+        target_index: usize,
+    },
+    ReorderWorkspace {
+        #[serde(default)]
+        top_tab_id: Option<TabId>,
+        workspace_id: WorkspaceId,
+        target_index: usize,
+    },
     SplitPane {
         pane_id: PaneId,
         axis: SplitAxis,
@@ -119,6 +138,16 @@ pub enum ClientRequest {
     ScrollPane {
         pane_id: PaneId,
         delta_lines: i32,
+    },
+    SetScrollOffset {
+        pane_id: PaneId,
+        display_offset: usize,
+    },
+    SearchPane {
+        pane_id: PaneId,
+        query: String,
+        case_sensitive: bool,
+        use_regex: bool,
     },
     GetScreen {
         pane_id: PaneId,
@@ -218,6 +247,12 @@ pub enum ServerResponse {
         pane_id: PaneId,
         text: String,
     },
+    SearchResults {
+        pane_id: PaneId,
+        matches: Vec<TerminalSearchMatch>,
+        truncated: bool,
+        error: Option<String>,
+    },
     Status(DaemonStatusInfo),
     Error {
         code: String,
@@ -230,6 +265,7 @@ pub enum ServerResponse {
 pub enum ServerEvent {
     StateChanged(DaemonStateSnapshot),
     ScreenUpdated(TerminalScreen),
+    ScreenDelta(TerminalScreenDelta),
     Notification(NotificationRecord),
     ActivatePane {
         workspace_id: WorkspaceId,
@@ -260,6 +296,20 @@ pub enum ServerMessage {
 
 pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, CodecError> {
     let payload = serde_json::to_vec(value)?;
+    wrap_length_prefixed(&payload)
+}
+
+/// Encodes a `ServerMessage`, using compact run-length binary framing for high-frequency
+/// `ServerEvent::ScreenDelta` frames and standard JSON for control messages.
+pub fn encode_server_message(msg: &ServerMessage) -> Result<Vec<u8>, CodecError> {
+    if let ServerMessage::Event(ServerEvent::ScreenDelta(delta)) = msg {
+        let payload = encode_binary_screen_delta(delta)?;
+        return wrap_length_prefixed(&payload);
+    }
+    encode_frame(msg)
+}
+
+fn wrap_length_prefixed(payload: &[u8]) -> Result<Vec<u8>, CodecError> {
     if payload.len() > DEFAULT_MAX_FRAME_SIZE {
         return Err(CodecError::FrameTooLarge {
             size: payload.len(),
@@ -269,8 +319,275 @@ pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, CodecError> {
     let len = payload.len() as u32;
     let mut out = Vec::with_capacity(4 + payload.len());
     out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(&payload);
+    out.extend_from_slice(payload);
     Ok(out)
+}
+
+fn encode_binary_screen_delta(delta: &TerminalScreenDelta) -> Result<Vec<u8>, CodecError> {
+    let title_bytes = delta.title.as_bytes();
+    if title_bytes.len() > u16::MAX as usize || delta.dirty_rows.len() > u16::MAX as usize {
+        return Err(CodecError::InvalidBinaryFrame("header field overflow"));
+    }
+
+    let mut out = Vec::with_capacity(64 + delta.dirty_rows.len() * 48);
+    out.push(BINARY_SCREEN_DELTA_MAGIC);
+    out.extend_from_slice(delta.pane_id.0.as_bytes());
+    out.extend_from_slice(&delta.seq.to_le_bytes());
+
+    let mut hdr_flags = 0u8;
+    if delta.full {
+        hdr_flags |= 1 << 0;
+    }
+    if delta.cursor.visible {
+        hdr_flags |= 1 << 1;
+    }
+    if delta.bracketed_paste {
+        hdr_flags |= 1 << 2;
+    }
+    out.push(hdr_flags);
+
+    out.extend_from_slice(&delta.cols.to_le_bytes());
+    out.extend_from_slice(&delta.rows.to_le_bytes());
+    out.extend_from_slice(&delta.cursor.col.to_le_bytes());
+    out.extend_from_slice(&delta.cursor.row.to_le_bytes());
+    out.extend_from_slice(&(delta.display_offset.min(u32::MAX as usize) as u32).to_le_bytes());
+    out.extend_from_slice(&(delta.history_size.min(u32::MAX as usize) as u32).to_le_bytes());
+
+    out.extend_from_slice(&(title_bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(title_bytes);
+
+    out.extend_from_slice(&(delta.dirty_rows.len() as u16).to_le_bytes());
+    let mut run_text = String::new();
+
+    for dr in &delta.dirty_rows {
+        out.extend_from_slice(&dr.row.to_le_bytes());
+        // Count runs of identical (fg, bg, flags).
+        let mut runs_pos = out.len();
+        out.extend_from_slice(&0u16.to_le_bytes());
+        let mut run_count = 0u16;
+
+        let mut idx = 0usize;
+        while idx < dr.cells.len() {
+            let first = &dr.cells[idx];
+            let style_bits = first.flags.to_bits();
+            run_text.clear();
+            run_text.push(first.ch);
+            let all_spaces = first.ch == ' ';
+            let mut cell_count = 1u16;
+            idx += 1;
+
+            while idx < dr.cells.len() && cell_count < u16::MAX {
+                let c = &dr.cells[idx];
+                if c.fg != first.fg || c.bg != first.bg || c.flags != first.flags {
+                    break;
+                }
+                if run_text.len() + c.ch.len_utf8() > u16::MAX as usize {
+                    break;
+                }
+                if all_spaces && c.ch != ' ' {
+                    break;
+                }
+                if !all_spaces
+                    && c.ch == ' '
+                    && idx + 11 < dr.cells.len()
+                    && dr.cells[idx..idx + 12].iter().all(|s| {
+                        s.ch == ' ' && s.fg == first.fg && s.bg == first.bg && s.flags == first.flags
+                    })
+                {
+                    break;
+                }
+                run_text.push(c.ch);
+                cell_count += 1;
+                idx += 1;
+            }
+
+            run_count = run_count
+                .checked_add(1)
+                .ok_or(CodecError::InvalidBinaryFrame("too many cell runs"))?;
+            out.extend_from_slice(&[first.fg.r, first.fg.g, first.fg.b]);
+            out.extend_from_slice(&[first.bg.r, first.bg.g, first.bg.b]);
+            let encoded_flags = if all_spaces {
+                style_bits | RUN_ALL_SPACES_FLAG
+            } else {
+                style_bits
+            };
+            out.push(encoded_flags);
+            out.extend_from_slice(&cell_count.to_le_bytes());
+            if !all_spaces {
+                let bytes = run_text.as_bytes();
+                out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+                out.extend_from_slice(bytes);
+            }
+        }
+
+        let rc_bytes = run_count.to_le_bytes();
+        out[runs_pos] = rc_bytes[0];
+        out[runs_pos + 1] = rc_bytes[1];
+        let _ = &mut runs_pos;
+    }
+
+    Ok(out)
+}
+
+fn decode_binary_screen_delta(payload: &[u8]) -> Result<TerminalScreenDelta, CodecError> {
+    struct Cursor<'a> {
+        buf: &'a [u8],
+        pos: usize,
+    }
+    impl<'a> Cursor<'a> {
+        fn take(&mut self, n: usize) -> Result<&'a [u8], CodecError> {
+            let end = self
+                .pos
+                .checked_add(n)
+                .ok_or(CodecError::InvalidBinaryFrame("offset overflow"))?;
+            if end > self.buf.len() {
+                return Err(CodecError::InvalidBinaryFrame("unexpected EOF"));
+            }
+            let slice = &self.buf[self.pos..end];
+            self.pos = end;
+            Ok(slice)
+        }
+        fn u8(&mut self) -> Result<u8, CodecError> {
+            Ok(self.take(1)?[0])
+        }
+        fn u16(&mut self) -> Result<u16, CodecError> {
+            let b = self.take(2)?;
+            Ok(u16::from_le_bytes([b[0], b[1]]))
+        }
+        fn u32(&mut self) -> Result<u32, CodecError> {
+            let b = self.take(4)?;
+            Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        }
+        fn u64(&mut self) -> Result<u64, CodecError> {
+            let b = self.take(8)?;
+            Ok(u64::from_le_bytes([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            ]))
+        }
+    }
+
+    let mut cur = Cursor {
+        buf: payload,
+        pos: 0,
+    };
+    if cur.u8()? != BINARY_SCREEN_DELTA_MAGIC {
+        return Err(CodecError::InvalidBinaryFrame("bad magic"));
+    }
+    let uuid_bytes: [u8; 16] = cur
+        .take(16)?
+        .try_into()
+        .map_err(|_| CodecError::InvalidBinaryFrame("bad pane uuid"))?;
+    let pane_id = PaneId(Uuid::from_bytes(uuid_bytes));
+    let seq = cur.u64()?;
+    let hdr_flags = cur.u8()?;
+    let full = (hdr_flags & (1 << 0)) != 0;
+    let cursor_visible = (hdr_flags & (1 << 1)) != 0;
+    let bracketed_paste = (hdr_flags & (1 << 2)) != 0;
+
+    let cols = cur.u16()?;
+    let rows = cur.u16()?;
+    const MAX_GRID_COLS: u16 = 1024;
+    const MAX_GRID_ROWS: u16 = 512;
+    const MAX_DECODED_CELLS: usize = 524_288;
+    if cols == 0 || rows == 0 || cols > MAX_GRID_COLS || rows > MAX_GRID_ROWS {
+        return Err(CodecError::InvalidBinaryFrame("grid dimensions out of bounds"));
+    }
+    let cursor_col = cur.u16()?;
+    let cursor_row = cur.u16()?;
+    let display_offset = cur.u32()? as usize;
+    let history_size = cur.u32()? as usize;
+
+    let title_len = cur.u16()? as usize;
+    let title = std::str::from_utf8(cur.take(title_len)?)
+        .map_err(|_| CodecError::InvalidBinaryFrame("invalid utf8 in title"))?
+        .to_string();
+
+    let dirty_count = cur.u16()? as usize;
+    if dirty_count > rows as usize {
+        return Err(CodecError::InvalidBinaryFrame("dirty_count exceeds rows"));
+    }
+    if dirty_count.saturating_mul(cols as usize) > MAX_DECODED_CELLS {
+        return Err(CodecError::InvalidBinaryFrame("decoded cell budget exceeded"));
+    }
+    let mut dirty_rows = Vec::with_capacity(dirty_count);
+
+    for _ in 0..dirty_count {
+        let row_idx = cur.u16()?;
+        if row_idx >= rows {
+            return Err(CodecError::InvalidBinaryFrame("dirty row index out of bounds"));
+        }
+        let run_count = cur.u16()? as usize;
+        if run_count > cols as usize {
+            return Err(CodecError::InvalidBinaryFrame("run_count exceeds cols"));
+        }
+        let mut cells = Vec::with_capacity(cols as usize);
+
+        for _ in 0..run_count {
+            let fg_b = cur.take(3)?;
+            let bg_b = cur.take(3)?;
+            let fg = Rgb::new(fg_b[0], fg_b[1], fg_b[2]);
+            let bg = Rgb::new(bg_b[0], bg_b[1], bg_b[2]);
+            let raw_flags = cur.u8()?;
+            let all_spaces = (raw_flags & RUN_ALL_SPACES_FLAG) != 0;
+            let flags = CellFlags::from_bits(raw_flags & !RUN_ALL_SPACES_FLAG);
+            let cell_count = cur.u16()? as usize;
+
+            if cells.len().saturating_add(cell_count) > cols as usize {
+                return Err(CodecError::InvalidBinaryFrame("row cell count overflow"));
+            }
+
+            if all_spaces {
+                for _ in 0..cell_count {
+                    cells.push(TerminalCell {
+                        ch: ' ',
+                        fg,
+                        bg,
+                        flags,
+                    });
+                }
+            } else {
+                let text_len = cur.u16()? as usize;
+                let text = std::str::from_utf8(cur.take(text_len)?)
+                    .map_err(|_| CodecError::InvalidBinaryFrame("invalid utf8 in row run"))?;
+                if text.chars().count() != cell_count {
+                    return Err(CodecError::InvalidBinaryFrame("run char count mismatch"));
+                }
+                for ch in text.chars() {
+                    cells.push(TerminalCell { ch, fg, bg, flags });
+                }
+            }
+        }
+
+        if cells.len() != cols as usize {
+            return Err(CodecError::InvalidBinaryFrame("row width mismatch"));
+        }
+        dirty_rows.push(DirtyRow {
+            row: row_idx,
+            cells,
+        });
+    }
+
+    if cur.pos != payload.len() {
+        return Err(CodecError::InvalidBinaryFrame("trailing bytes in frame"));
+    }
+
+    Ok(TerminalScreenDelta {
+        pane_id,
+        seq,
+        full,
+        cols,
+        rows,
+        display_offset,
+        history_size,
+        cursor: CursorSnapshot {
+            col: cursor_col,
+            row: cursor_row,
+            visible: cursor_visible,
+        },
+        title,
+        bracketed_paste,
+        dirty_rows,
+    })
 }
 
 #[derive(Debug, Default)]
@@ -298,7 +615,7 @@ impl FrameDecoder {
         self.buf.extend_from_slice(bytes);
     }
 
-    pub fn try_decode<T: DeserializeOwned>(&mut self) -> Result<Option<T>, CodecError> {
+    fn take_frame_payload(&mut self) -> Result<Option<Vec<u8>>, CodecError> {
         if self.buf.len() < 4 {
             return Ok(None);
         }
@@ -313,9 +630,29 @@ impl FrameDecoder {
         if self.buf.len() < 4 + len {
             return Ok(None);
         }
-        let payload = &self.buf[4..4 + len];
-        let parsed = serde_json::from_slice(payload)?;
+        let payload = self.buf[4..4 + len].to_vec();
         self.buf.drain(..4 + len);
+        Ok(Some(payload))
+    }
+
+    pub fn try_decode<T: DeserializeOwned>(&mut self) -> Result<Option<T>, CodecError> {
+        let Some(payload) = self.take_frame_payload()? else {
+            return Ok(None);
+        };
+        let parsed = serde_json::from_slice(&payload)?;
         Ok(Some(parsed))
+    }
+
+    pub fn try_decode_server_message(&mut self) -> Result<Option<ServerMessage>, CodecError> {
+        let Some(payload) = self.take_frame_payload()? else {
+            return Ok(None);
+        };
+        let result = if payload.first() == Some(&BINARY_SCREEN_DELTA_MAGIC) {
+            decode_binary_screen_delta(&payload)
+                .map(|delta| ServerMessage::Event(ServerEvent::ScreenDelta(delta)))
+        } else {
+            serde_json::from_slice(&payload).map_err(CodecError::Json)
+        };
+        result.map(Some)
     }
 }

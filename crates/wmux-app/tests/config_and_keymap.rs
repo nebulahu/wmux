@@ -145,3 +145,88 @@ fn startup_guide_setting_defaults_true_and_updates_toml_preserving_keybindings()
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v04_shortcuts_themes_persistence_and_command_palette_fuzzy_matching() {
+    use wmux_app::ui::command_palette::{
+        CommandPaletteState, PaletteCommand, PaletteEntry, PaletteKeyOutcome, fuzzy_score,
+    };
+    use wmux_app::ui::theme::{Theme, ThemeId};
+    use wmux_protocol::model::Rgb;
+
+    // 1. New v0.4 shortcuts map cleanly (FindInPane, CommandPalette, ToggleBroadcastInput).
+    let cfg = AppConfig::default();
+    let mut router = KeymapRouter::new(&cfg);
+    assert_eq!(
+        router.handle_key(&KeyStroke::new("f", Modifiers::CTRL | Modifiers::SHIFT)),
+        KeyOutcome::Action(AppAction::FindInPane)
+    );
+    assert_eq!(
+        router.handle_key(&KeyStroke::new("p", Modifiers::CTRL | Modifiers::SHIFT)),
+        KeyOutcome::Action(AppAction::CommandPalette)
+    );
+    assert_eq!(
+        router.handle_key(&KeyStroke::new("b", Modifiers::CTRL | Modifiers::ALT)),
+        KeyOutcome::Action(AppAction::ToggleBroadcastInput)
+    );
+
+    // 2. Theme switching, light-theme default foreground contrast, and TOML persistence.
+    assert_eq!(ThemeId::parse("catppuccin-mocha"), ThemeId::CatppuccinMocha);
+    assert_eq!(ThemeId::parse("github_light"), ThemeId::GitHubLight);
+    Theme::set_active(ThemeId::GitHubLight);
+    assert!(Theme::active().is_light());
+    assert_eq!(
+        Theme::terminal_fg(Rgb::new(226, 232, 240)),
+        Theme::text_primary()
+    );
+    Theme::set_active(ThemeId::DefaultDark);
+
+    let unique = format!(
+        "wmux-theme-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    let path = dir.join("config.toml");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(&path, "font_size = 15.0\n\n[ai]\nmodel = \"qwen-plus\"\n").unwrap();
+    AppConfig::save_theme_at(&path, "tokyo_night").unwrap();
+    let loaded = AppConfig::from_toml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(loaded.theme, "tokyo_night");
+    assert_eq!(loaded.font_size, 15.0);
+    assert_eq!(loaded.ai.model, "qwen-plus");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 3. Command palette fuzzy scoring & keyboard navigation.
+    let s_exact = fuzzy_score("tokyo", "切换配色主题: Tokyo Night").unwrap();
+    let s_subseq = fuzzy_score("tn", "切换配色主题: Tokyo Night").unwrap();
+    assert!(s_exact > s_subseq);
+    assert!(fuzzy_score("zzz_no_match", "Tokyo Night").is_none());
+
+    let mut palette = CommandPaletteState::default();
+    palette.open_with_entries(vec![
+        PaletteEntry {
+            badge: "动作",
+            title: "搜索当前终端历史".to_string(),
+            subtitle: String::new(),
+            shortcut: Some("Ctrl+Shift+F".to_string()),
+            command: PaletteCommand::PerformAction(AppAction::FindInPane),
+        },
+        PaletteEntry {
+            badge: "主题",
+            title: "切换配色主题: Tokyo Night".to_string(),
+            subtitle: "tokyo_night".to_string(),
+            shortcut: None,
+            command: PaletteCommand::SelectTheme(ThemeId::TokyoNight),
+        },
+    ]);
+    palette.commit_text("tokyo");
+    assert_eq!(palette.filtered_indices.len(), 1);
+    assert_eq!(
+        palette.handle_key("enter", false, false),
+        PaletteKeyOutcome::Execute(PaletteCommand::SelectTheme(ThemeId::TokyoNight))
+    );
+}

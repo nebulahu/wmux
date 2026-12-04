@@ -118,6 +118,9 @@ pub enum AppAction {
     ToggleHelp,
     ToggleAiAgentMode,
     ToggleAiAssistant,
+    FindInPane,
+    CommandPalette,
+    ToggleBroadcastInput,
     FocusDirection(Direction),
     SelectWorkspace(usize),
     Copy,
@@ -223,6 +226,8 @@ pub struct AppConfig {
     pub font_family: String,
     pub font_size: f32,
     pub line_height: f32,
+    #[serde(default = "default_theme_name")]
+    pub theme: String,
     /// Show the quick-start and shortcut guide modal when opening the GUI window.
     pub show_guide_on_startup: bool,
     /// Keep `wmuxd` and background shells running after closing the GUI window (`false` by default:
@@ -238,12 +243,17 @@ pub struct AppConfig {
     pub ai: AiConfig,
 }
 
+fn default_theme_name() -> String {
+    "default_dark".to_string()
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             font_family: "Cascadia Mono".to_string(),
             font_size: 14.0,
             line_height: 1.35,
+            theme: default_theme_name(),
             show_guide_on_startup: true,
             keep_daemon_on_close: false,
             default_shell: None,
@@ -307,9 +317,26 @@ impl AppConfig {
 
     /// Updates `show_guide_on_startup` in a TOML config file while preserving comments and other keys.
     pub fn set_show_guide_on_startup_at(path: &Path, enabled: bool) -> Result<()> {
+        Self::set_root_key_at(
+            path,
+            "show_guide_on_startup",
+            &format!("show_guide_on_startup = {enabled}"),
+        )
+    }
+
+    pub fn save_theme(theme_name: &str) -> Result<()> {
+        Self::save_theme_at(&Self::config_path(), theme_name)
+    }
+
+    /// Updates `theme` in a TOML config file while preserving comments and other keys.
+    pub fn save_theme_at(path: &Path, theme_name: &str) -> Result<()> {
+        let escaped = theme_name.trim().replace('\\', "\\\\").replace('"', "\\\"");
+        Self::set_root_key_at(path, "theme", &format!("theme = \"{escaped}\""))
+    }
+
+    fn set_root_key_at(path: &Path, key: &str, assignment: &str) -> Result<()> {
         let existing = std::fs::read_to_string(path)
             .unwrap_or_else(|_| DEFAULT_CONFIG_TEMPLATE.to_string());
-        let assignment = format!("show_guide_on_startup = {enabled}");
         let mut lines: Vec<String> = existing.lines().map(ToString::to_string).collect();
 
         let mut updated = false;
@@ -329,10 +356,10 @@ impl AppConfig {
                 continue;
             }
             let uncommented = trimmed.trim_start_matches('#').trim_start();
-            if let Some(rest) = uncommented.strip_prefix("show_guide_on_startup")
+            if let Some(rest) = uncommented.strip_prefix(key)
                 && rest.trim_start().starts_with('=')
             {
-                *line = assignment.clone();
+                *line = assignment.to_string();
                 updated = true;
                 break;
             }
@@ -340,8 +367,8 @@ impl AppConfig {
 
         if !updated {
             match first_table_idx {
-                Some(idx) => lines.insert(idx, assignment),
-                None => lines.push(assignment),
+                Some(idx) => lines.insert(idx, assignment.to_string()),
+                None => lines.push(assignment.to_string()),
             }
         }
 
@@ -409,6 +436,8 @@ const DEFAULT_CONFIG_TEMPLATE: &str = r#"# wmux configuration
 font_family = "Cascadia Mono"
 font_size = 14.0
 line_height = 1.35
+# Built-in themes: "default_dark", "catppuccin_mocha", "tokyo_night", "one_dark", "github_light"
+theme = "default_dark"
 
 # Show quick-start & shortcut guide when opening the window:
 show_guide_on_startup = true
@@ -454,7 +483,7 @@ pub struct KeymapRouter {
 impl KeymapRouter {
     pub fn new(config: &AppConfig) -> Self {
         let mut direct = HashMap::new();
-        let defaults: [(&str, &str, AppAction); 18] = [
+        let defaults: [(&str, &str, AppAction); 21] = [
             ("split_right", "ctrl+shift+d", AppAction::SplitRight),
             ("split_down", "ctrl+shift+e", AppAction::SplitDown),
             ("new_tab", "ctrl+shift+t", AppAction::NewTab),
@@ -467,6 +496,9 @@ impl KeymapRouter {
             ("toggle_help", "ctrl+shift+h", AppAction::ToggleHelp),
             ("toggle_ai_agent", "ctrl+shift+i", AppAction::ToggleAiAgentMode),
             ("toggle_ai_assistant", "ctrl+shift+y", AppAction::ToggleAiAssistant),
+            ("find_in_pane", "ctrl+shift+f", AppAction::FindInPane),
+            ("command_palette", "ctrl+shift+p", AppAction::CommandPalette),
+            ("toggle_broadcast", "ctrl+alt+b", AppAction::ToggleBroadcastInput),
             ("copy", "ctrl+shift+c", AppAction::Copy),
             ("paste", "ctrl+shift+v", AppAction::Paste),
             ("focus_left", "alt+left", AppAction::FocusDirection(Direction::Left)),
@@ -520,6 +552,8 @@ impl KeymapRouter {
                 "z" => KeyOutcome::Action(AppAction::ToggleZoom),
                 "x" => KeyOutcome::Action(AppAction::ClosePane),
                 "?" => KeyOutcome::Action(AppAction::ToggleHelp),
+                "/" => KeyOutcome::Action(AppAction::FindInPane),
+                ":" => KeyOutcome::Action(AppAction::CommandPalette),
                 "left" => KeyOutcome::Action(AppAction::FocusDirection(Direction::Left)),
                 "right" => KeyOutcome::Action(AppAction::FocusDirection(Direction::Right)),
                 "up" => KeyOutcome::Action(AppAction::FocusDirection(Direction::Up)),

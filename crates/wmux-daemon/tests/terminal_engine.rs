@@ -138,3 +138,91 @@ fn extracts_osc9_9_and_windows_powershell_cmd_prompt_cwd_changes() {
     assert!(!s4.iter().any(|s| matches!(s, TerminalSignal::CwdChanged(_))));
     assert_eq!(engine.cwd(), Some(p2.as_str()));
 }
+
+#[test]
+fn emits_minimal_dirty_row_deltas_and_full_baseline_on_resize() {
+    let pane_id = PaneId::new();
+    let mut engine = TerminalEngine::new(pane_id, 30, 6);
+    engine.feed(b"row0-static");
+
+    // 1. Initial delta is a full baseline frame.
+    let d1 = engine.take_screen_delta(false).expect("initial full delta");
+    assert!(d1.full);
+    assert_eq!(d1.seq, 1);
+    assert_eq!(d1.dirty_rows.len(), 6);
+
+    let mut client_screen = wmux_protocol::model::TerminalScreen::from_full_delta(&d1).unwrap();
+
+    // 2. No changes -> None (zero redundant IPC frames).
+    assert!(engine.take_screen_delta(false).is_none());
+
+    // 3. Writing on line 1 only marks line 1 dirty (not lines 0, 2, 3, 4, 5).
+    engine.feed(b"\r\nrow1-updated");
+    let d2 = engine.take_screen_delta(false).expect("partial delta");
+    assert!(!d2.full);
+    assert_eq!(d2.seq, 2);
+    assert_eq!(d2.dirty_rows.len(), 1);
+    assert_eq!(d2.dirty_rows[0].row, 1);
+
+    assert!(client_screen.apply_delta(&d2));
+    assert_eq!(client_screen, engine.snapshot_screen());
+
+    // 4. Resize invalidates row dimensions and produces a full baseline delta.
+    engine.resize(40, 8);
+    let d3 = engine.take_screen_delta(false).expect("resize full delta");
+    assert!(d3.full);
+    assert_eq!(d3.seq, 3);
+    assert_eq!(d3.cols, 40);
+    assert_eq!(d3.rows, 8);
+    assert!(client_screen.apply_delta(&d3));
+    assert_eq!(client_screen, engine.snapshot_screen());
+}
+
+#[test]
+fn searches_scrollback_and_screen_with_cjk_columns_case_and_regex() {
+    let pane_id = PaneId::new();
+    let mut engine = TerminalEngine::new(pane_id, 40, 4);
+
+    // Push line 0 into scrollback history by printing 8 lines into a 4-row terminal.
+    engine.feed("中文 Error-404 failed\r\n".as_bytes());
+    for i in 1..=7 {
+        engine.feed(format!("normal log line {i}\r\n").as_bytes());
+    }
+    engine.feed(b"live ERROR-500 active");
+
+    // 1. Case-insensitive literal search finds both history (Error-404) and live (ERROR-500).
+    let (hits, truncated) = engine.search("error-", false, false, 100).unwrap();
+    assert!(!truncated);
+    assert_eq!(hits.len(), 2);
+    // '中'(0..2) + '文'(2..4) + ' '(4..5) -> "Error-" occupies cols 5..11!
+    assert!(hits[0].grid_line < 0, "first match should be in scrollback history");
+    assert_eq!(hits[0].start_col, 5);
+    assert_eq!(hits[0].end_col, 11);
+
+    // 2. Case-sensitive literal search distinguishes Error vs ERROR.
+    let (cs_hits, _) = engine.search("ERROR-", true, false, 100).unwrap();
+    assert_eq!(cs_hits.len(), 1);
+    assert_eq!(cs_hits[0].start_col, 5);
+
+    // 3. Regex search works and invalid regex returns Err without panicking.
+    let (re_hits, _) = engine.search(r"Error-\d{3}", true, true, 100).unwrap();
+    assert_eq!(re_hits.len(), 1);
+    assert_eq!(re_hits[0].start_col, 5);
+    assert_eq!(re_hits[0].end_col, 14);
+    assert!(engine.search("[unclosed", false, true, 100).is_err());
+
+    // 4. Jumping viewport via set_display_offset brings the history match into visible rows 0..4!
+    let target_offset = (2 - hits[0].grid_line).max(0) as usize;
+    engine.set_display_offset(target_offset);
+    let vis_row = hits[0].grid_line + engine.display_offset() as i32;
+    assert!(
+        (0..4).contains(&vis_row),
+        "expected history match to be visible after set_display_offset, got vis_row={vis_row}"
+    );
+
+    // 5. When max_matches truncates, newest visible matches are preserved in chronological order.
+    let (capped, is_trunc) = engine.search("line", false, false, 2).unwrap();
+    assert!(is_trunc);
+    assert_eq!(capped.len(), 2);
+    assert!(capped[0].grid_line < capped[1].grid_line);
+}

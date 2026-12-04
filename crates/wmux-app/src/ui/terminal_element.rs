@@ -1,4 +1,5 @@
 use crate::ui::app_view::WmuxApp;
+use crate::ui::search_bar::VisibleSearchHighlight;
 use crate::ui::terminal_links::DetectedUrl;
 use crate::ui::theme::Theme;
 use gpui::{
@@ -80,8 +81,36 @@ pub fn compute_terminal_metrics(
     measured_m_advance: Option<f32>,
     measured_zero_advance: Option<f32>,
 ) -> TerminalMetrics {
+    compute_terminal_metrics_scaled(
+        origin_x,
+        origin_y,
+        width,
+        height,
+        font_size,
+        line_height_mult,
+        measured_m_advance,
+        measured_zero_advance,
+        1.0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_terminal_metrics_scaled(
+    origin_x: f32,
+    origin_y: f32,
+    width: f32,
+    height: f32,
+    font_size: f32,
+    line_height_mult: f32,
+    measured_m_advance: Option<f32>,
+    measured_zero_advance: Option<f32>,
+    scale_factor: f32,
+) -> TerminalMetrics {
+    let scale = scale_factor.max(1.0);
+    let snap = |v: f32| ((v * scale).round() / scale).max(1.0);
+
     let fallback_cell_w = (font_size * 0.6).max(1.0);
-    let cell_w_f = match (measured_zero_advance, measured_m_advance) {
+    let raw_cell_w = match (measured_zero_advance, measured_m_advance) {
         (Some(z), Some(m)) if z > 1.0 && m > 1.0 => {
             if (m - z).abs() > 1.0 {
                 z
@@ -93,25 +122,101 @@ pub fn compute_terminal_metrics(
         (_, Some(m)) if m > 1.0 => m,
         _ => fallback_cell_w,
     };
+    let cell_w_f = raw_cell_w;
+    let line_h_f = snap((font_size * line_height_mult).ceil());
     let cell_width = px(cell_w_f);
-    let line_height = px((font_size * line_height_mult).ceil().max(1.0));
+    let line_height = px(line_h_f);
 
     let pad_x = 8.0;
     let pad_y = 6.0;
     let usable_w = (width - pad_x * 2.0).max(cell_w_f * 2.0);
-    let usable_h = (height - pad_y * 2.0).max(f32::from(line_height));
+    let usable_h = (height - pad_y * 2.0).max(line_h_f);
     let cols = (usable_w / cell_w_f.max(1.0)).floor().clamp(4.0, 500.0) as u16;
-    let rows = (usable_h / f32::from(line_height).max(1.0))
-        .floor()
-        .clamp(2.0, 200.0) as u16;
+    let rows = (usable_h / line_h_f.max(1.0)).floor().clamp(2.0, 200.0) as u16;
 
     TerminalMetrics {
-        origin: Point::new(px(origin_x + pad_x), px(origin_y + pad_y)),
+        origin: Point::new(px(snap(origin_x + pad_x)), px(snap(origin_y + pad_y))),
         cell_width,
         line_height,
         cols,
         rows,
     }
+}
+
+/// Stroke weights (`0` = none, `1` = light, `2` = heavy) along the four arms of a box-drawing cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoxStrokes {
+    pub left: u8,
+    pub right: u8,
+    pub up: u8,
+    pub down: u8,
+}
+
+impl BoxStrokes {
+    pub const fn new(left: u8, right: u8, up: u8, down: u8) -> Self {
+        Self {
+            left,
+            right,
+            up,
+            down,
+        }
+    }
+}
+
+/// Maps common Unicode box-drawing characters (`U+2500..=U+257F`) to pixel-exact stroke segments
+/// so borders in TUI apps (Claude Code, btop, lazygit, tmux) render without subpixel gaps.
+pub fn box_drawing_strokes(ch: char) -> Option<BoxStrokes> {
+    Some(match ch {
+        '─' | '╌' | '┄' | '┈' => BoxStrokes::new(1, 1, 0, 0),
+        '━' | '╍' | '┅' | '┉' | '═' => BoxStrokes::new(2, 2, 0, 0),
+        '│' | '╎' | '┆' | '┊' => BoxStrokes::new(0, 0, 1, 1),
+        '┃' | '╏' | '┇' | '┋' | '║' => BoxStrokes::new(0, 0, 2, 2),
+        '┌' | '╭' => BoxStrokes::new(0, 1, 0, 1),
+        '┍' => BoxStrokes::new(0, 2, 0, 1),
+        '┎' => BoxStrokes::new(0, 1, 0, 2),
+        '┏' | '╔' => BoxStrokes::new(0, 2, 0, 2),
+        '┐' | '╮' => BoxStrokes::new(1, 0, 0, 1),
+        '┑' => BoxStrokes::new(2, 0, 0, 1),
+        '┒' => BoxStrokes::new(1, 0, 0, 2),
+        '┓' | '╗' => BoxStrokes::new(2, 0, 0, 2),
+        '└' | '╰' => BoxStrokes::new(0, 1, 1, 0),
+        '┕' => BoxStrokes::new(0, 2, 1, 0),
+        '┖' => BoxStrokes::new(0, 1, 2, 0),
+        '┗' | '╚' => BoxStrokes::new(0, 2, 2, 0),
+        '┘' | '╯' => BoxStrokes::new(1, 0, 1, 0),
+        '┙' => BoxStrokes::new(2, 0, 1, 0),
+        '┚' => BoxStrokes::new(1, 0, 2, 0),
+        '┛' | '╝' => BoxStrokes::new(2, 0, 2, 0),
+        '├' => BoxStrokes::new(0, 1, 1, 1),
+        '┝' => BoxStrokes::new(0, 2, 1, 1),
+        '┠' => BoxStrokes::new(0, 1, 2, 2),
+        '┣' | '╠' => BoxStrokes::new(0, 2, 2, 2),
+        '┤' => BoxStrokes::new(1, 0, 1, 1),
+        '┥' => BoxStrokes::new(2, 0, 1, 1),
+        '┨' => BoxStrokes::new(1, 0, 2, 2),
+        '┫' | '╣' => BoxStrokes::new(2, 0, 2, 2),
+        '┬' => BoxStrokes::new(1, 1, 0, 1),
+        '┯' => BoxStrokes::new(2, 2, 0, 1),
+        '┰' => BoxStrokes::new(1, 1, 0, 2),
+        '┳' | '╦' => BoxStrokes::new(2, 2, 0, 2),
+        '┴' => BoxStrokes::new(1, 1, 1, 0),
+        '┷' => BoxStrokes::new(2, 2, 1, 0),
+        '┸' => BoxStrokes::new(1, 1, 2, 0),
+        '┻' | '╩' => BoxStrokes::new(2, 2, 2, 0),
+        '┼' => BoxStrokes::new(1, 1, 1, 1),
+        '┿' => BoxStrokes::new(2, 2, 1, 1),
+        '╂' => BoxStrokes::new(1, 1, 2, 2),
+        '╋' | '╬' => BoxStrokes::new(2, 2, 2, 2),
+        '╴' => BoxStrokes::new(1, 0, 0, 0),
+        '╵' => BoxStrokes::new(0, 0, 1, 0),
+        '╶' => BoxStrokes::new(0, 1, 0, 0),
+        '╷' => BoxStrokes::new(0, 0, 0, 1),
+        '╸' => BoxStrokes::new(2, 0, 0, 0),
+        '╹' => BoxStrokes::new(0, 0, 2, 0),
+        '╺' => BoxStrokes::new(0, 2, 0, 0),
+        '╻' => BoxStrokes::new(0, 0, 0, 2),
+        _ => return None,
+    })
 }
 
 /// Splits a terminal row into cell-anchored narrow and wide segments so every
@@ -125,7 +230,11 @@ pub fn build_row_segments(row: &[TerminalCell]) -> Vec<RowSegment> {
         if cell.flags.wide_spacer {
             continue;
         }
-        let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
+        let ch = if cell.ch == '\0' || box_drawing_strokes(cell.ch).is_some() {
+            ' '
+        } else {
+            cell.ch
+        };
         let ch_len = ch.len_utf8();
 
         if cell.flags.wide {
@@ -283,6 +392,7 @@ pub struct TerminalCanvas {
     is_active: bool,
     cursor_blink_visible: bool,
     selection: Option<GridSelection>,
+    search_highlights: Vec<VisibleSearchHighlight>,
     hovered_link: Option<DetectedUrl>,
     ime_preedit: Option<String>,
     focus_handle: FocusHandle,
@@ -316,12 +426,18 @@ impl TerminalCanvas {
             is_active,
             cursor_blink_visible,
             selection,
+            search_highlights: Vec::new(),
             hovered_link,
             ime_preedit,
             focus_handle,
             app_entity,
             on_metrics,
         }
+    }
+
+    pub fn with_search_highlights(mut self, highlights: Vec<VisibleSearchHighlight>) -> Self {
+        self.search_highlights = highlights;
+        self
     }
 }
 
@@ -379,7 +495,7 @@ impl Element for TerminalCanvas {
             .ok()
             .map(|s| f32::from(s.width));
 
-        let metrics = compute_terminal_metrics(
+        let metrics = compute_terminal_metrics_scaled(
             f32::from(bounds.origin.x),
             f32::from(bounds.origin.y),
             f32::from(bounds.size.width),
@@ -388,6 +504,7 @@ impl Element for TerminalCanvas {
             self.line_height_mult,
             measured_m,
             measured_zero,
+            window.scale_factor(),
         );
         (self.on_metrics)(self.pane_id, metrics);
         Some(metrics)
@@ -468,6 +585,24 @@ impl Element for TerminalCanvas {
             }
         }
 
+        // 1b. Paint visible search match highlights across matched cells.
+        for hl in &self.search_highlights {
+            let y = origin.y + line_h * hl.row as f32;
+            if y + line_h > bounds.bottom() + px(2.0) || hl.end_col <= hl.start_col {
+                continue;
+            }
+            let rect = Bounds::new(
+                Point::new(origin.x + cell_w * hl.start_col as f32, y),
+                Size::new(cell_w * (hl.end_col - hl.start_col) as f32, line_h),
+            );
+            let color = if hl.is_current {
+                Theme::search_active_bg()
+            } else {
+                Theme::search_match_bg()
+            };
+            window.paint_quad(fill(rect, color));
+        }
+
         // 2. Paint text lines with cell-anchored DirectWrite shaping & CJK fallback.
         for (row_idx, row) in screen.rows_data.iter().enumerate() {
             let y = origin.y + line_h * row_idx as f32;
@@ -486,12 +621,12 @@ impl Element for TerminalCanvas {
                     .map(|r| TextRun {
                         len: r.byte_len,
                         font: make_font(self.font_family.clone(), r.bold, r.italic),
-                        color: Theme::from_rgb(r.fg),
+                        color: Theme::terminal_fg(r.fg),
                         background_color: None,
                         underline: if r.underline {
                             Some(UnderlineStyle {
                                 thickness: px(1.0),
-                                color: Some(Theme::from_rgb(r.fg)),
+                                color: Some(Theme::terminal_fg(r.fg)),
                                 wavy: false,
                             })
                         } else {
@@ -509,6 +644,79 @@ impl Element for TerminalCanvas {
                 );
                 let x = origin.x + cell_w * segment.start_col as f32;
                 let _ = shaped.paint(Point::new(x, y), line_h, window, cx);
+            }
+
+            // 2b. Paint seamless pixel-aligned box-drawing strokes across cell boundaries.
+            let cw_f = f32::from(cell_w);
+            let lh_f = f32::from(line_h);
+            for (col_idx, cell) in row.iter().enumerate() {
+                let Some(strokes) = box_drawing_strokes(cell.ch) else {
+                    continue;
+                };
+                let color = Theme::terminal_fg(cell.fg);
+                let x0 = f32::from(origin.x) + cw_f * col_idx as f32;
+                let y0 = f32::from(y);
+                let mid_x = x0 + cw_f * 0.5;
+                let mid_y = y0 + lh_f * 0.5;
+
+                let stroke_px = |w: u8| if w >= 2 { 2.0f32 } else { 1.0f32 };
+                if strokes.left > 0 && strokes.right > 0 && strokes.left == strokes.right {
+                    let th = stroke_px(strokes.left);
+                    window.paint_quad(fill(
+                        Bounds::new(Point::new(px(x0), px(mid_y - th * 0.5)), Size::new(px(cw_f), px(th))),
+                        color,
+                    ));
+                } else {
+                    if strokes.left > 0 {
+                        let th = stroke_px(strokes.left);
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                Point::new(px(x0), px(mid_y - th * 0.5)),
+                                Size::new(px(cw_f * 0.5 + th * 0.5), px(th)),
+                            ),
+                            color,
+                        ));
+                    }
+                    if strokes.right > 0 {
+                        let th = stroke_px(strokes.right);
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                Point::new(px(mid_x - th * 0.5), px(mid_y - th * 0.5)),
+                                Size::new(px(cw_f * 0.5 + th * 0.5), px(th)),
+                            ),
+                            color,
+                        ));
+                    }
+                }
+
+                if strokes.up > 0 && strokes.down > 0 && strokes.up == strokes.down {
+                    let th = stroke_px(strokes.up);
+                    window.paint_quad(fill(
+                        Bounds::new(Point::new(px(mid_x - th * 0.5), px(y0)), Size::new(px(th), px(lh_f))),
+                        color,
+                    ));
+                } else {
+                    if strokes.up > 0 {
+                        let th = stroke_px(strokes.up);
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                Point::new(px(mid_x - th * 0.5), px(y0)),
+                                Size::new(px(th), px(lh_f * 0.5 + th * 0.5)),
+                            ),
+                            color,
+                        ));
+                    }
+                    if strokes.down > 0 {
+                        let th = stroke_px(strokes.down);
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                Point::new(px(mid_x - th * 0.5), px(mid_y - th * 0.5)),
+                                Size::new(px(th), px(lh_f * 0.5 + th * 0.5)),
+                            ),
+                            color,
+                        ));
+                    }
+                }
             }
 
             if let Some(link) = &self.hovered_link

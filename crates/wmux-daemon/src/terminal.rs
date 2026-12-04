@@ -5,7 +5,10 @@ use alacritty_terminal::term::cell::Flags as AlacrittyFlags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 use std::sync::{Arc, Mutex};
-use wmux_protocol::model::{CellFlags, CursorSnapshot, PaneId, Rgb, TerminalCell, TerminalScreen};
+use wmux_protocol::model::{
+    CellFlags, CursorSnapshot, DirtyRow, PaneId, Rgb, TerminalCell, TerminalScreen,
+    TerminalScreenDelta, TerminalSearchMatch,
+};
 
 const DEFAULT_FG: Rgb = Rgb::new(226, 232, 240);
 const DEFAULT_BG: Rgb = Rgb::new(15, 18, 25);
@@ -248,6 +251,17 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct LastSentMeta {
+    cols: u16,
+    rows: u16,
+    display_offset: usize,
+    history_size: usize,
+    cursor: CursorSnapshot,
+    title: String,
+    bracketed_paste: bool,
+}
+
 pub struct TerminalEngine {
     pane_id: PaneId,
     cols: u16,
@@ -258,6 +272,9 @@ pub struct TerminalEngine {
     osc_scanner: OscScanner,
     title: String,
     cwd: Option<String>,
+    seq: u64,
+    last_row_hashes: Vec<u64>,
+    last_sent_meta: Option<LastSentMeta>,
 }
 
 impl TerminalEngine {
@@ -284,6 +301,9 @@ impl TerminalEngine {
             osc_scanner: OscScanner::new(),
             title: String::new(),
             cwd: None,
+            seq: 0,
+            last_row_hashes: Vec::new(),
+            last_sent_meta: None,
         }
     }
 
@@ -348,6 +368,102 @@ impl TerminalEngine {
 
     pub fn scroll_to_bottom(&mut self) {
         self.term.scroll_display(Scroll::Bottom);
+    }
+
+    pub fn set_display_offset(&mut self, target_offset: usize) {
+        let clamped = target_offset.min(self.term.grid().history_size());
+        let current = self.term.grid().display_offset();
+        let delta = clamped as i32 - current as i32;
+        if delta != 0 {
+            self.term.scroll_display(Scroll::Delta(delta));
+        }
+    }
+
+    pub fn search(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        use_regex: bool,
+        max_matches: usize,
+    ) -> Result<(Vec<TerminalSearchMatch>, bool), String> {
+        if query.is_empty() || max_matches == 0 {
+            return Ok((Vec::new(), false));
+        }
+        let pattern = if use_regex {
+            query.to_string()
+        } else {
+            regex::escape(query)
+        };
+        let re = regex::RegexBuilder::new(&pattern)
+            .case_insensitive(!case_sensitive)
+            .size_limit(1 << 20)
+            .build()
+            .map_err(|e| e.to_string())?;
+
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let screen_lines = grid.screen_lines() as i32;
+        let history = grid.history_size() as i32;
+
+        let mut matches = Vec::new();
+        let mut truncated = false;
+        let mut line_str = String::with_capacity(cols);
+        let mut spans: Vec<(usize, usize, u16, u16)> = Vec::with_capacity(cols);
+
+        // Scan newest-first (live screen bottom -> older scrollback) so `max_matches` always
+        // preserves the most recent visible hits, then reverse into chronological order.
+        'lines: for l in ((-history)..screen_lines).rev() {
+            line_str.clear();
+            spans.clear();
+            for c in 0..cols {
+                let cell = &grid[Point::new(Line(l), Column(c))];
+                if cell.flags.contains(AlacrittyFlags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                let b_start = line_str.len();
+                line_str.push(ch);
+                let b_end = line_str.len();
+                let w = if cell.flags.contains(AlacrittyFlags::WIDE_CHAR) {
+                    2u16
+                } else {
+                    1u16
+                };
+                spans.push((b_start, b_end, c as u16, (c as u16 + w).min(cols as u16)));
+            }
+
+            let trimmed = line_str.trim_end();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut row_hits = Vec::new();
+            for m in re.find_iter(trimmed) {
+                if m.start() >= m.end() {
+                    continue;
+                }
+                let Some(first_span) = spans.iter().find(|s| s.1 > m.start()) else {
+                    continue;
+                };
+                let Some(last_span) = spans.iter().rev().find(|s| s.0 < m.end()) else {
+                    continue;
+                };
+                row_hits.push(TerminalSearchMatch {
+                    grid_line: l,
+                    start_col: first_span.2,
+                    end_col: last_span.3,
+                });
+            }
+            for hit in row_hits.into_iter().rev() {
+                matches.push(hit);
+                if matches.len() >= max_matches {
+                    truncated = true;
+                    break 'lines;
+                }
+            }
+        }
+
+        matches.reverse();
+        Ok((matches, truncated))
     }
 
     pub fn display_offset(&self) -> usize {
@@ -422,6 +538,7 @@ impl TerminalEngine {
 
         TerminalScreen {
             pane_id: self.pane_id,
+            seq: self.seq,
             cols: cols as u16,
             rows: rows as u16,
             display_offset,
@@ -435,6 +552,114 @@ impl TerminalEngine {
             title: self.title.clone(),
             bracketed_paste: self.term.mode().contains(TermMode::BRACKETED_PASTE),
         }
+    }
+
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// Captures a full `TerminalScreen`. Initializes the delta baseline only when no delta
+    /// sequence has been emitted yet (`seq == 0`), avoiding clobbering in-flight coalesced diffs
+    /// for existing subscribers.
+    pub fn snapshot_screen_and_sync(&mut self) -> TerminalScreen {
+        if self.seq == 0 {
+            self.seq = 1;
+            let screen = self.snapshot_screen();
+            self.last_row_hashes = screen.rows_data.iter().map(|r| hash_row(r)).collect();
+            self.last_sent_meta = Some(LastSentMeta {
+                cols: screen.cols,
+                rows: screen.rows,
+                display_offset: screen.display_offset,
+                history_size: screen.history_size,
+                cursor: screen.cursor,
+                title: screen.title.clone(),
+                bracketed_paste: screen.bracketed_paste,
+            });
+            return screen;
+        }
+        self.snapshot_screen()
+    }
+
+    /// Computes a dirty-row `TerminalScreenDelta` since the last emitted delta or synced snapshot.
+    /// Returns `None` when neither visible cells nor metadata changed (unless `force_full` is set).
+    pub fn take_screen_delta(&mut self, force_full: bool) -> Option<TerminalScreenDelta> {
+        let screen = self.snapshot_screen();
+        let row_hashes: Vec<u64> = screen.rows_data.iter().map(|r| hash_row(r)).collect();
+        let meta = LastSentMeta {
+            cols: screen.cols,
+            rows: screen.rows,
+            display_offset: screen.display_offset,
+            history_size: screen.history_size,
+            cursor: screen.cursor,
+            title: screen.title.clone(),
+            bracketed_paste: screen.bracketed_paste,
+        };
+
+        let need_full = force_full
+            || self
+                .last_sent_meta
+                .as_ref()
+                .is_none_or(|prev| prev.cols != meta.cols || prev.rows != meta.rows)
+            || self.last_row_hashes.len() != row_hashes.len();
+
+        if need_full {
+            self.seq = self.seq.wrapping_add(1);
+            let dirty_rows = screen
+                .rows_data
+                .into_iter()
+                .enumerate()
+                .map(|(idx, cells)| DirtyRow {
+                    row: idx as u16,
+                    cells,
+                })
+                .collect();
+            self.last_row_hashes = row_hashes;
+            self.last_sent_meta = Some(meta);
+            return Some(TerminalScreenDelta {
+                pane_id: self.pane_id,
+                seq: self.seq,
+                full: true,
+                cols: screen.cols,
+                rows: screen.rows,
+                display_offset: screen.display_offset,
+                history_size: screen.history_size,
+                cursor: screen.cursor,
+                title: screen.title,
+                bracketed_paste: screen.bracketed_paste,
+                dirty_rows,
+            });
+        }
+
+        let mut dirty_rows = Vec::new();
+        for (idx, (cells, &h)) in screen.rows_data.into_iter().zip(row_hashes.iter()).enumerate() {
+            if self.last_row_hashes[idx] != h {
+                dirty_rows.push(DirtyRow {
+                    row: idx as u16,
+                    cells,
+                });
+            }
+        }
+
+        if dirty_rows.is_empty() && self.last_sent_meta.as_ref() == Some(&meta) {
+            return None;
+        }
+
+        self.seq = self.seq.wrapping_add(1);
+        self.last_row_hashes = row_hashes;
+        self.last_sent_meta = Some(meta);
+        Some(TerminalScreenDelta {
+            pane_id: self.pane_id,
+            seq: self.seq,
+            full: false,
+            cols: screen.cols,
+            rows: screen.rows,
+            display_offset: screen.display_offset,
+            history_size: screen.history_size,
+            cursor: screen.cursor,
+            title: screen.title,
+            bracketed_paste: screen.bracketed_paste,
+            dirty_rows,
+        })
     }
 
     pub fn capture_text(&self, max_lines: Option<usize>) -> String {
@@ -505,6 +730,29 @@ pub fn extract_windows_prompt_cwd(line: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+fn hash_row(cells: &[TerminalCell]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for c in cells {
+        for &b in &(c.ch as u32).to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        for &b in &[
+            c.fg.r,
+            c.fg.g,
+            c.fg.b,
+            c.bg.r,
+            c.bg.g,
+            c.bg.b,
+            c.flags.to_bits(),
+        ] {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
 }
 
 fn resolve_color(color: Color) -> Rgb {

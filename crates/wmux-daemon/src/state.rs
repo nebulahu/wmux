@@ -47,6 +47,7 @@ struct LivePane {
     agent_status: AgentStatus,
     status_message: Option<String>,
     unread: bool,
+    coalesce_scheduled: bool,
     terminal: TerminalEngine,
     pty: Option<Box<dyn PtyHandle>>,
 }
@@ -445,6 +446,51 @@ impl InnerState {
         tab.active_pane == pane_id
     }
 
+    fn has_event_subscribers(&self) -> bool {
+        self.clients.values().any(|c| c.events_tx.is_some())
+    }
+
+    fn is_pane_in_visible_tab(&self, pane_id: PaneId) -> bool {
+        let Some(active_ws) = self.active_workspace else {
+            return false;
+        };
+        let Some(ws) = self.workspaces.get(&active_ws) else {
+            return false;
+        };
+        let Some(tab) = self.tabs.get(&ws.active_tab) else {
+            return false;
+        };
+        tab.layout.pane_ids().contains(&pane_id)
+    }
+
+    fn emit_active_tab_deltas(&mut self) {
+        if !self.has_event_subscribers() {
+            return;
+        }
+        let Some(ws_id) = self.active_workspace else {
+            return;
+        };
+        let Some(active_tab) = self.workspaces.get(&ws_id).map(|w| w.active_tab) else {
+            return;
+        };
+        let pane_ids = self
+            .tabs
+            .get(&active_tab)
+            .map(|t| t.layout.pane_ids())
+            .unwrap_or_default();
+        let mut deltas = Vec::new();
+        for pid in pane_ids {
+            if let Some(pane) = self.panes.get_mut(&pid)
+                && let Some(delta) = pane.terminal.take_screen_delta(false)
+            {
+                deltas.push(delta);
+            }
+        }
+        for delta in deltas {
+            self.broadcast(ServerEvent::ScreenDelta(delta));
+        }
+    }
+
     fn broadcast(&self, event: ServerEvent) {
         for client in self.clients.values() {
             if let Some(tx) = &client.events_tx {
@@ -586,6 +632,7 @@ impl DaemonService {
                             agent_status: AgentStatus::Idle,
                             status_message: None,
                             unread: false,
+                            coalesce_scheduled: false,
                             terminal: term,
                             pty: None,
                         },
@@ -723,6 +770,7 @@ impl DaemonService {
         }
         let state = guard.state_snapshot();
         guard.broadcast(ServerEvent::StateChanged(state));
+        guard.emit_active_tab_deltas();
         guard.broadcast(ServerEvent::ActivatePane {
             workspace_id,
             tab_id,
@@ -833,17 +881,17 @@ impl DaemonService {
     async fn handle_pty_output(&self, pane_id: PaneId, bytes: &[u8]) {
         let mut git_probe_target: Option<(WorkspaceId, String)> = None;
         let mut toast_to_send: Option<NotificationRecord> = None;
+        let mut schedule_coalesce = false;
 
         {
             let mut guard = self.inner.lock().await;
             let actively_viewed = guard.is_pane_actively_viewed(pane_id);
-            let (ws_id, tab_id, signals, screen) = {
+            let (ws_id, tab_id, signals) = {
                 let Some(pane) = guard.panes.get_mut(&pane_id) else {
                     return;
                 };
                 let signals = pane.terminal.feed(bytes);
-                let screen = pane.terminal.snapshot_screen();
-                (pane.workspace_id, pane.tab_id, signals, screen)
+                (pane.workspace_id, pane.tab_id, signals)
             };
 
             let mut state_dirty = false;
@@ -919,11 +967,27 @@ impl DaemonService {
                 }
             }
 
-            guard.broadcast(ServerEvent::ScreenUpdated(screen));
+            if guard.is_pane_in_visible_tab(pane_id)
+                && guard.has_event_subscribers()
+                && let Some(pane) = guard.panes.get_mut(&pane_id)
+                && !pane.coalesce_scheduled
+            {
+                pane.coalesce_scheduled = true;
+                schedule_coalesce = true;
+            }
+
             if state_dirty {
                 let state = guard.state_snapshot();
                 guard.broadcast(ServerEvent::StateChanged(state));
             }
+        }
+
+        if schedule_coalesce {
+            let service = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                service.flush_coalesced_screen(pane_id).await;
+            });
         }
 
         if let Some((ws_id, cwd)) = git_probe_target {
@@ -935,11 +999,40 @@ impl DaemonService {
         }
     }
 
+    async fn flush_coalesced_screen(&self, pane_id: PaneId) {
+        let mut guard = self.inner.lock().await;
+        let visible = guard.is_pane_in_visible_tab(pane_id) && guard.has_event_subscribers();
+        let delta = if let Some(pane) = guard.panes.get_mut(&pane_id) {
+            pane.coalesce_scheduled = false;
+            if visible {
+                pane.terminal.take_screen_delta(false)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(delta) = delta {
+            guard.broadcast(ServerEvent::ScreenDelta(delta));
+        }
+    }
+
     async fn handle_pty_exited(&self, pane_id: PaneId, code: Option<i32>) {
         let mut guard = self.inner.lock().await;
+        let visible = guard.is_pane_in_visible_tab(pane_id) && guard.has_event_subscribers();
+        let mut exit_delta = None;
         if let Some(pane) = guard.panes.get_mut(&pane_id) {
             pane.lifecycle = PaneLifecycle::Exited { code };
             pane.pty = None;
+            pane.coalesce_scheduled = false;
+            if visible {
+                exit_delta = pane.terminal.take_screen_delta(false);
+            }
+        }
+        if let Some(delta) = exit_delta {
+            guard.broadcast(ServerEvent::ScreenDelta(delta));
+        }
+        if guard.panes.contains_key(&pane_id) {
             let state = guard.state_snapshot();
             guard.broadcast(ServerEvent::StateChanged(state));
         }
@@ -1037,6 +1130,7 @@ impl DaemonService {
                     agent_status: AgentStatus::Idle,
                     status_message: None,
                     unread: false,
+                    coalesce_scheduled: false,
                     terminal: term,
                     pty: None,
                 };
@@ -1147,9 +1241,10 @@ impl DaemonService {
                     return err_not_found("workspace");
                 }
                 self.ensure_workspace_awake(workspace_id).await;
-                let guard = self.inner.lock().await;
+                let mut guard = self.inner.lock().await;
                 let state = guard.state_snapshot();
                 guard.broadcast(ServerEvent::StateChanged(state.clone()));
+                guard.emit_active_tab_deltas();
                 persist_needed = true;
                 ServerResponse::State(state)
             }
@@ -1177,11 +1272,84 @@ impl DaemonService {
                 if let Some(ws_id) = next_active_ws {
                     self.ensure_workspace_awake(ws_id).await;
                 }
-                let guard = self.inner.lock().await;
+                let mut guard = self.inner.lock().await;
                 let state = guard.state_snapshot();
                 guard.broadcast(ServerEvent::StateChanged(state));
+                guard.emit_active_tab_deltas();
                 persist_needed = true;
                 ServerResponse::Ack
+            }
+            ClientRequest::ReorderTopTab {
+                tab_id,
+                target_index,
+            } => {
+                let mut guard = self.inner.lock().await;
+                let Some(cur_pos) = guard.top_tab_order.iter().position(|id| *id == tab_id) else {
+                    return err_not_found("tab");
+                };
+                let item = guard.top_tab_order.remove(cur_pos);
+                let dst = target_index.min(guard.top_tab_order.len());
+                guard.top_tab_order.insert(dst, item);
+                let state = guard.state_snapshot();
+                guard.broadcast(ServerEvent::StateChanged(state.clone()));
+                persist_needed = true;
+                ServerResponse::State(state)
+            }
+            ClientRequest::ReorderWorkspace {
+                top_tab_id,
+                workspace_id,
+                target_index,
+            } => {
+                let mut guard = self.inner.lock().await;
+                if !guard.workspaces.contains_key(&workspace_id) {
+                    return err_not_found("workspace");
+                }
+                let resolved_top = top_tab_id
+                    .filter(|tid| {
+                        guard
+                            .top_tabs
+                            .get(tid)
+                            .is_some_and(|tt| tt.workspace_order.contains(&workspace_id))
+                    })
+                    .or_else(|| guard.find_top_tab_for_workspace(workspace_id));
+                if let Some(tid) = resolved_top
+                    && let Some(tt) = guard.top_tabs.get_mut(&tid)
+                    && let Some(cur_pos) = tt.workspace_order.iter().position(|id| *id == workspace_id)
+                {
+                    let item = tt.workspace_order.remove(cur_pos);
+                    let dst = target_index.min(tt.workspace_order.len());
+                    tt.workspace_order.insert(dst, item);
+                } else if let Some(cur_pos) = guard
+                    .workspace_order
+                    .iter()
+                    .position(|id| *id == workspace_id)
+                {
+                    let item = guard.workspace_order.remove(cur_pos);
+                    let dst = target_index.min(guard.workspace_order.len());
+                    guard.workspace_order.insert(dst, item);
+                }
+                // Sync global workspace_order with top_tabs order for clean snapshot serialization.
+                let mut synced = Vec::with_capacity(guard.workspace_order.len());
+                for tid in &guard.top_tab_order {
+                    if let Some(tt) = guard.top_tabs.get(tid) {
+                        for wid in &tt.workspace_order {
+                            if !synced.contains(wid) {
+                                synced.push(*wid);
+                            }
+                        }
+                    }
+                }
+                for wid in &guard.workspace_order {
+                    if !synced.contains(wid) {
+                        synced.push(*wid);
+                    }
+                }
+                guard.workspace_order = synced;
+
+                let state = guard.state_snapshot();
+                guard.broadcast(ServerEvent::StateChanged(state.clone()));
+                persist_needed = true;
+                ServerResponse::State(state)
             }
             ClientRequest::CreateTab {
                 workspace_id,
@@ -1250,6 +1418,7 @@ impl DaemonService {
                     agent_status: AgentStatus::Idle,
                     status_message: None,
                     unread: false,
+                    coalesce_scheduled: false,
                     terminal: term,
                     pty: None,
                 };
@@ -1391,9 +1560,10 @@ impl DaemonService {
                 if let Some(ws_id) = maybe_ws_id {
                     self.ensure_workspace_awake(ws_id).await;
                 }
-                let guard = self.inner.lock().await;
+                let mut guard = self.inner.lock().await;
                 let state = guard.state_snapshot();
                 guard.broadcast(ServerEvent::StateChanged(state.clone()));
+                guard.emit_active_tab_deltas();
                 persist_needed = true;
                 ServerResponse::State(state)
             }
@@ -1469,9 +1639,10 @@ impl DaemonService {
                 if let Some(ws_id) = next_active_ws {
                     self.ensure_workspace_awake(ws_id).await;
                 }
-                let guard = self.inner.lock().await;
+                let mut guard = self.inner.lock().await;
                 let state = guard.state_snapshot();
                 guard.broadcast(ServerEvent::StateChanged(state));
+                guard.emit_active_tab_deltas();
                 persist_needed = true;
                 ServerResponse::Ack
             }
@@ -1518,6 +1689,7 @@ impl DaemonService {
                     agent_status: AgentStatus::Idle,
                     status_message: None,
                     unread: false,
+                    coalesce_scheduled: false,
                     terminal: term,
                     pty: None,
                 };
@@ -1595,9 +1767,10 @@ impl DaemonService {
                 if let Some(ws_id) = next_active_ws {
                     self.ensure_workspace_awake(ws_id).await;
                 }
-                let guard = self.inner.lock().await;
+                let mut guard = self.inner.lock().await;
                 let state = guard.state_snapshot();
                 guard.broadcast(ServerEvent::StateChanged(state));
+                guard.emit_active_tab_deltas();
                 persist_needed = true;
                 ServerResponse::Ack
             }
@@ -1624,9 +1797,10 @@ impl DaemonService {
                     ws_id
                 };
                 self.ensure_workspace_awake(ws_id).await;
-                let guard = self.inner.lock().await;
+                let mut guard = self.inner.lock().await;
                 let state = guard.state_snapshot();
                 guard.broadcast(ServerEvent::StateChanged(state.clone()));
+                guard.emit_active_tab_deltas();
                 ServerResponse::State(state)
             }
             ClientRequest::FocusDirection { tab_id, direction } => {
@@ -1705,21 +1879,22 @@ impl DaemonService {
                 if let Some(pty) = &pane.pty {
                     let _ = pty.resize(cols, rows);
                 }
-                let screen = pane.terminal.snapshot_screen();
-                guard.broadcast(ServerEvent::ScreenUpdated(screen));
+                if let Some(delta) = pane.terminal.take_screen_delta(false) {
+                    guard.broadcast(ServerEvent::ScreenDelta(delta));
+                }
                 ServerResponse::Ack
             }
             ClientRequest::SendInput { pane_id, data } => {
                 self.ensure_pane_awake(pane_id).await;
                 let mut guard = self.inner.lock().await;
-                let mut snapped_screen = None;
+                let mut snapped_delta = None;
                 {
                     let Some(pane) = guard.panes.get_mut(&pane_id) else {
                         return err_not_found("pane");
                     };
                     if pane.terminal.display_offset() > 0 {
                         pane.terminal.scroll_to_bottom();
-                        snapped_screen = Some(pane.terminal.snapshot_screen());
+                        snapped_delta = pane.terminal.take_screen_delta(false);
                     }
                     if let Some(pty) = &pane.pty
                         && let Err(err) = pty.write(&data)
@@ -1730,8 +1905,8 @@ impl DaemonService {
                         };
                     }
                 }
-                if let Some(screen) = snapped_screen {
-                    guard.broadcast(ServerEvent::ScreenUpdated(screen));
+                if let Some(delta) = snapped_delta {
+                    guard.broadcast(ServerEvent::ScreenDelta(delta));
                 }
                 ServerResponse::Ack
             }
@@ -1744,16 +1919,60 @@ impl DaemonService {
                     return err_not_found("pane");
                 };
                 pane.terminal.scroll(delta_lines);
+                let delta = pane.terminal.take_screen_delta(false);
                 let screen = pane.terminal.snapshot_screen();
-                guard.broadcast(ServerEvent::ScreenUpdated(screen.clone()));
+                if let Some(delta) = delta {
+                    guard.broadcast(ServerEvent::ScreenDelta(delta));
+                }
                 ServerResponse::Screen(screen)
             }
-            ClientRequest::GetScreen { pane_id } => {
+            ClientRequest::SetScrollOffset {
+                pane_id,
+                display_offset,
+            } => {
+                let mut guard = self.inner.lock().await;
+                let Some(pane) = guard.panes.get_mut(&pane_id) else {
+                    return err_not_found("pane");
+                };
+                pane.terminal.set_display_offset(display_offset);
+                let delta = pane.terminal.take_screen_delta(false);
+                let screen = pane.terminal.snapshot_screen();
+                if let Some(delta) = delta {
+                    guard.broadcast(ServerEvent::ScreenDelta(delta));
+                }
+                ServerResponse::Screen(screen)
+            }
+            ClientRequest::SearchPane {
+                pane_id,
+                query,
+                case_sensitive,
+                use_regex,
+            } => {
                 let guard = self.inner.lock().await;
                 let Some(pane) = guard.panes.get(&pane_id) else {
                     return err_not_found("pane");
                 };
-                ServerResponse::Screen(pane.terminal.snapshot_screen())
+                match pane.terminal.search(&query, case_sensitive, use_regex, 2000) {
+                    Ok((matches, truncated)) => ServerResponse::SearchResults {
+                        pane_id,
+                        matches,
+                        truncated,
+                        error: None,
+                    },
+                    Err(err) => ServerResponse::SearchResults {
+                        pane_id,
+                        matches: Vec::new(),
+                        truncated: false,
+                        error: Some(err),
+                    },
+                }
+            }
+            ClientRequest::GetScreen { pane_id } => {
+                let mut guard = self.inner.lock().await;
+                let Some(pane) = guard.panes.get_mut(&pane_id) else {
+                    return err_not_found("pane");
+                };
+                ServerResponse::Screen(pane.terminal.snapshot_screen_and_sync())
             }
             ClientRequest::CapturePane { pane_id, lines } => {
                 let guard = self.inner.lock().await;
@@ -1933,6 +2152,7 @@ impl DaemonService {
                     agent_status: AgentStatus::Idle,
                     status_message: None,
                     unread: false,
+                    coalesce_scheduled: false,
                     terminal: term,
                     pty: None,
                 };
