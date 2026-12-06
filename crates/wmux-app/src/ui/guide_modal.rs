@@ -31,6 +31,8 @@ fn render_kbd(text: impl Into<SharedString>, mono_font: &str) -> impl IntoElemen
 
 fn render_shortcut_row(row: ShortcutRow, mono_font: &str) -> impl IntoElement {
     div()
+        .w_full()
+        .min_w_0()
         .flex()
         .flex_row()
         .items_center()
@@ -41,6 +43,11 @@ fn render_shortcut_row(row: ShortcutRow, mono_font: &str) -> impl IntoElement {
         .border_color(Theme::border_subtle())
         .child(
             div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .text_xs()
                 .text_color(Theme::text_primary())
                 .child(row.label),
@@ -73,6 +80,7 @@ fn render_shortcut_group(
     div()
         .flex_1()
         .min_w_0()
+        .overflow_hidden()
         .p(px(12.0))
         .rounded(px(8.0))
         .bg(Theme::bg_card())
@@ -191,14 +199,14 @@ pub fn render_guide_modal(
             secondary: Some("Prefix /"),
         },
         ShortcutRow {
-            label: "全局命令面板（跳转/动作/主题）",
+            label: "全局命令面板",
             keys: config.shortcut_label("command_palette", "ctrl+shift+p"),
             secondary: Some("Prefix :"),
         },
         ShortcutRow {
             label: "多 Pane 广播输入",
             keys: config.shortcut_label("toggle_broadcast", "ctrl+alt+b"),
-            secondary: Some("同步输入多窗格"),
+            secondary: Some("同步多窗格"),
         },
     ];
 
@@ -211,10 +219,10 @@ pub fn render_guide_modal(
         ShortcutRow {
             label: "切换顶部 Tab",
             keys: config.shortcut_label("next_tab", "ctrl+tab"),
-            secondary: Some("Ctrl+Shift+Tab 反向"),
+            secondary: Some("Shift 反向"),
         },
         ShortcutRow {
-            label: "切换当前 Tab 内 Workspace",
+            label: "切换当前 Tab 工作区",
             keys: "Alt+1..9".to_string(),
             secondary: Some("Prefix 1..9"),
         },
@@ -234,14 +242,14 @@ pub fn render_guide_modal(
             secondary: Some("或右键菜单"),
         },
         ShortcutRow {
-            label: "打开 / 聚焦右侧 AI 智能体",
+            label: "右侧 AI 智能体",
             keys: config.shortcut_label("toggle_ai_agent", "ctrl+shift+i"),
-            secondary: Some("多轮闭环与分屏编排"),
+            secondary: Some("多轮编排"),
         },
         ShortcutRow {
-            label: "全局 Agent 态势看板 (Mission Control)",
+            label: "Agent 态势看板",
             keys: config.shortcut_label("toggle_mission_control", "ctrl+shift+m"),
-            secondary: Some("跨 Tab 聚合与跳转"),
+            secondary: Some("跨 Tab 聚合"),
         },
         ShortcutRow {
             label: "打开 / 关闭本说明",
@@ -274,7 +282,7 @@ pub fn render_guide_modal(
             div()
                 .id("guide-card")
                 .w_full()
-                .max_w(px(780.0))
+                .max_w(px(860.0))
                 .max_h_full()
                 .bg(Theme::bg_modal())
                 .border_1()
@@ -292,6 +300,7 @@ pub fn render_guide_modal(
                 // Header
                 .child(
                     div()
+                        .flex_shrink_0()
                         .px(px(18.0))
                         .py(px(14.0))
                         .bg(Theme::bg_titlebar())
@@ -369,11 +378,15 @@ pub fn render_guide_modal(
                         .id("guide-scroll-body")
                         .flex_1()
                         .min_h_0()
+                        .w_full()
                         .overflow_y_scroll()
-                        .p(px(16.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .p(px(16.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(12.0))
                         // Section 1 header: Shortcuts + tmux prefix status
                         .child(
                             div()
@@ -625,10 +638,12 @@ pub fn render_guide_modal(
                                         ),
                                 ),
                         ),
+                    ),
                 )
                 // Footer
                 .child(
                     div()
+                        .flex_shrink_0()
                         .px(px(18.0))
                         .py(px(12.0))
                         .bg(Theme::bg_titlebar())

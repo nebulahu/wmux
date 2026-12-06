@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 PackageIdentifier: nebulahu.wmux
-PackageVersion: 0.7.2
+PackageVersion: 0.7.3
 PackageLocale: en-US
 Publisher: nebulahu
 PublisherUrl: https://github.com/nebulahu
