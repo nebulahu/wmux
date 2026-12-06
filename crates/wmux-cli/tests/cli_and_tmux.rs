@@ -561,3 +561,84 @@ fn git_worktree_creates_detects_dirty_and_removes_clean_worktree() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn setup_path_is_idempotent_preserves_existing_entries_and_parses_cli() {
+    use std::path::Path;
+    use wmux_cli::commands::CliAction;
+    use wmux_cli::user_path::{
+        add_dir_to_path_value, contains_dir_in_path, delete_test_subkey,
+        install_user_path_under, is_user_path_installed_under, remove_dir_from_path_value,
+        uninstall_user_path_under,
+    };
+
+    // 1. CLI parsing
+    assert_eq!(
+        parse_args(["wmux", "setup-path"], None).unwrap().action,
+        CliAction::SetupPath {
+            uninstall: false,
+            status: false,
+        }
+    );
+    assert_eq!(
+        parse_args(["wmux", "setup-path", "--uninstall"], None)
+            .unwrap()
+            .action,
+        CliAction::SetupPath {
+            uninstall: true,
+            status: false,
+        }
+    );
+    assert_eq!(
+        parse_args(["wmux", "setup-path", "--status"], None)
+            .unwrap()
+            .action,
+        CliAction::SetupPath {
+            uninstall: false,
+            status: true,
+        }
+    );
+    assert!(parse_args(["wmux", "setup-path", "--uninstall", "--status"], None).is_err());
+    assert_eq!(wmux_cli::user_path::normalize_path_entry(r"C:\\"), r"c:\");
+
+    // 2. Pure PATH string manipulation: idempotent, case/slash-insensitive, no truncation
+    let existing = r"%USERPROFILE%\.cargo\bin;C:\Tools\Git\cmd";
+    let target = Path::new(r"C:\Users\Demo\AppData\Local\wmux");
+    assert!(!contains_dir_in_path(existing, target));
+
+    let (added, changed1) = add_dir_to_path_value(existing, target).unwrap();
+    assert!(changed1);
+    assert_eq!(
+        added,
+        r"%USERPROFILE%\.cargo\bin;C:\Tools\Git\cmd;C:\Users\Demo\AppData\Local\wmux"
+    );
+
+    // Re-adding with different case and trailing slash MUST be a no-op!
+    let (added2, changed2) =
+        add_dir_to_path_value(&added, Path::new(r"c:\users\demo\appdata\local\wmux\")).unwrap();
+    assert!(!changed2);
+    assert_eq!(added2, added);
+
+    // Reject illegal semicolon in directory path
+    assert!(add_dir_to_path_value(existing, Path::new(r"C:\bad;dir")).is_err());
+
+    // Removing leaves all other entries intact verbatim
+    let (removed, rm_changed) = remove_dir_from_path_value(&added, target);
+    assert!(rm_changed);
+    assert_eq!(removed, existing);
+
+    // 3. Real HKCU isolated test subkey roundtrip on Windows
+    #[cfg(windows)]
+    {
+        let subkey = format!(r"Software\wmux_test_path_{}", std::process::id());
+        delete_test_subkey(&subkey);
+        assert!(!is_user_path_installed_under(&subkey, target));
+        assert!(install_user_path_under(&subkey, target).unwrap());
+        assert!(is_user_path_installed_under(&subkey, target));
+        // Idempotent second call
+        assert!(!install_user_path_under(&subkey, target).unwrap());
+        assert!(uninstall_user_path_under(&subkey, target).unwrap());
+        assert!(!is_user_path_installed_under(&subkey, target));
+        delete_test_subkey(&subkey);
+    }
+}

@@ -23,6 +23,7 @@ use crate::ui::workspace_dialogs::{
     DialogCommand, NewWorkspaceField, WorkspaceDialogController, render_workspace_dialog,
     resolve_default_new_workspace_cwd,
 };
+use crate::update_check::{ReleaseUpdateInfo, check_latest_github_release};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, ClipboardItem, Context, FocusHandle, InteractiveElement, IntoElement, MouseButton,
@@ -119,6 +120,10 @@ pub struct WmuxApp {
     pub(crate) context_menu: Option<PaneContextMenu>,
     pub(crate) toast_banner: Option<(String, u64)>,
     pub(crate) explorer_menu_installed: bool,
+    pub(crate) user_path_installed: bool,
+    pub(crate) user_path_busy: bool,
+    pub(crate) available_update: Option<ReleaseUpdateInfo>,
+    pub(crate) update_check_in_flight: bool,
     pub(crate) ime_preedit: Option<String>,
     pub(crate) active_drag: Option<ActiveSplitDrag>,
     pub(crate) reorder_drag: Option<ActiveReorderDrag>,
@@ -224,7 +229,29 @@ impl WmuxApp {
         let last_config_stamp = read_config_stamp(&AppConfig::config_path());
 
         let explorer_menu_installed = wmux_cli::context_menu::is_context_menu_installed();
+        let user_path_installed = wmux_cli::user_path::is_user_path_installed(None);
         let initial_ai_width = config.ai.sidebar_width;
+        let should_check_updates = config.check_for_updates;
+
+        if should_check_updates {
+            let (tx, rx) = oneshot::channel();
+            std::thread::Builder::new()
+                .name("wmux-update-check".to_string())
+                .spawn(move || {
+                    let res = check_latest_github_release(env!("CARGO_PKG_VERSION")).ok().flatten();
+                    let _ = tx.send(res);
+                })
+                .ok();
+            cx.spawn(async move |this, cx| {
+                if let Ok(Some(info)) = rx.await {
+                    let _ = this.update(cx, |app, cx| {
+                        app.available_update = Some(info);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
 
         Self {
             config,
@@ -258,6 +285,10 @@ impl WmuxApp {
             context_menu: None,
             toast_banner: None,
             explorer_menu_installed,
+            user_path_installed,
+            user_path_busy: false,
+            available_update: None,
+            update_check_in_flight: false,
             ime_preedit: None,
             active_drag: None,
             reorder_drag: None,
@@ -293,6 +324,24 @@ impl WmuxApp {
         }
     }
 
+    pub fn editor_undo(&mut self, cx: &mut Context<Self>) {
+        if let Some(ed) = &mut self.editor
+            && ed.undo()
+        {
+            self.reset_cursor_blink();
+            cx.notify();
+        }
+    }
+
+    pub fn editor_redo(&mut self, cx: &mut Context<Self>) {
+        if let Some(ed) = &mut self.editor
+            && ed.redo()
+        {
+            self.reset_cursor_blink();
+            cx.notify();
+        }
+    }
+
     pub fn editor_open_find(&mut self, cx: &mut Context<Self>) {
         if let Some(ed) = &mut self.editor {
             let _ = ed.handle_key("f", true, false, false);
@@ -314,11 +363,57 @@ impl WmuxApp {
         }
     }
 
-    pub fn editor_click_line(&mut self, line_idx: usize, cx: &mut Context<Self>) {
+    pub fn editor_mouse_down_line(
+        &mut self,
+        line_idx: usize,
+        window_x: f32,
+        shift: bool,
+        click_count: usize,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(ed) = &mut self.editor {
-            let col = ed.lines().get(line_idx).map(|l| l.chars().count()).unwrap_or(0);
-            ed.set_cursor(line_idx, col);
+            let col = ed.col_from_window_x(line_idx, window_x);
+            ed.click_at(line_idx, col, shift, click_count);
             self.reset_cursor_blink();
+            cx.notify();
+        }
+    }
+
+    pub fn editor_mouse_down_point(
+        &mut self,
+        window_x: f32,
+        window_y: f32,
+        shift: bool,
+        click_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ed) = &mut self.editor {
+            let (line, col, _) = ed.pos_from_window_point(window_x, window_y);
+            ed.click_at(line, col, shift, click_count);
+            self.reset_cursor_blink();
+            cx.notify();
+        }
+    }
+
+    pub fn editor_mouse_drag_point(
+        &mut self,
+        window_x: f32,
+        window_y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ed) = &mut self.editor
+            && ed.is_dragging()
+        {
+            ed.drag_at_window_point(window_x, window_y);
+            cx.notify();
+        }
+    }
+
+    pub fn editor_mouse_up(&mut self, cx: &mut Context<Self>) {
+        if let Some(ed) = &mut self.editor
+            && ed.is_dragging()
+        {
+            ed.end_drag();
             cx.notify();
         }
     }
@@ -855,6 +950,8 @@ impl WmuxApp {
         self.show_guide = !self.show_guide;
         if self.show_guide {
             self.ime_preedit = None;
+            self.explorer_menu_installed = wmux_cli::context_menu::is_context_menu_installed();
+            self.user_path_installed = wmux_cli::user_path::is_user_path_installed(None);
         }
         window.focus(&self.focus_handle);
         cx.notify();
@@ -1143,6 +1240,7 @@ impl WmuxApp {
         self.show_guide = false;
         self.ai.unfocus_input();
         self.search.input_focused = false;
+        self.user_path_installed = wmux_cli::user_path::is_user_path_installed(None);
         let entries = self.build_palette_entries();
         self.palette.open_with_entries(entries);
         self.reset_cursor_blink();
@@ -1218,6 +1316,12 @@ impl WmuxApp {
             }
             PaletteCommand::OpenNewWorktreeWorkspace => {
                 self.open_new_worktree_workspace_dialog(cx);
+            }
+            PaletteCommand::ToggleUserPath => {
+                self.toggle_user_path(cx);
+            }
+            PaletteCommand::CheckForUpdates => {
+                self.check_for_updates_manual(cx);
             }
         }
         window.focus(&self.focus_handle);
@@ -1375,6 +1479,32 @@ impl WmuxApp {
             }
         }
 
+        entries.push(PaletteEntry {
+            badge: "系统",
+            title: if self.user_path_installed {
+                "从用户 PATH 移除 wmux (wmux setup-path --uninstall)".to_string()
+            } else {
+                "将 wmux 添加到用户 PATH (wmux setup-path)".to_string()
+            },
+            subtitle: if self.user_path_installed {
+                "当前已注入 HKCU\\Environment\\Path".to_string()
+            } else {
+                "免管理员权限，配置后任意终端可直接运行 wmux".to_string()
+            },
+            shortcut: None,
+            command: PaletteCommand::ToggleUserPath,
+        });
+        entries.push(PaletteEntry {
+            badge: "系统",
+            title: "检查新版本 (GitHub Releases)".to_string(),
+            subtitle: match &self.available_update {
+                Some(info) => format!("发现新版本 {}（点击打开下载页）", info.tag_name),
+                None => format!("当前版本 v{}", env!("CARGO_PKG_VERSION")),
+            },
+            shortcut: None,
+            command: PaletteCommand::CheckForUpdates,
+        });
+
         // 3. Themes
         let current_theme = Theme::active();
         for theme_id in ThemeId::ALL {
@@ -1451,6 +1581,126 @@ impl WmuxApp {
         }
     }
 
+
+    pub fn toggle_user_path(&mut self, cx: &mut Context<Self>) {
+        if self.user_path_busy {
+            return;
+        }
+        self.user_path_busy = true;
+        let removing = self.user_path_installed;
+        self.show_toast(
+            if removing {
+                "正在从用户 PATH 移除 wmux…"
+            } else {
+                "正在配置用户级 PATH…"
+            },
+            cx,
+        );
+        let (tx, rx) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("wmux-setup-path".to_string())
+            .spawn(move || {
+                let res = if removing {
+                    wmux_cli::user_path::uninstall_user_path(None)
+                } else {
+                    wmux_cli::user_path::install_user_path(None)
+                };
+                let _ = tx.send(res);
+            })
+            .ok();
+        cx.spawn(async move |this, cx| {
+            let outcome = rx
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("PATH 配置线程中断")));
+            let _ = this.update(cx, |app, cx| {
+                app.user_path_busy = false;
+                match outcome {
+                    Ok((dir, changed)) => {
+                        app.user_path_installed = !removing;
+                        if removing {
+                            app.show_toast(format!("已从用户 PATH 移除 {}", dir.display()), cx);
+                        } else if changed {
+                            app.show_toast(
+                                format!("✓ 已将 {} 写入用户 PATH（新开终端生效）", dir.display()),
+                                cx,
+                            );
+                        } else {
+                            app.show_toast(format!("{} 已在用户 PATH 中", dir.display()), cx);
+                        }
+                    }
+                    Err(err) => {
+                        app.show_toast(
+                            format!(
+                                "{}用户 PATH 失败: {err:#}",
+                                if removing { "移除" } else { "配置" }
+                            ),
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_release_update_page(&mut self, cx: &mut Context<Self>) {
+        let url = self
+            .available_update
+            .as_ref()
+            .map(|u| u.html_url.as_str())
+            .unwrap_or(crate::update_check::LATEST_RELEASE_PAGE_URL);
+        if !win32_window::open_external_url(url) {
+            self.show_toast("无法打开默认浏览器访问 GitHub Release 页面", cx);
+        }
+    }
+
+    pub fn check_for_updates_manual(&mut self, cx: &mut Context<Self>) {
+        if self.available_update.is_some() {
+            self.open_release_update_page(cx);
+            return;
+        }
+        if self.update_check_in_flight {
+            return;
+        }
+        self.update_check_in_flight = true;
+        self.show_toast("正在检查 GitHub 最新版本…", cx);
+        let (tx, rx) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("wmux-update-manual".to_string())
+            .spawn(move || {
+                let res = check_latest_github_release(env!("CARGO_PKG_VERSION"));
+                let _ = tx.send(res);
+            })
+            .ok();
+        cx.spawn(async move |this, cx| {
+            let outcome = rx
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("版本检查线程中断")));
+            let _ = this.update(cx, |app, cx| {
+                app.update_check_in_flight = false;
+                match outcome {
+                    Ok(Some(info)) => {
+                        let tag = info.tag_name.clone();
+                        app.available_update = Some(info);
+                        app.show_toast(
+                            format!("发现新版本 {tag}！点击顶栏或说明页徽标前往下载"),
+                            cx,
+                        );
+                    }
+                    Ok(None) => {
+                        app.show_toast(
+                            format!("✓ 当前已是最新版本 (v{})", env!("CARGO_PKG_VERSION")),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        app.show_toast(format!("检查更新失败: {err:#}"), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
 
     pub fn notify_window_focus(&self, focused: bool) {
         self.bridge.send(ClientRequest::SetWindowFocus { focused });
@@ -1810,6 +2060,11 @@ impl Render for WmuxApp {
                             _ => {}
                         }
                     }
+                    if let Some(ed) = &mut this.editor
+                        && ed.is_dragging()
+                    {
+                        ed.end_drag();
+                    }
                     this.active_drag = None;
                     let finished_pane = this.selecting_pane.take();
                     if let Some(sel) = this.selection
@@ -1860,7 +2115,13 @@ impl Render for WmuxApp {
                     )
                     .when_some(ai_sidebar_el, |el, sidebar| el.child(sidebar))
                     .when(self.show_guide, |el| {
-                        el.child(render_guide_modal(&self.config, cx))
+                        el.child(render_guide_modal(
+                            &self.config,
+                            self.user_path_installed,
+                            self.explorer_menu_installed,
+                            self.available_update.as_ref(),
+                            cx,
+                        ))
                     })
                     .when(self.dialogs.is_open(), |el| {
                         let first_cwd = self
@@ -1874,6 +2135,7 @@ impl Render for WmuxApp {
                         el.child(render_code_editor_modal(
                             ed,
                             &self.resolved_font_family,
+                            self.config.font_size,
                             self.cursor_blink.is_visible(),
                             cx,
                         ))

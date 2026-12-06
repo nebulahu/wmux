@@ -31,6 +31,8 @@ pub enum PaletteCommand {
     SwitchAiProfile(Option<String>),
     RunProjectOrchestration,
     OpenNewWorktreeWorkspace,
+    ToggleUserPath,
+    CheckForUpdates,
 }
 
 #[derive(Debug, Clone)]

@@ -393,6 +393,9 @@ pub struct AppConfig {
     /// Keep `wmuxd` and background shells running after closing the GUI window (`false` by default:
     /// closing the window saves the workspace snapshot and terminates `wmuxd` + all child shells).
     pub keep_daemon_on_close: bool,
+    /// Optionally check GitHub Releases once on startup for newer stable versions (`true` by default).
+    #[serde(default = "default_check_for_updates")]
+    pub check_for_updates: bool,
     pub default_shell: Option<String>,
     /// Optional default working directory for new workspaces (defaults to user home directory).
     pub default_cwd: Option<String>,
@@ -407,6 +410,10 @@ fn default_theme_name() -> String {
     "default_dark".to_string()
 }
 
+fn default_check_for_updates() -> bool {
+    true
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -416,6 +423,7 @@ impl Default for AppConfig {
             theme: default_theme_name(),
             show_guide_on_startup: true,
             keep_daemon_on_close: false,
+            check_for_updates: true,
             default_shell: None,
             default_cwd: None,
             tmux_prefix: None,
@@ -668,6 +676,9 @@ show_guide_on_startup = true
 
 # Close all background processes (wmuxd + child shells) when closing the window:
 keep_daemon_on_close = false
+
+# Non-intrusive GitHub Releases update check on startup:
+check_for_updates = true
 
 # Default working directory for new workspaces (defaults to your user home directory):
 # default_cwd = "E:\\Projects"

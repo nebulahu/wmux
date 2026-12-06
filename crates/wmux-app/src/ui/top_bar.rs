@@ -437,6 +437,29 @@ impl WmuxApp {
                                 cx.notify();
                             })),
                     )
+                    .when_some(self.available_update.as_ref(), |el, upd| {
+                        el.child(
+                            div()
+                                .id("btn-titlebar-update")
+                                .px(px(7.0))
+                                .py(px(2.5))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .font_family("Microsoft YaHei UI")
+                                .bg(Theme::bg_card_active())
+                                .border_1()
+                                .border_color(Theme::status_waiting())
+                                .hover(|s| s.bg(Theme::status_waiting()).text_color(Theme::bg_canvas()))
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(Theme::status_waiting())
+                                .child(format!("↑ {}", upd.tag_name))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_release_update_page(cx);
+                                    cx.stop_propagation();
+                                })),
+                        )
+                    })
                     .child(
                         div()
                             .id("btn-help-guide")

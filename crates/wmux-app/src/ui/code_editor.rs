@@ -1,12 +1,23 @@
 use crate::ui::app_view::WmuxApp;
 use crate::ui::theme::Theme;
-use anyhow::{Context as AnyhowContext, Result};
+use anyhow::{Context as AnyhowContext, Result, bail};
 use gpui::{
-    Context, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollDelta,
-    ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, div, px, rgb, rgba,
+    Bounds, Context, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, ScrollDelta, ScrollWheelEvent,
+    SharedString, StatefulInteractiveElement, Styled, canvas, div, px, rgb, rgba,
 };
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+const MAX_UNDO_STEPS: usize = 100;
+const MAX_HIGHLIGHT_LINE_BYTES: usize = 4096;
+const DEFAULT_LINE_HEIGHT_PX: f32 = 21.0;
+const GUTTER_TOTAL_PX: f32 = 10.0 + 44.0 + 12.0; // row px(10) + line-num w(44) + gap(12)
+const DEFAULT_VISIBLE_ROWS: usize = 30;
+const DEFAULT_CHAR_ADVANCE_PX: f32 = 8.4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditorKeyOutcome {
@@ -23,11 +34,59 @@ pub enum EditorOverlayMode {
     GoToLine,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EditorPos {
+    pub line: usize,
+    pub col: usize,
+}
+
+impl EditorPos {
+    pub const fn new(line: usize, col: usize) -> Self {
+        Self { line, col }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FindMatch {
     pub line: usize,
     pub start_col: usize,
     pub end_col: usize,
+}
+
+#[derive(Debug, Clone)]
+struct EditRecord {
+    start_line: usize,
+    removed_lines: Vec<String>,
+    inserted_line_count: usize,
+    before_cursor: EditorPos,
+    before_anchor: Option<EditorPos>,
+    after_cursor: EditorPos,
+    after_anchor: Option<EditorPos>,
+    before_rev: usize,
+    after_rev: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ViewportMetrics {
+    body_left_x: f32,
+    body_top_y: f32,
+    body_bottom_y: f32,
+    visible_rows: usize,
+    line_height_px: f32,
+    char_advance_px: f32,
+}
+
+impl Default for ViewportMetrics {
+    fn default() -> Self {
+        Self {
+            body_left_x: 0.0,
+            body_top_y: 0.0,
+            body_bottom_y: 600.0,
+            visible_rows: DEFAULT_VISIBLE_ROWS,
+            line_height_px: DEFAULT_LINE_HEIGHT_PX,
+            char_advance_px: DEFAULT_CHAR_ADVANCE_PX,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -37,10 +96,18 @@ pub struct CodeEditorState {
     lines: Vec<String>,
     use_crlf: bool,
     trailing_newline: bool,
+    read_only: bool,
     cursor_line: usize,
     cursor_col: usize,
+    selection_anchor: Option<EditorPos>,
+    dragging_selection: bool,
     scroll_top: usize,
     dirty: bool,
+    revision: usize,
+    saved_revision: usize,
+    next_revision: usize,
+    undo_stack: VecDeque<EditRecord>,
+    redo_stack: VecDeque<EditRecord>,
     status_message: Option<String>,
     ime_preedit: Option<String>,
     overlay_mode: EditorOverlayMode,
@@ -48,6 +115,7 @@ pub struct CodeEditorState {
     find_matches: Vec<FindMatch>,
     find_active_idx: Option<usize>,
     goto_input: String,
+    viewport: Rc<RefCell<ViewportMetrics>>,
 }
 
 impl CodeEditorState {
@@ -87,10 +155,18 @@ impl CodeEditorState {
             lines,
             use_crlf,
             trailing_newline,
+            read_only: false,
             cursor_line,
             cursor_col: 0,
+            selection_anchor: None,
+            dragging_selection: false,
             scroll_top,
             dirty: false,
+            revision: 0,
+            saved_revision: 0,
+            next_revision: 0,
+            undo_stack: VecDeque::new(),
+            redo_stack: VecDeque::new(),
             status_message: status,
             ime_preedit: None,
             overlay_mode: EditorOverlayMode::Normal,
@@ -98,6 +174,7 @@ impl CodeEditorState {
             find_matches: Vec::new(),
             find_active_idx: None,
             goto_input: String::new(),
+            viewport: Rc::new(RefCell::new(ViewportMetrics::default())),
         })
     }
 
@@ -117,10 +194,18 @@ impl CodeEditorState {
             lines,
             use_crlf: false,
             trailing_newline: true,
+            read_only: true,
             cursor_line: 0,
             cursor_col: 0,
+            selection_anchor: None,
+            dragging_selection: false,
             scroll_top: 0,
             dirty: false,
+            revision: 0,
+            saved_revision: 0,
+            next_revision: 0,
+            undo_stack: VecDeque::new(),
+            redo_stack: VecDeque::new(),
             status_message: Some(format!(
                 "AI 变更完整对比：{summary}（只读预览，按 Esc 返回）"
             )),
@@ -130,6 +215,7 @@ impl CodeEditorState {
             find_matches: Vec::new(),
             find_active_idx: None,
             goto_input: String::new(),
+            viewport: Rc::new(RefCell::new(ViewportMetrics::default())),
         }
     }
 
@@ -149,12 +235,28 @@ impl CodeEditorState {
         (self.cursor_line, self.cursor_col)
     }
 
+    pub fn cursor_pos(&self) -> EditorPos {
+        EditorPos::new(self.cursor_line, self.cursor_col)
+    }
+
     pub fn scroll_top(&self) -> usize {
         self.scroll_top
     }
 
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
     }
 
     pub fn status_message(&self) -> Option<&str> {
@@ -189,11 +291,267 @@ impl CodeEditorState {
         &self.goto_input
     }
 
+    pub fn is_dragging(&self) -> bool {
+        self.dragging_selection
+    }
+
+    pub fn selection_range(&self) -> Option<(EditorPos, EditorPos)> {
+        let anchor = self.selection_anchor?;
+        let cur = self.cursor_pos();
+        if anchor == cur {
+            None
+        } else if anchor < cur {
+            Some((anchor, cur))
+        } else {
+            Some((cur, anchor))
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.selection_range()?;
+        if start.line == end.line {
+            let line = &self.lines[start.line];
+            let s = char_to_byte_idx(line, start.col);
+            let e = char_to_byte_idx(line, end.col);
+            return Some(line[s..e].to_string());
+        }
+        let mut out = String::new();
+        let first = &self.lines[start.line];
+        out.push_str(&first[char_to_byte_idx(first, start.col)..]);
+        for line in &self.lines[start.line + 1..end.line] {
+            out.push('\n');
+            out.push_str(line);
+        }
+        let last = &self.lines[end.line];
+        out.push('\n');
+        out.push_str(&last[..char_to_byte_idx(last, end.col)]);
+        Some(out)
+    }
+
+    /// Zero-allocation character count of the active selection (including line breaks),
+    /// keeping per-frame footer rendering fast even on `Ctrl+A` over large files.
+    pub fn selected_char_count(&self) -> Option<usize> {
+        let (start, end) = self.selection_range()?;
+        if start.line == end.line {
+            return Some(end.col.saturating_sub(start.col));
+        }
+        let mut total = self.lines[start.line]
+            .chars()
+            .count()
+            .saturating_sub(start.col);
+        for line in &self.lines[start.line + 1..end.line] {
+            total += 1 + line.chars().count();
+        }
+        total += 1 + end.col;
+        Some(total)
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection_anchor = None;
+        self.dragging_selection = false;
+    }
+
+    pub fn select_all(&mut self) {
+        let last_line = self.lines.len().saturating_sub(1);
+        let last_col = self.lines[last_line].chars().count();
+        self.selection_anchor = Some(EditorPos::new(0, 0));
+        self.cursor_line = last_line;
+        self.cursor_col = last_col;
+        self.dragging_selection = false;
+    }
+
+    pub fn copy_selection(&mut self) -> Option<String> {
+        match self.overlay_mode {
+            EditorOverlayMode::Find => {
+                if self.find_query.is_empty() {
+                    None
+                } else {
+                    Some(self.find_query.clone())
+                }
+            }
+            EditorOverlayMode::GoToLine => {
+                if self.goto_input.is_empty() {
+                    None
+                } else {
+                    Some(self.goto_input.clone())
+                }
+            }
+            EditorOverlayMode::Normal => {
+                let text = self.selected_text()?;
+                let chars = text.chars().count();
+                self.status_message = Some(format!("已复制 {chars} 个字符"));
+                Some(text)
+            }
+        }
+    }
+
+    pub fn cut_selection(&mut self) -> Option<String> {
+        match self.overlay_mode {
+            EditorOverlayMode::Find => {
+                if self.find_query.is_empty() {
+                    return None;
+                }
+                let text = std::mem::take(&mut self.find_query);
+                self.recompute_find_matches(false);
+                Some(text)
+            }
+            EditorOverlayMode::GoToLine => {
+                if self.goto_input.is_empty() {
+                    return None;
+                }
+                Some(std::mem::take(&mut self.goto_input))
+            }
+            EditorOverlayMode::Normal => {
+                let text = self.selected_text()?;
+                if self.read_only {
+                    self.status_message = Some("只读预览模式仅支持复制，不可剪切".to_string());
+                    return Some(text);
+                }
+                let chars = text.chars().count();
+                self.replace_selection_or_insert("");
+                self.status_message = Some(format!("已剪切 {chars} 个字符"));
+                Some(text)
+            }
+        }
+    }
+
+    fn clamp_pos(&self, line: usize, col: usize) -> EditorPos {
+        let l = line.min(self.lines.len().saturating_sub(1));
+        let max_col = self.lines[l].chars().count();
+        EditorPos::new(l, col.min(max_col))
+    }
+
+    fn visible_rows(&self) -> usize {
+        self.viewport.borrow().visible_rows.max(4)
+    }
+
     pub fn set_cursor(&mut self, line: usize, col: usize) {
-        self.cursor_line = line.min(self.lines.len().saturating_sub(1));
-        let max_col = self.lines[self.cursor_line].chars().count();
-        self.cursor_col = col.min(max_col);
-        self.ensure_cursor_visible(28);
+        let pos = self.clamp_pos(line, col);
+        self.cursor_line = pos.line;
+        self.cursor_col = pos.col;
+        self.selection_anchor = None;
+        self.dragging_selection = false;
+        let rows = self.visible_rows();
+        self.ensure_cursor_visible(rows);
+    }
+
+    pub fn col_for_pixel_offset(&self, line_idx: usize, rel_x: f32, char_advance: f32) -> usize {
+        let Some(line) = self.lines.get(line_idx) else {
+            return 0;
+        };
+        if rel_x <= 0.0 || char_advance <= 0.1 {
+            return 0;
+        }
+        let mut acc_x = 0.0f32;
+        for (idx, ch) in line.chars().enumerate() {
+            let width = char_display_width(ch) as f32 * char_advance;
+            if rel_x < acc_x + width * 0.5 {
+                return idx;
+            }
+            acc_x += width;
+        }
+        line.chars().count()
+    }
+
+    pub fn col_from_window_x(&self, line_idx: usize, window_x: f32) -> usize {
+        let m = *self.viewport.borrow();
+        let text_left_x = m.body_left_x + GUTTER_TOTAL_PX;
+        self.col_for_pixel_offset(line_idx, window_x - text_left_x, m.char_advance_px)
+    }
+
+    pub fn pos_from_window_point(&self, window_x: f32, window_y: f32) -> (usize, usize, i32) {
+        let m = *self.viewport.borrow();
+        let last_line = self.lines.len().saturating_sub(1);
+        let content_top = m.body_top_y + 6.0;
+        let content_bottom = (m.body_bottom_y - 6.0).max(content_top + m.line_height_px);
+        let lh = m.line_height_px.max(12.0);
+        if window_y < content_top {
+            let target_line = self.scroll_top.saturating_sub(1);
+            let col = self.col_from_window_x(target_line, window_x);
+            return (target_line, col, -1);
+        }
+        if window_y > content_bottom {
+            let target_line = (self.scroll_top + m.visible_rows).min(last_line);
+            let col = self.col_from_window_x(target_line, window_x);
+            return (target_line, col, 1);
+        }
+        let row_offset = ((window_y - content_top) / lh).floor() as usize;
+        let raw_line = self.scroll_top + row_offset;
+        if raw_line > last_line {
+            let eof_col = self.lines[last_line].chars().count();
+            return (last_line, eof_col, 0);
+        }
+        let col = self.col_from_window_x(raw_line, window_x);
+        (raw_line, col, 0)
+    }
+
+    pub fn drag_at_window_point(&mut self, window_x: f32, window_y: f32) {
+        if !self.dragging_selection {
+            return;
+        }
+        let (line, col, scroll_delta) = self.pos_from_window_point(window_x, window_y);
+        if scroll_delta != 0 {
+            self.scroll_by(scroll_delta);
+        }
+        self.drag_to(line, col);
+    }
+
+    pub fn click_at(&mut self, line: usize, col: usize, extend: bool, click_count: usize) {
+        self.overlay_mode = EditorOverlayMode::Normal;
+        self.ime_preedit = None;
+        let pos = self.clamp_pos(line, col);
+        if click_count >= 3 {
+            let max_col = self.lines[pos.line].chars().count();
+            self.selection_anchor = Some(EditorPos::new(pos.line, 0));
+            self.cursor_line = pos.line;
+            self.cursor_col = max_col;
+            self.dragging_selection = false;
+            return;
+        }
+        if click_count == 2 {
+            let (ws, we) = word_bounds_at(&self.lines[pos.line], pos.col);
+            self.selection_anchor = Some(EditorPos::new(pos.line, ws));
+            self.cursor_line = pos.line;
+            self.cursor_col = we;
+            self.dragging_selection = false;
+            return;
+        }
+        if extend {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.cursor_pos());
+            }
+            self.cursor_line = pos.line;
+            self.cursor_col = pos.col;
+            self.dragging_selection = true;
+        } else {
+            self.cursor_line = pos.line;
+            self.cursor_col = pos.col;
+            self.selection_anchor = Some(pos);
+            self.dragging_selection = true;
+        }
+        let rows = self.visible_rows();
+        self.ensure_cursor_visible(rows);
+    }
+
+    pub fn drag_to(&mut self, line: usize, col: usize) {
+        if !self.dragging_selection {
+            return;
+        }
+        let pos = self.clamp_pos(line, col);
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(self.cursor_pos());
+        }
+        self.cursor_line = pos.line;
+        self.cursor_col = pos.col;
+        let rows = self.visible_rows();
+        self.ensure_cursor_visible(rows);
+    }
+
+    pub fn end_drag(&mut self) {
+        self.dragging_selection = false;
+        if self.selection_anchor == Some(self.cursor_pos()) {
+            self.selection_anchor = None;
+        }
     }
 
     pub fn scroll_by(&mut self, delta: i32) {
@@ -215,6 +573,9 @@ impl CodeEditorState {
     }
 
     pub fn save(&mut self) -> Result<()> {
+        if self.read_only {
+            bail!("只读预览模式不可保存");
+        }
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -227,9 +588,187 @@ impl CodeEditorState {
         }
         std::fs::write(&self.path, out)
             .with_context(|| format!("failed to write {}", self.path.display()))?;
+        self.saved_revision = self.revision;
         self.dirty = false;
         self.status_message = Some(format!("已保存 {}", self.path.display()));
         Ok(())
+    }
+
+    fn apply_splice_edit(
+        &mut self,
+        start_line: usize,
+        old_end_excl: usize,
+        replacement: Vec<String>,
+        after_cursor: EditorPos,
+        after_anchor: Option<EditorPos>,
+    ) {
+        if self.read_only {
+            self.status_message = Some("只读预览模式不可编辑".to_string());
+            return;
+        }
+        let before_cursor = self.cursor_pos();
+        let before_anchor = self.selection_anchor;
+        let before_rev = self.revision;
+        let removed_lines = self.lines[start_line..old_end_excl].to_vec();
+        let inserted_line_count = replacement.len();
+
+        self.lines.splice(start_line..old_end_excl, replacement);
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+
+        self.next_revision += 1;
+        let after_rev = self.next_revision;
+        self.revision = after_rev;
+        self.dirty = self.revision != self.saved_revision;
+        self.cursor_line = after_cursor.line.min(self.lines.len().saturating_sub(1));
+        self.cursor_col = after_cursor
+            .col
+            .min(self.lines[self.cursor_line].chars().count());
+        self.selection_anchor = after_anchor;
+        self.dragging_selection = false;
+        self.status_message = None;
+
+        self.undo_stack.push_back(EditRecord {
+            start_line,
+            removed_lines,
+            inserted_line_count,
+            before_cursor,
+            before_anchor,
+            after_cursor: self.cursor_pos(),
+            after_anchor: self.selection_anchor,
+            before_rev,
+            after_rev,
+        });
+        while self.undo_stack.len() > MAX_UNDO_STEPS {
+            self.undo_stack.pop_front();
+        }
+        self.redo_stack.clear();
+
+        if !self.find_query.is_empty() {
+            self.recompute_find_matches(false);
+        }
+        let rows = self.visible_rows();
+        self.ensure_cursor_visible(rows);
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(rec) = self.undo_stack.pop_back() else {
+            return false;
+        };
+        let end = (rec.start_line + rec.inserted_line_count).min(self.lines.len());
+        let current_slice = self.lines[rec.start_line..end].to_vec();
+        let restored_count = rec.removed_lines.len();
+        self.lines
+            .splice(rec.start_line..end, rec.removed_lines.clone());
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        self.cursor_line = rec.before_cursor.line.min(self.lines.len().saturating_sub(1));
+        self.cursor_col = rec
+            .before_cursor
+            .col
+            .min(self.lines[self.cursor_line].chars().count());
+        self.selection_anchor = rec.before_anchor;
+        self.dragging_selection = false;
+        self.revision = rec.before_rev;
+        self.dirty = self.revision != self.saved_revision;
+        self.status_message = Some("已撤销".to_string());
+
+        self.redo_stack.push_back(EditRecord {
+            start_line: rec.start_line,
+            removed_lines: current_slice,
+            inserted_line_count: restored_count,
+            before_cursor: rec.before_cursor,
+            before_anchor: rec.before_anchor,
+            after_cursor: rec.after_cursor,
+            after_anchor: rec.after_anchor,
+            before_rev: rec.before_rev,
+            after_rev: rec.after_rev,
+        });
+        if !self.find_query.is_empty() {
+            self.recompute_find_matches(false);
+        }
+        let rows = self.visible_rows();
+        self.ensure_cursor_visible(rows);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(rec) = self.redo_stack.pop_back() else {
+            return false;
+        };
+        let end = (rec.start_line + rec.inserted_line_count).min(self.lines.len());
+        let current_slice = self.lines[rec.start_line..end].to_vec();
+        let reapplied_count = rec.removed_lines.len();
+        self.lines
+            .splice(rec.start_line..end, rec.removed_lines.clone());
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        self.cursor_line = rec.after_cursor.line.min(self.lines.len().saturating_sub(1));
+        self.cursor_col = rec
+            .after_cursor
+            .col
+            .min(self.lines[self.cursor_line].chars().count());
+        self.selection_anchor = rec.after_anchor;
+        self.dragging_selection = false;
+        self.revision = rec.after_rev;
+        self.dirty = self.revision != self.saved_revision;
+        self.status_message = Some("已重做".to_string());
+
+        self.undo_stack.push_back(EditRecord {
+            start_line: rec.start_line,
+            removed_lines: current_slice,
+            inserted_line_count: reapplied_count,
+            before_cursor: rec.before_cursor,
+            before_anchor: rec.before_anchor,
+            after_cursor: rec.after_cursor,
+            after_anchor: rec.after_anchor,
+            before_rev: rec.before_rev,
+            after_rev: rec.after_rev,
+        });
+        if !self.find_query.is_empty() {
+            self.recompute_find_matches(false);
+        }
+        let rows = self.visible_rows();
+        self.ensure_cursor_visible(rows);
+        true
+    }
+
+    fn replace_range(&mut self, start: EditorPos, end: EditorPos, text: &str) {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let prefix_line = &self.lines[start.line];
+        let suffix_line = &self.lines[end.line];
+        let prefix = &prefix_line[..char_to_byte_idx(prefix_line, start.col)];
+        let suffix = &suffix_line[char_to_byte_idx(suffix_line, end.col)..];
+
+        let parts: Vec<&str> = normalized.split('\n').collect();
+        let (replacement, new_cursor) = if parts.len() == 1 {
+            let combined = format!("{prefix}{}{suffix}", parts[0]);
+            let new_col = start.col + parts[0].chars().count();
+            (vec![combined], EditorPos::new(start.line, new_col))
+        } else {
+            let mut new_lines = Vec::with_capacity(parts.len());
+            new_lines.push(format!("{prefix}{}", parts[0]));
+            for mid in &parts[1..parts.len() - 1] {
+                new_lines.push((*mid).to_string());
+            }
+            let last_part = parts[parts.len() - 1];
+            let last_col = last_part.chars().count();
+            new_lines.push(format!("{last_part}{suffix}"));
+            let new_line = start.line + parts.len() - 1;
+            (new_lines, EditorPos::new(new_line, last_col))
+        };
+
+        self.apply_splice_edit(start.line, end.line + 1, replacement, new_cursor, None);
+    }
+
+    fn replace_selection_or_insert(&mut self, text: &str) {
+        let (start, end) = self
+            .selection_range()
+            .unwrap_or_else(|| (self.cursor_pos(), self.cursor_pos()));
+        self.replace_range(start, end, text);
     }
 
     pub fn commit_text(&mut self, text: &str) {
@@ -239,15 +778,7 @@ impl CodeEditorState {
         }
         match self.overlay_mode {
             EditorOverlayMode::Normal => {
-                let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-                let mut parts = normalized.split('\n');
-                if let Some(first) = parts.next() {
-                    self.insert_str_inline(first);
-                }
-                for part in parts {
-                    self.insert_newline();
-                    self.insert_str_inline(part);
-                }
+                self.replace_selection_or_insert(text);
             }
             EditorOverlayMode::Find => {
                 let clean = text.replace(['\r', '\n'], "");
@@ -264,66 +795,62 @@ impl CodeEditorState {
         }
     }
 
-    fn insert_str_inline(&mut self, s: &str) {
-        if s.is_empty() {
-            return;
-        }
-        let line = &mut self.lines[self.cursor_line];
-        let byte_idx = char_to_byte_idx(line, self.cursor_col);
-        line.insert_str(byte_idx, s);
-        self.cursor_col += s.chars().count();
-        self.dirty = true;
-        self.status_message = None;
-    }
-
     fn insert_newline(&mut self) {
-        let line = &mut self.lines[self.cursor_line];
-        let byte_idx = char_to_byte_idx(line, self.cursor_col);
-        let tail = line.split_off(byte_idx);
-        self.cursor_line += 1;
-        self.cursor_col = 0;
-        self.lines.insert(self.cursor_line, tail);
-        self.dirty = true;
-        self.status_message = None;
-        self.ensure_cursor_visible(28);
+        self.replace_selection_or_insert("\n");
     }
 
     fn backspace(&mut self) {
+        if let Some((start, end)) = self.selection_range() {
+            self.replace_range(start, end, "");
+            return;
+        }
         if self.cursor_col > 0 {
-            let line = &mut self.lines[self.cursor_line];
-            let end_b = char_to_byte_idx(line, self.cursor_col);
-            let start_b = char_to_byte_idx(line, self.cursor_col - 1);
-            line.replace_range(start_b..end_b, "");
-            self.cursor_col -= 1;
-            self.dirty = true;
-            self.status_message = None;
+            let start = EditorPos::new(self.cursor_line, self.cursor_col - 1);
+            let end = self.cursor_pos();
+            self.replace_range(start, end, "");
         } else if self.cursor_line > 0 {
-            let removed = self.lines.remove(self.cursor_line);
-            self.cursor_line -= 1;
-            let prev_len = self.lines[self.cursor_line].chars().count();
-            self.lines[self.cursor_line].push_str(&removed);
-            self.cursor_col = prev_len;
-            self.dirty = true;
-            self.status_message = None;
-            self.ensure_cursor_visible(28);
+            let prev_len = self.lines[self.cursor_line - 1].chars().count();
+            let start = EditorPos::new(self.cursor_line - 1, prev_len);
+            let end = self.cursor_pos();
+            self.replace_range(start, end, "");
         }
     }
 
     fn delete_forward(&mut self) {
+        if let Some((start, end)) = self.selection_range() {
+            self.replace_range(start, end, "");
+            return;
+        }
         let line_char_len = self.lines[self.cursor_line].chars().count();
         if self.cursor_col < line_char_len {
-            let line = &mut self.lines[self.cursor_line];
-            let start_b = char_to_byte_idx(line, self.cursor_col);
-            let end_b = char_to_byte_idx(line, self.cursor_col + 1);
-            line.replace_range(start_b..end_b, "");
-            self.dirty = true;
-            self.status_message = None;
+            let start = self.cursor_pos();
+            let end = EditorPos::new(self.cursor_line, self.cursor_col + 1);
+            self.replace_range(start, end, "");
         } else if self.cursor_line + 1 < self.lines.len() {
-            let next = self.lines.remove(self.cursor_line + 1);
-            self.lines[self.cursor_line].push_str(&next);
-            self.dirty = true;
-            self.status_message = None;
+            let start = self.cursor_pos();
+            let end = EditorPos::new(self.cursor_line + 1, 0);
+            self.replace_range(start, end, "");
         }
+    }
+
+    fn move_cursor_with_shift(&mut self, shift: bool, compute_next: impl FnOnce(&Self) -> EditorPos) {
+        if shift {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.cursor_pos());
+            }
+        } else {
+            self.selection_anchor = None;
+        }
+        self.dragging_selection = false;
+        let next = compute_next(self);
+        let clamped = self.clamp_pos(next.line, next.col);
+        self.cursor_line = clamped.line;
+        self.cursor_col = clamped.col;
+        if self.selection_anchor == Some(self.cursor_pos()) {
+            self.selection_anchor = None;
+        }
+        let rows = self.visible_rows();
+        self.ensure_cursor_visible(rows);
     }
 
     fn recompute_find_matches(&mut self, jump_to_first: bool) {
@@ -369,9 +896,12 @@ impl CodeEditorState {
     fn jump_to_match(&mut self, idx: usize) {
         if let Some(m) = self.find_matches.get(idx).copied() {
             self.find_active_idx = Some(idx);
-            self.cursor_line = m.line;
-            self.cursor_col = m.start_col;
-            self.ensure_cursor_visible(28);
+            let clamped = self.clamp_pos(m.line, m.start_col);
+            self.cursor_line = clamped.line;
+            self.cursor_col = clamped.col;
+            self.selection_anchor = None;
+            let rows = self.visible_rows();
+            self.ensure_cursor_visible(rows);
         }
     }
 
@@ -395,7 +925,9 @@ impl CodeEditorState {
             .min(self.lines.len().saturating_sub(1));
         self.cursor_line = target;
         self.cursor_col = 0;
-        self.ensure_cursor_visible(28);
+        self.selection_anchor = None;
+        let rows = self.visible_rows();
+        self.ensure_cursor_visible(rows);
         self.status_message = Some(format!("已跳转到第 {} 行", target + 1));
     }
 
@@ -434,6 +966,22 @@ impl CodeEditorState {
                 }
                 "w" => {
                     return EditorKeyOutcome::Closed;
+                }
+                "a" if self.overlay_mode == EditorOverlayMode::Normal => {
+                    self.select_all();
+                    return EditorKeyOutcome::Consumed;
+                }
+                "z" if self.overlay_mode == EditorOverlayMode::Normal => {
+                    if shift {
+                        self.redo();
+                    } else {
+                        self.undo();
+                    }
+                    return EditorKeyOutcome::Consumed;
+                }
+                "y" if self.overlay_mode == EditorOverlayMode::Normal => {
+                    self.redo();
+                    return EditorKeyOutcome::Consumed;
                 }
                 _ => {}
             }
@@ -494,7 +1042,14 @@ impl CodeEditorState {
                 _ => EditorKeyOutcome::Consumed,
             },
             EditorOverlayMode::Normal => match lower.as_str() {
-                "escape" => EditorKeyOutcome::Closed,
+                "escape" => {
+                    if self.selection_range().is_some() {
+                        self.clear_selection();
+                        EditorKeyOutcome::Consumed
+                    } else {
+                        EditorKeyOutcome::Closed
+                    }
+                }
                 "enter" => {
                     self.insert_newline();
                     EditorKeyOutcome::Consumed
@@ -508,74 +1063,158 @@ impl CodeEditorState {
                     EditorKeyOutcome::Consumed
                 }
                 "tab" => {
-                    self.insert_str_inline("    ");
+                    self.replace_selection_or_insert("    ");
                     EditorKeyOutcome::Consumed
                 }
                 "up" | "arrowup" => {
-                    if self.cursor_line > 0 {
-                        self.cursor_line -= 1;
-                        let max_col = self.lines[self.cursor_line].chars().count();
-                        self.cursor_col = self.cursor_col.min(max_col);
-                        self.ensure_cursor_visible(28);
-                    }
+                    self.move_cursor_with_shift(shift, |ed| {
+                        let next_line = ed.cursor_line.saturating_sub(1);
+                        let max_col = ed.lines[next_line].chars().count();
+                        EditorPos::new(next_line, ed.cursor_col.min(max_col))
+                    });
                     EditorKeyOutcome::Consumed
                 }
                 "down" | "arrowdown" => {
-                    if self.cursor_line + 1 < self.lines.len() {
-                        self.cursor_line += 1;
-                        let max_col = self.lines[self.cursor_line].chars().count();
-                        self.cursor_col = self.cursor_col.min(max_col);
-                        self.ensure_cursor_visible(28);
-                    }
+                    self.move_cursor_with_shift(shift, |ed| {
+                        let next_line = (ed.cursor_line + 1).min(ed.lines.len().saturating_sub(1));
+                        let max_col = ed.lines[next_line].chars().count();
+                        EditorPos::new(next_line, ed.cursor_col.min(max_col))
+                    });
                     EditorKeyOutcome::Consumed
                 }
                 "left" | "arrowleft" => {
-                    if self.cursor_col > 0 {
-                        self.cursor_col -= 1;
-                    } else if self.cursor_line > 0 {
-                        self.cursor_line -= 1;
-                        self.cursor_col = self.lines[self.cursor_line].chars().count();
-                        self.ensure_cursor_visible(28);
+                    if !shift && let Some((start, _)) = self.selection_range() {
+                        self.set_cursor(start.line, start.col);
+                        return EditorKeyOutcome::Consumed;
                     }
+                    self.move_cursor_with_shift(shift, |ed| {
+                        if ed.cursor_col > 0 {
+                            EditorPos::new(ed.cursor_line, ed.cursor_col - 1)
+                        } else if ed.cursor_line > 0 {
+                            let prev = ed.cursor_line - 1;
+                            EditorPos::new(prev, ed.lines[prev].chars().count())
+                        } else {
+                            ed.cursor_pos()
+                        }
+                    });
                     EditorKeyOutcome::Consumed
                 }
                 "right" | "arrowright" => {
-                    let max_col = self.lines[self.cursor_line].chars().count();
-                    if self.cursor_col < max_col {
-                        self.cursor_col += 1;
-                    } else if self.cursor_line + 1 < self.lines.len() {
-                        self.cursor_line += 1;
-                        self.cursor_col = 0;
-                        self.ensure_cursor_visible(28);
+                    if !shift && let Some((_, end)) = self.selection_range() {
+                        self.set_cursor(end.line, end.col);
+                        return EditorKeyOutcome::Consumed;
                     }
+                    self.move_cursor_with_shift(shift, |ed| {
+                        let max_col = ed.lines[ed.cursor_line].chars().count();
+                        if ed.cursor_col < max_col {
+                            EditorPos::new(ed.cursor_line, ed.cursor_col + 1)
+                        } else if ed.cursor_line + 1 < ed.lines.len() {
+                            EditorPos::new(ed.cursor_line + 1, 0)
+                        } else {
+                            ed.cursor_pos()
+                        }
+                    });
                     EditorKeyOutcome::Consumed
                 }
                 "home" => {
-                    self.cursor_col = 0;
+                    self.move_cursor_with_shift(shift, |ed| {
+                        if ctrl {
+                            EditorPos::new(0, 0)
+                        } else {
+                            EditorPos::new(ed.cursor_line, 0)
+                        }
+                    });
                     EditorKeyOutcome::Consumed
                 }
                 "end" => {
-                    self.cursor_col = self.lines[self.cursor_line].chars().count();
+                    self.move_cursor_with_shift(shift, |ed| {
+                        if ctrl {
+                            let last = ed.lines.len().saturating_sub(1);
+                            EditorPos::new(last, ed.lines[last].chars().count())
+                        } else {
+                            EditorPos::new(ed.cursor_line, ed.lines[ed.cursor_line].chars().count())
+                        }
+                    });
                     EditorKeyOutcome::Consumed
                 }
                 "pageup" => {
-                    self.cursor_line = self.cursor_line.saturating_sub(20);
-                    let max_col = self.lines[self.cursor_line].chars().count();
-                    self.cursor_col = self.cursor_col.min(max_col);
-                    self.ensure_cursor_visible(28);
+                    let step = self.visible_rows().saturating_sub(2).max(10);
+                    self.move_cursor_with_shift(shift, |ed| {
+                        let next_line = ed.cursor_line.saturating_sub(step);
+                        let max_col = ed.lines[next_line].chars().count();
+                        EditorPos::new(next_line, ed.cursor_col.min(max_col))
+                    });
                     EditorKeyOutcome::Consumed
                 }
                 "pagedown" => {
-                    self.cursor_line = (self.cursor_line + 20).min(self.lines.len().saturating_sub(1));
-                    let max_col = self.lines[self.cursor_line].chars().count();
-                    self.cursor_col = self.cursor_col.min(max_col);
-                    self.ensure_cursor_visible(28);
+                    let step = self.visible_rows().saturating_sub(2).max(10);
+                    self.move_cursor_with_shift(shift, |ed| {
+                        let next_line =
+                            (ed.cursor_line + step).min(ed.lines.len().saturating_sub(1));
+                        let max_col = ed.lines[next_line].chars().count();
+                        EditorPos::new(next_line, ed.cursor_col.min(max_col))
+                    });
                     EditorKeyOutcome::Consumed
                 }
                 _ if !ctrl && !alt => EditorKeyOutcome::PassToIme,
                 _ => EditorKeyOutcome::Consumed,
             },
         }
+    }
+}
+
+fn word_bounds_at(line: &str, col: usize) -> (usize, usize) {
+    #[derive(PartialEq, Eq)]
+    enum CharClass {
+        Word,
+        Space,
+        Punct,
+    }
+    let classify = |c: char| {
+        if c.is_alphanumeric() || c == '_' {
+            CharClass::Word
+        } else if c.is_whitespace() {
+            CharClass::Space
+        } else {
+            CharClass::Punct
+        }
+    };
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let idx = col.min(chars.len().saturating_sub(1));
+    let target = classify(chars[idx]);
+    let mut start = idx;
+    while start > 0 && classify(chars[start - 1]) == target {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < chars.len() && classify(chars[end]) == target {
+        end += 1;
+    }
+    (start, end)
+}
+
+fn char_display_width(ch: char) -> usize {
+    if ch.is_ascii() {
+        1
+    } else if matches!(
+        ch as u32,
+        0x1100..=0x115F
+            | 0x2E80..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x2FFFD
+            | 0x30000..=0x3FFFD
+    ) {
+        2
+    } else {
+        1
     }
 }
 
@@ -592,21 +1231,158 @@ fn token_color(kind: TokenKind) -> Hsla {
     }
 }
 
+fn line_selection_byte_range(
+    line_idx: usize,
+    line_text: &str,
+    sel: Option<(EditorPos, EditorPos)>,
+) -> Option<(usize, usize, bool)> {
+    let (start, end) = sel?;
+    if line_idx < start.line || line_idx > end.line {
+        return None;
+    }
+    let start_b = if line_idx == start.line {
+        char_to_byte_idx(line_text, start.col)
+    } else {
+        0
+    };
+    let (end_b, includes_newline) = if line_idx == end.line {
+        (char_to_byte_idx(line_text, end.col), false)
+    } else {
+        (line_text.len(), true)
+    };
+    Some((start_b, end_b, includes_newline))
+}
+
+fn render_highlighted_line_with_overlays(
+    lang: CodeLanguage,
+    line_text: &str,
+    sel_bytes: Option<(usize, usize, bool)>,
+    cursor_byte: Option<usize>,
+    preedit: &str,
+    cursor_visible: bool,
+) -> gpui::Div {
+    let spans = highlight_line(lang, line_text);
+    let mut row_el = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_1()
+        .min_w_0()
+        .whitespace_nowrap();
+
+    let sel_bg = rgba(0x3b82_f655);
+    let mut cursor_emitted = false;
+
+    let emit_cursor = |el: gpui::Div| -> gpui::Div {
+        let mut next = el;
+        if !preedit.is_empty() {
+            next = next.child(
+                div()
+                    .bg(Theme::bg_card_active())
+                    .text_color(Theme::text_primary())
+                    .child(preedit.to_string()),
+            );
+        }
+        if cursor_visible {
+            next = next.child(div().w(px(2.0)).h(px(16.0)).bg(Theme::accent_blue()));
+        }
+        next
+    };
+
+    if spans.is_empty() {
+        if cursor_byte == Some(0) {
+            row_el = emit_cursor(row_el);
+            cursor_emitted = true;
+        }
+        if let Some((_, _, true)) = sel_bytes {
+            row_el = row_el.child(div().w(px(8.0)).h(px(18.0)).bg(sel_bg));
+        } else if !cursor_emitted {
+            row_el = row_el.child(" ");
+        }
+        return row_el;
+    }
+
+    for span in spans {
+        let mut cuts = [0usize; 4];
+        let mut n = 0usize;
+        cuts[n] = span.range.start;
+        n += 1;
+        if let Some((sb, eb, _)) = sel_bytes {
+            if sb > span.range.start && sb < span.range.end {
+                cuts[n] = sb;
+                n += 1;
+            }
+            if eb > span.range.start && eb < span.range.end {
+                cuts[n] = eb;
+                n += 1;
+            }
+        }
+        if let Some(cb) = cursor_byte
+            && cb > span.range.start
+            && cb < span.range.end
+        {
+            cuts[n] = cb;
+            n += 1;
+        }
+        let mut pts = Vec::with_capacity(n + 1);
+        pts.extend_from_slice(&cuts[..n]);
+        pts.push(span.range.end);
+        pts.sort_unstable();
+        pts.dedup();
+
+        let color = token_color(span.kind);
+        for seg_window in pts.windows(2) {
+            let s = seg_window[0];
+            let e = seg_window[1];
+            if cursor_byte == Some(s) && !cursor_emitted {
+                row_el = emit_cursor(row_el);
+                cursor_emitted = true;
+            }
+            if s < e {
+                let selected = sel_bytes.is_some_and(|(sb, eb, _)| s >= sb && e <= eb);
+                let mut piece = div().text_color(color).child(line_text[s..e].to_string());
+                if selected {
+                    piece = piece.bg(sel_bg);
+                }
+                row_el = row_el.child(piece);
+            }
+        }
+    }
+
+    if let Some(cb) = cursor_byte
+        && !cursor_emitted
+        && cb >= line_text.len()
+    {
+        row_el = emit_cursor(row_el);
+    }
+    if let Some((_, _, true)) = sel_bytes {
+        row_el = row_el.child(div().w(px(8.0)).h(px(18.0)).bg(sel_bg));
+    }
+
+    row_el
+}
+
 pub fn render_code_editor_modal(
     editor: &CodeEditorState,
     font_family: &SharedString,
+    font_size: f32,
     cursor_visible: bool,
     cx: &mut Context<WmuxApp>,
 ) -> impl IntoElement {
+    let clamped_font_size = font_size.clamp(11.0, 24.0);
+    let line_height_px = (clamped_font_size * 1.5).round().max(18.0);
     let total_lines = editor.lines().len();
     let (cursor_line, cursor_col) = editor.cursor();
     let scroll_top = editor.scroll_top();
-    let visible_count = 30usize;
+    let visible_count = editor.visible_rows();
     let visible_end = (scroll_top + visible_count).min(total_lines);
     let lang = editor.language();
     let path_label = editor.path().to_string_lossy().into_owned();
     let preedit = editor.ime_preedit().unwrap_or("").to_string();
     let mode = editor.overlay_mode();
+    let sel_range = editor.selection_range();
+    let viewport_ref = editor.viewport.clone();
+    let font_for_probe = font_family.clone();
 
     let header = div()
         .w_full()
@@ -658,6 +1434,46 @@ pub fn render_code_editor_modal(
                 .gap(px(6.0))
                 .child(
                     div()
+                        .id("ed-btn-undo")
+                        .px(px(7.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .bg(Theme::bg_card())
+                        .hover(|s| s.bg(Theme::bg_card_hover()))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(if editor.can_undo() {
+                            Theme::text_secondary()
+                        } else {
+                            Theme::text_muted()
+                        })
+                        .child("撤销")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.editor_undo(cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id("ed-btn-redo")
+                        .px(px(7.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .bg(Theme::bg_card())
+                        .hover(|s| s.bg(Theme::bg_card_hover()))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(if editor.can_redo() {
+                            Theme::text_secondary()
+                        } else {
+                            Theme::text_muted()
+                        })
+                        .child("重做")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.editor_redo(cx);
+                        })),
+                )
+                .child(
+                    div()
                         .id("ed-btn-find")
                         .px(px(8.0))
                         .py(px(3.0))
@@ -696,7 +1512,7 @@ pub fn render_code_editor_modal(
                             this.editor_open_goto(cx);
                         })),
                 )
-                .child(
+                .children((!editor.is_read_only()).then(|| {
                     div()
                         .id("ed-btn-save")
                         .px(px(10.0))
@@ -710,8 +1526,8 @@ pub fn render_code_editor_modal(
                         .child("保存 Ctrl+S")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.editor_save(cx);
-                        })),
-                )
+                        }))
+                }))
                 .child(
                     div()
                         .id("ed-btn-close")
@@ -827,46 +1643,25 @@ pub fn render_code_editor_modal(
     for line_idx in scroll_top..visible_end {
         let line_text = &editor.lines()[line_idx];
         let is_cursor_line = line_idx == cursor_line;
-        let has_match = editor.find_matches().iter().any(|m| m.line == line_idx);
-
-        let content_el = if is_cursor_line && mode == EditorOverlayMode::Normal {
-            let split_byte = char_to_byte_idx(line_text, cursor_col);
-            let before = &line_text[..split_byte];
-            let after = &line_text[split_byte..];
-            let mut row_el = div().flex().flex_row().items_center().flex_1().min_w_0();
-            for span in highlight_line(lang, before) {
-                let seg = before[span.range].to_string();
-                row_el = row_el.child(div().text_color(token_color(span.kind)).child(seg));
-            }
-            if !preedit.is_empty() {
-                row_el = row_el.child(
-                    div()
-                        .bg(Theme::bg_card_active())
-                        .text_color(Theme::text_primary())
-                        .child(preedit.clone()),
-                );
-            }
-            if cursor_visible {
-                row_el = row_el.child(div().w(px(2.0)).h(px(16.0)).bg(Theme::accent_blue()));
-            }
-            for span in highlight_line(lang, after) {
-                let seg = after[span.range].to_string();
-                row_el = row_el.child(div().text_color(token_color(span.kind)).child(seg));
-            }
-            row_el
+        let has_match = editor
+            .find_matches()
+            .binary_search_by_key(&line_idx, |m| m.line)
+            .is_ok();
+        let sel_bytes = line_selection_byte_range(line_idx, line_text, sel_range);
+        let cursor_byte = if is_cursor_line && mode == EditorOverlayMode::Normal {
+            Some(char_to_byte_idx(line_text, cursor_col))
         } else {
-            let mut row_el = div().flex().flex_row().items_center().flex_1().min_w_0();
-            let spans = highlight_line(lang, line_text);
-            if spans.is_empty() {
-                row_el = row_el.child(" ");
-            } else {
-                for span in spans {
-                    let seg = line_text[span.range].to_string();
-                    row_el = row_el.child(div().text_color(token_color(span.kind)).child(seg));
-                }
-            }
-            row_el
+            None
         };
+
+        let content_el = render_highlighted_line_with_overlays(
+            lang,
+            line_text,
+            sel_bytes,
+            cursor_byte,
+            &preedit,
+            cursor_visible,
+        );
 
         let row_bg = if is_cursor_line {
             rgba(0x2834_5766)
@@ -880,7 +1675,7 @@ pub fn render_code_editor_modal(
             div()
                 .id(SharedString::from(format!("ed-line-{line_idx}")))
                 .w_full()
-                .h(px(21.0))
+                .h(px(line_height_px))
                 .px(px(10.0))
                 .bg(row_bg)
                 .flex()
@@ -890,9 +1685,31 @@ pub fn render_code_editor_modal(
                 .cursor_text()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.editor_click_line(line_idx, cx);
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        let win_x: f32 = ev.position.x.into();
+                        this.editor_mouse_down_line(
+                            line_idx,
+                            win_x,
+                            ev.modifiers.shift,
+                            ev.click_count,
+                            cx,
+                        );
                         cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        let win_x: f32 = ev.position.x.into();
+                        let win_y: f32 = ev.position.y.into();
+                        this.editor_mouse_drag_point(win_x, win_y, cx);
+                    } else {
+                        this.editor_mouse_up(cx);
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                        this.editor_mouse_up(cx);
                     }),
                 )
                 .child(
@@ -912,10 +1729,44 @@ pub fn render_code_editor_modal(
         );
     }
 
+    // Visual proportional scrollbar indicator for large files
+    let scrollbar_el = (total_lines > visible_count).then(|| {
+        let ratio = (visible_count as f32 / total_lines.max(1) as f32).clamp(0.06, 1.0);
+        let top_frac =
+            (scroll_top as f32 / total_lines.saturating_sub(visible_count).max(1) as f32).clamp(0.0, 1.0);
+        let top_pct = top_frac * (1.0 - ratio);
+        div()
+            .absolute()
+            .right(px(3.0))
+            .top(px(6.0))
+            .bottom(px(6.0))
+            .w(px(5.0))
+            .rounded(px(3.0))
+            .bg(rgba(0x1f24_3588))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(gpui::relative(top_pct))
+                    .h(gpui::relative(ratio))
+                    .rounded(px(3.0))
+                    .bg(Theme::border_focus()),
+            )
+    });
+
     let status_text = editor
         .status_message()
         .map(ToString::to_string)
-        .unwrap_or_else(|| "Ctrl+S 保存 · Ctrl+F 查找 · Ctrl+G 跳行 · Esc 关闭".to_string());
+        .unwrap_or_else(|| {
+            "Ctrl+S 保存 · Ctrl+Z/Y 撤销重做 · Ctrl+A/C/X/V 选区剪贴板 · Ctrl+F 查找 · Esc 关闭"
+                .to_string()
+        });
+
+    let sel_info = editor
+        .selected_char_count()
+        .map(|n| format!("  |  已选 {n} 字"))
+        .unwrap_or_default();
 
     let footer = div()
         .w_full()
@@ -932,24 +1783,77 @@ pub fn render_code_editor_modal(
         .text_color(Theme::text_muted())
         .child(status_text)
         .child(format!(
-            "Ln {}, Col {}  |  {} 行  |  {}",
+            "Ln {}, Col {}{}  |  {} 行  |  {}",
             cursor_line + 1,
             cursor_col + 1,
+            sel_info,
             total_lines,
             if editor.use_crlf { "CRLF" } else { "LF" }
         ));
 
+    // Zero-cost layout & font-advance observer to keep exact viewport bounds, visible_rows, and glyph width
+    let bounds_probe = canvas(
+        move |bounds: Bounds<Pixels>, window, _| {
+            let left_x: f32 = bounds.origin.x.into();
+            let top_y: f32 = bounds.origin.y.into();
+            let height_px: f32 = bounds.size.height.into();
+            let rows = ((height_px - 12.0).max(line_height_px) / line_height_px).floor() as usize;
+            let font_id = window
+                .text_system()
+                .resolve_font(&gpui::font(font_for_probe.clone()));
+            let measured = window
+                .text_system()
+                .advance(font_id, px(clamped_font_size), 'M')
+                .ok()
+                .map(|s| f32::from(s.width))
+                .filter(|&w| w > 2.0)
+                .unwrap_or(clamped_font_size * 0.6);
+            let mut m = viewport_ref.borrow_mut();
+            m.body_left_x = left_x;
+            m.body_top_y = top_y;
+            m.body_bottom_y = top_y + height_px;
+            m.visible_rows = rows.clamp(6, 200);
+            m.line_height_px = line_height_px;
+            m.char_advance_px = measured;
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0();
+
     div()
         .id("code-editor-backdrop")
+        .occlude()
         .absolute()
         .inset_0()
-        .bg(rgba(0x0608_0dcc))
+        .bg(Theme::overlay_backdrop())
         .flex()
         .items_center()
         .justify_center()
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_scroll_wheel(|_: &ScrollWheelEvent, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+            if ev.pressed_button == Some(MouseButton::Left) {
+                let win_x: f32 = ev.position.x.into();
+                let win_y: f32 = ev.position.y.into();
+                this.editor_mouse_drag_point(win_x, win_y, cx);
+            } else {
+                this.editor_mouse_up(cx);
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                this.editor_mouse_up(cx);
+            }),
+        )
         .child(
             div()
                 .id("code-editor-panel")
@@ -967,23 +1871,45 @@ pub fn render_code_editor_modal(
                 .child(
                     div()
                         .id("code-editor-body")
+                        .relative()
                         .flex_1()
                         .min_h_0()
                         .w_full()
                         .py(px(6.0))
                         .overflow_hidden()
                         .font_family(font_family.clone())
-                        .text_sm()
-                        .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+                        .text_size(px(clamped_font_size))
+                        .cursor_text()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                let win_x: f32 = ev.position.x.into();
+                                let win_y: f32 = ev.position.y.into();
+                                this.editor_mouse_down_point(
+                                    win_x,
+                                    win_y,
+                                    ev.modifiers.shift,
+                                    ev.click_count,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _, cx| {
                             let lines = match ev.delta {
                                 ScrollDelta::Lines(pt) => (-pt.y * 3.0).round() as i32,
-                                ScrollDelta::Pixels(pt) => (-f32::from(pt.y) / 18.0).round() as i32,
+                                ScrollDelta::Pixels(pt) => {
+                                    (-f32::from(pt.y) / line_height_px).round() as i32
+                                }
                             };
                             if lines != 0 {
                                 this.editor_scroll(lines, cx);
                             }
+                            cx.stop_propagation();
                         }))
-                        .children(rows),
+                        .child(bounds_probe)
+                        .children(rows)
+                        .children(scrollbar_el),
                 )
                 .child(footer),
         )
@@ -1024,7 +1950,7 @@ impl CodeLanguage {
             Self::Json => "JSON",
             Self::Toml => "TOML",
             Self::Yaml => "YAML",
-            Self::Shell => "Shell",
+            Self::Shell => "Shell/PS1",
             Self::Sql => "SQL",
             Self::Markdown => "Markdown",
             Self::Markup => "HTML/CSS",
@@ -1067,17 +1993,21 @@ pub fn detect_language(path: &Path) -> CodeLanguage {
         Some("json" | "jsonc") => CodeLanguage::Json,
         Some("toml") => CodeLanguage::Toml,
         Some("yml" | "yaml") => CodeLanguage::Yaml,
-        Some("sh" | "bash" | "zsh" | "ps1" | "psm1" | "cmd" | "bat") => CodeLanguage::Shell,
+        Some("sh" | "bash" | "zsh" | "ps1" | "psm1" | "psd1" | "cmd" | "bat") => {
+            CodeLanguage::Shell
+        }
         Some("sql") => CodeLanguage::Sql,
         Some("md" | "markdown") => CodeLanguage::Markdown,
-        Some("html" | "htm" | "xml" | "svg" | "css" | "scss") => CodeLanguage::Markup,
+        Some("html" | "htm" | "xml" | "svg" | "css" | "scss" | "less") => CodeLanguage::Markup,
         _ => {
             let name = path
                 .file_name()
                 .and_then(|s| s.to_str())
                 .map(|s| s.to_ascii_lowercase());
             match name.as_deref() {
-                Some("dockerfile" | "makefile") => CodeLanguage::Shell,
+                Some("dockerfile" | "makefile" | ".bashrc" | ".zshrc" | ".profile") => {
+                    CodeLanguage::Shell
+                }
                 _ => CodeLanguage::PlainText,
             }
         }
@@ -1088,7 +2018,7 @@ pub fn highlight_line(lang: CodeLanguage, line: &str) -> Vec<HighlightSpan> {
     if line.is_empty() {
         return Vec::new();
     }
-    if lang == CodeLanguage::PlainText {
+    if lang == CodeLanguage::PlainText || line.len() > MAX_HIGHLIGHT_LINE_BYTES {
         return vec![HighlightSpan {
             range: 0..line.len(),
             kind: TokenKind::Plain,
@@ -1116,6 +2046,41 @@ pub fn highlight_line(lang: CodeLanguage, line: &str) -> Vec<HighlightSpan> {
     let mut spans: Vec<HighlightSpan> = Vec::new();
 
     while i < len {
+        // HTML comments `<!-- ... -->`
+        if lang == CodeLanguage::Markup
+            && i + 3 < len
+            && &bytes[i..i + 4] == b"<!--"
+        {
+            let start = i;
+            i += 4;
+            while i + 2 < len && &bytes[i..i + 3] != b"-->" {
+                i += 1;
+            }
+            if i + 2 < len {
+                i += 3;
+            } else {
+                i = len;
+            }
+            push_span(&mut spans, start..i, TokenKind::Comment);
+            continue;
+        }
+
+        // PowerShell block comments `<# ... #>`
+        if lang == CodeLanguage::Shell && i + 1 < len && bytes[i] == b'<' && bytes[i + 1] == b'#' {
+            let start = i;
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'#' && bytes[i + 1] == b'>') {
+                i += 1;
+            }
+            if i + 1 < len {
+                i += 2;
+            } else {
+                i = len;
+            }
+            push_span(&mut spans, start..i, TokenKind::Comment);
+            continue;
+        }
+
         // Line comments
         if has_slash_comment(lang) && i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
             push_span(&mut spans, i..len, TokenKind::Comment);
@@ -1131,7 +2096,11 @@ pub fn highlight_line(lang: CodeLanguage, line: &str) -> Vec<HighlightSpan> {
         }
 
         // Block comment on single line `/* ... */`
-        if has_slash_comment(lang) && i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+        if (has_slash_comment(lang) || matches!(lang, CodeLanguage::Sql | CodeLanguage::Markup))
+            && i + 1 < len
+            && bytes[i] == b'/'
+            && bytes[i + 1] == b'*'
+        {
             let start = i;
             i += 2;
             while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
@@ -1146,16 +2115,90 @@ pub fn highlight_line(lang: CodeLanguage, line: &str) -> Vec<HighlightSpan> {
             continue;
         }
 
+        // HTML/XML tag names `<tag` or `</tag`
+        if lang == CodeLanguage::Markup && bytes[i] == b'<' {
+            let start = i;
+            i += 1;
+            if i < len && bytes[i] == b'/' {
+                i += 1;
+            }
+            let tag_start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_') {
+                i += 1;
+            }
+            if i > tag_start {
+                push_span(&mut spans, start..tag_start, TokenKind::Operator);
+                push_span(&mut spans, tag_start..i, TokenKind::Keyword);
+                continue;
+            }
+            push_span(&mut spans, start..i, TokenKind::Operator);
+            continue;
+        }
+
+        // CSS at-rules (`@media`, `@import`, `@keyframes`)
+        if lang == CodeLanguage::Markup && bytes[i] == b'@' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+                i += 1;
+            }
+            push_span(&mut spans, start..i, TokenKind::Keyword);
+            continue;
+        }
+
+        // CSS hex colors (`#fff`, `#7aa2f7`)
+        if lang == CodeLanguage::Markup && bytes[i] == b'#' {
+            let start = i;
+            i += 1;
+            while i < len && bytes[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            if i > start + 1 {
+                push_span(&mut spans, start..i, TokenKind::Number);
+                continue;
+            }
+            push_span(&mut spans, start..i, TokenKind::Operator);
+            continue;
+        }
+
+        // Shell / PowerShell variables (`$HOME`, `$env:PATH`, `${var}`)
+        if lang == CodeLanguage::Shell && bytes[i] == b'$' {
+            let start = i;
+            i += 1;
+            if i < len && bytes[i] == b'{' {
+                i += 1;
+                while i < len && bytes[i] != b'}' {
+                    i += 1;
+                }
+                if i < len {
+                    i += 1;
+                }
+            } else {
+                while i < len
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b':')
+                {
+                    i += 1;
+                }
+            }
+            push_span(&mut spans, start..i, TokenKind::Type);
+            continue;
+        }
+
         // String literals (`"`, `'`, `` ` ``)
         let quote = bytes[i];
         if quote == b'"'
             || (quote == b'\'' && lang != CodeLanguage::Rust && lang != CodeLanguage::Json)
-            || (quote == b'`' && matches!(lang, CodeLanguage::JavaScript | CodeLanguage::Go | CodeLanguage::Markdown))
+            || (quote == b'`'
+                && matches!(
+                    lang,
+                    CodeLanguage::JavaScript | CodeLanguage::Go | CodeLanguage::Markdown
+                ))
         {
             let start = i;
             i += 1;
+            let backslash_escapes = !(lang == CodeLanguage::Shell && quote == b'\'');
             while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
+                if backslash_escapes && bytes[i] == b'\\' && i + 1 < len {
                     i += 2;
                     continue;
                 }
@@ -1182,17 +2225,30 @@ pub fn highlight_line(lang: CodeLanguage, line: &str) -> Vec<HighlightSpan> {
             continue;
         }
 
-        // Identifiers / keywords / types / function calls
+        // Identifiers / keywords / types / function calls / YAML keys / PowerShell cmdlets
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
             let start = i;
             i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            let allow_hyphen = matches!(
+                lang,
+                CodeLanguage::Yaml | CodeLanguage::Shell | CodeLanguage::Markup
+            );
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'_'
+                    || (allow_hyphen && bytes[i] == b'-'))
+            {
                 i += 1;
             }
             let word = &line[start..i];
             let next_non_ws = line[i..].bytes().find(|b| !b.is_ascii_whitespace());
             let kind = if is_keyword(lang, word) {
                 TokenKind::Keyword
+            } else if (matches!(lang, CodeLanguage::Yaml | CodeLanguage::Markup)
+                && next_non_ws == Some(b':'))
+                || (lang == CodeLanguage::Shell && is_powershell_cmdlet(word))
+            {
+                TokenKind::Function
             } else if is_type(lang, word) {
                 TokenKind::Type
             } else if next_non_ws == Some(b'(') {
@@ -1224,6 +2280,41 @@ pub fn highlight_line(lang: CodeLanguage, line: &str) -> Vec<HighlightSpan> {
     spans
 }
 
+fn is_powershell_cmdlet(word: &str) -> bool {
+    let Some((verb, noun)) = word.split_once('-') else {
+        return false;
+    };
+    !noun.is_empty()
+        && matches!(
+            verb.to_ascii_lowercase().as_str(),
+            "get"
+                | "set"
+                | "new"
+                | "remove"
+                | "add"
+                | "clear"
+                | "write"
+                | "read"
+                | "invoke"
+                | "test"
+                | "join"
+                | "split"
+                | "copy"
+                | "move"
+                | "select"
+                | "where"
+                | "foreach"
+                | "start"
+                | "stop"
+                | "expand"
+                | "compress"
+                | "import"
+                | "export"
+                | "convertfrom"
+                | "convertto"
+        )
+}
+
 fn push_span(spans: &mut Vec<HighlightSpan>, range: Range<usize>, kind: TokenKind) {
     if range.is_empty() {
         return;
@@ -1246,7 +2337,6 @@ fn has_slash_comment(lang: CodeLanguage) -> bool {
             | CodeLanguage::Go
             | CodeLanguage::CStyle
             | CodeLanguage::Json
-            | CodeLanguage::Markup
     )
 }
 
@@ -1421,32 +2511,61 @@ fn is_keyword(lang: CodeLanguage, word: &str) -> bool {
                 | "null"
                 | "nullptr"
         ),
-        CodeLanguage::Json | CodeLanguage::Toml | CodeLanguage::Yaml => {
+        CodeLanguage::Json | CodeLanguage::Toml => {
             matches!(word, "true" | "false" | "null")
         }
+        CodeLanguage::Yaml => matches!(
+            word.to_ascii_lowercase().as_str(),
+            "true" | "false" | "null" | "yes" | "no" | "on" | "off"
+        ),
         CodeLanguage::Shell => matches!(
-            word,
+            word.to_ascii_lowercase().as_str(),
             "if" | "then"
                 | "else"
+                | "elseif"
                 | "elif"
                 | "fi"
                 | "for"
+                | "foreach"
                 | "in"
                 | "do"
                 | "done"
                 | "while"
+                | "until"
+                | "switch"
                 | "case"
                 | "esac"
                 | "function"
+                | "filter"
+                | "param"
+                | "begin"
+                | "process"
+                | "end"
+                | "try"
+                | "catch"
+                | "finally"
+                | "throw"
+                | "trap"
+                | "using"
+                | "class"
                 | "export"
                 | "local"
+                | "readonly"
+                | "declare"
+                | "source"
+                | "unset"
+                | "shift"
+                | "set"
                 | "return"
+                | "break"
+                | "continue"
+                | "exit"
                 | "echo"
-                | "param"
         ),
         CodeLanguage::Sql => matches!(
             word.to_ascii_uppercase().as_str(),
             "SELECT"
+                | "DISTINCT"
                 | "FROM"
                 | "WHERE"
                 | "INSERT"
@@ -1456,22 +2575,61 @@ fn is_keyword(lang: CodeLanguage, word: &str) -> bool {
                 | "SET"
                 | "DELETE"
                 | "CREATE"
+                | "ALTER"
+                | "DROP"
                 | "TABLE"
+                | "INDEX"
+                | "VIEW"
+                | "PRIMARY"
+                | "FOREIGN"
+                | "KEY"
+                | "REFERENCES"
+                | "DEFAULT"
                 | "JOIN"
                 | "LEFT"
+                | "RIGHT"
                 | "INNER"
+                | "OUTER"
+                | "FULL"
+                | "CROSS"
                 | "ON"
                 | "ORDER"
                 | "BY"
                 | "GROUP"
+                | "HAVING"
                 | "LIMIT"
+                | "OFFSET"
+                | "ASC"
+                | "DESC"
+                | "UNION"
+                | "ALL"
+                | "WITH"
+                | "RETURNING"
+                | "CASE"
+                | "WHEN"
+                | "THEN"
+                | "ELSE"
+                | "END"
+                | "IN"
+                | "IS"
+                | "LIKE"
+                | "BETWEEN"
+                | "EXISTS"
                 | "AND"
                 | "OR"
                 | "NOT"
                 | "NULL"
+                | "TRUE"
+                | "FALSE"
                 | "AS"
         ),
-        CodeLanguage::Markup | CodeLanguage::Markdown | CodeLanguage::PlainText => false,
+        CodeLanguage::Markup => matches!(
+            word.to_ascii_lowercase().as_str(),
+            "important" | "inherit" | "initial" | "unset" | "none" | "auto" | "flex" | "grid"
+                | "block" | "inline" | "inline-block" | "inline-flex" | "relative" | "absolute"
+                | "fixed" | "sticky" | "solid" | "dashed" | "dotted" | "hidden" | "scroll"
+        ),
+        CodeLanguage::Markdown | CodeLanguage::PlainText => false,
     }
 }
 

@@ -200,12 +200,17 @@ async fn open_pipe_with_retry(pipe_name: &str, attempts: usize) -> Result<NamedP
 }
 
 fn find_daemon_executable() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join("wmuxd.exe");
-        if sibling.is_file() {
-            return Some(sibling);
+    if let Ok(exe) = std::env::current_exe() {
+        for candidate_exe in [Some(exe.clone()), std::fs::canonicalize(&exe).ok()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(dir) = candidate_exe.parent() {
+                let sibling = dir.join("wmuxd.exe");
+                if sibling.is_file() {
+                    return Some(sibling);
+                }
+            }
         }
     }
     let path_var = std::env::var_os("PATH")?;

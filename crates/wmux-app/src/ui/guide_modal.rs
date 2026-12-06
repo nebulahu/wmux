@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::ui::app_view::WmuxApp;
 use crate::ui::theme::Theme;
+use crate::update_check::ReleaseUpdateInfo;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -135,7 +136,13 @@ fn focus_direction_label(config: &AppConfig) -> String {
     }
 }
 
-pub fn render_guide_modal(config: &AppConfig, cx: &mut Context<WmuxApp>) -> impl IntoElement {
+pub fn render_guide_modal(
+    config: &AppConfig,
+    user_path_installed: bool,
+    explorer_menu_installed: bool,
+    available_update: Option<&ReleaseUpdateInfo>,
+    cx: &mut Context<WmuxApp>,
+) -> impl IntoElement {
     let mono_font = config.font_family.as_str();
     let toggle_help_key = config.shortcut_label("toggle_help", "ctrl+shift+h");
     let tmux_status = match config.tmux_prefix_label() {
@@ -507,8 +514,109 @@ pub fn render_guide_modal(config: &AppConfig, cx: &mut Context<WmuxApp>) -> impl
                                                 .text_xs()
                                                 .text_color(Theme::text_muted())
                                                 .child(
-                                                    "wmux up  ·  wmux workspace new --worktree feat/x  ·  wmux --json workspace list  ·  wmux tmux split-window -h",
+                                                    "wmux setup-path  ·  wmux up  ·  wmux workspace new --worktree feat/x  ·  wmux --json workspace list",
                                                 ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .pt(px(4.0))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .id("btn-guide-setup-path")
+                                                .px(px(10.0))
+                                                .py(px(4.0))
+                                                .rounded(px(5.0))
+                                                .cursor_pointer()
+                                                .bg(Theme::bg_sidebar())
+                                                .border_1()
+                                                .border_color(if user_path_installed {
+                                                    Theme::status_completed()
+                                                } else {
+                                                    Theme::accent_blue()
+                                                })
+                                                .hover(|s| s.bg(Theme::bg_card_hover()))
+                                                .text_xs()
+                                                .text_color(if user_path_installed {
+                                                    Theme::status_completed()
+                                                } else {
+                                                    Theme::accent_blue()
+                                                })
+                                                .child(if user_path_installed {
+                                                    "✓ 用户 PATH 已配置（点击移除）"
+                                                } else {
+                                                    "+ 一键配置用户 PATH (wmux setup-path)"
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_user_path(cx);
+                                                    cx.stop_propagation();
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-guide-ctx-menu")
+                                                .px(px(10.0))
+                                                .py(px(4.0))
+                                                .rounded(px(5.0))
+                                                .cursor_pointer()
+                                                .bg(Theme::bg_sidebar())
+                                                .border_1()
+                                                .border_color(if explorer_menu_installed {
+                                                    Theme::status_completed()
+                                                } else {
+                                                    Theme::border_subtle()
+                                                })
+                                                .hover(|s| s.bg(Theme::bg_card_hover()))
+                                                .text_xs()
+                                                .text_color(if explorer_menu_installed {
+                                                    Theme::status_completed()
+                                                } else {
+                                                    Theme::text_secondary()
+                                                })
+                                                .child(if explorer_menu_installed {
+                                                    "✓ 右键菜单已注册"
+                                                } else {
+                                                    "+ 注册目录右键菜单"
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_explorer_context_menu(cx);
+                                                    cx.stop_propagation();
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-guide-check-update")
+                                                .px(px(10.0))
+                                                .py(px(4.0))
+                                                .rounded(px(5.0))
+                                                .cursor_pointer()
+                                                .bg(Theme::bg_sidebar())
+                                                .border_1()
+                                                .border_color(if available_update.is_some() {
+                                                    Theme::status_waiting()
+                                                } else {
+                                                    Theme::border_subtle()
+                                                })
+                                                .hover(|s| s.bg(Theme::bg_card_hover()))
+                                                .text_xs()
+                                                .text_color(if available_update.is_some() {
+                                                    Theme::status_waiting()
+                                                } else {
+                                                    Theme::text_secondary()
+                                                })
+                                                .child(match available_update {
+                                                    Some(u) => format!("↑ 新版本 {} 可用（前往下载）", u.tag_name),
+                                                    None => format!("检查更新 (v{})", env!("CARGO_PKG_VERSION")),
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.check_for_updates_manual(cx);
+                                                    cx.stop_propagation();
+                                                })),
                                         ),
                                 ),
                         ),

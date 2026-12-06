@@ -5,6 +5,7 @@ use crate::context_menu::{
 use crate::project_config::{
     LoadedProjectConfig, TrustedProjectsStore, execute_project_plan,
 };
+use crate::user_path::{install_user_path, is_user_path_installed, uninstall_user_path};
 use crate::worktree::{
     create_git_worktree, inspect_linked_worktree, remove_git_worktree_with_retry,
 };
@@ -108,6 +109,15 @@ enum Command {
     ContextMenu {
         #[command(subcommand)]
         cmd: ContextMenuCmd,
+    },
+    /// Idempotently add or remove wmux's directory in per-user PATH (`HKCU\Environment\Path`, no UAC).
+    SetupPath {
+        /// Remove wmux's directory from user PATH instead of adding it.
+        #[arg(long, conflicts_with = "status")]
+        uninstall: bool,
+        /// Check whether wmux's directory is currently present in user PATH.
+        #[arg(long)]
+        status: bool,
     },
     Daemon {
         #[command(subcommand)]
@@ -351,6 +361,10 @@ pub enum CliAction {
         force: bool,
     },
     ContextMenu(ContextMenuCmd),
+    SetupPath {
+        uninstall: bool,
+        status: bool,
+    },
     StopDaemon,
 }
 
@@ -678,6 +692,7 @@ where
             }
         }
         Command::ContextMenu { cmd } => CliAction::ContextMenu(cmd),
+        Command::SetupPath { uninstall, status } => CliAction::SetupPath { uninstall, status },
         Command::Daemon { cmd } => match cmd {
             DaemonCmd::Status => CliAction::Direct(ClientRequest::DaemonStatus),
             DaemonCmd::Stop => CliAction::StopDaemon,
@@ -785,6 +800,53 @@ pub async fn run_cli(args: Vec<String>) -> Result<String> {
                 }
             }
         };
+    }
+
+    if let CliAction::SetupPath { uninstall, status } = inv.action {
+        if status {
+            let installed = is_user_path_installed(None);
+            if inv.json {
+                return Ok(serde_json::json!({ "installed": installed }).to_string());
+            }
+            return Ok(if installed {
+                "installed".to_string()
+            } else {
+                "not_installed".to_string()
+            });
+        }
+        if uninstall {
+            let (dir, changed) = uninstall_user_path(None)?;
+            if inv.json {
+                return Ok(serde_json::json!({
+                    "installed": false,
+                    "changed": changed,
+                    "dir": dir.to_string_lossy()
+                })
+                .to_string());
+            }
+            return Ok(if changed {
+                format!("Removed {} from user PATH", dir.display())
+            } else {
+                format!("{} was not present in user PATH", dir.display())
+            });
+        }
+        let (dir, changed) = install_user_path(None)?;
+        if inv.json {
+            return Ok(serde_json::json!({
+                "installed": true,
+                "changed": changed,
+                "dir": dir.to_string_lossy()
+            })
+            .to_string());
+        }
+        return Ok(if changed {
+            format!(
+                "Added {} to user PATH (open a new terminal to use `wmux`)",
+                dir.display()
+            )
+        } else {
+            format!("{} is already in user PATH", dir.display())
+        });
     }
 
     if matches!(inv.action, CliAction::StopDaemon) {
@@ -1072,6 +1134,7 @@ pub async fn run_cli(args: Vec<String>) -> Result<String> {
         CliAction::ProjectUp { .. }
         | CliAction::CreateWorktreeWorkspace { .. }
         | CliAction::ContextMenu(_)
+        | CliAction::SetupPath { .. }
         | CliAction::StopDaemon => unreachable!(),
     };
 

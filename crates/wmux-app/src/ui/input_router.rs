@@ -97,6 +97,9 @@ impl WmuxApp {
                 self.show_guide = !self.show_guide;
                 if self.show_guide {
                     self.ime_preedit = None;
+                    self.explorer_menu_installed =
+                        wmux_cli::context_menu::is_context_menu_installed();
+                    self.user_path_installed = wmux_cli::user_path::is_user_path_installed(None);
                 }
                 cx.notify();
             }
@@ -398,19 +401,39 @@ impl WmuxApp {
         }
 
         if self.editor.is_some() {
-            if event.keystroke.modifiers.control
-                && !event.keystroke.modifiers.alt
-                && event.keystroke.key.eq_ignore_ascii_case("v")
-            {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
-                    && let Some(ed) = &mut self.editor
-                {
-                    ed.commit_text(&text);
-                    self.reset_cursor_blink();
-                    cx.notify();
+            if event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
+                if event.keystroke.key.eq_ignore_ascii_case("c") {
+                    if let Some(ed) = &mut self.editor
+                        && let Some(text) = ed.copy_selection()
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
                 }
-                cx.stop_propagation();
-                return;
+                if event.keystroke.key.eq_ignore_ascii_case("x") {
+                    if let Some(ed) = &mut self.editor
+                        && let Some(text) = ed.cut_selection()
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        self.reset_cursor_blink();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                if event.keystroke.key.eq_ignore_ascii_case("v") {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                        && let Some(ed) = &mut self.editor
+                    {
+                        ed.commit_text(&text);
+                        self.reset_cursor_blink();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
             }
             let outcome = self.editor.as_mut().map(|ed| {
                 ed.handle_key(

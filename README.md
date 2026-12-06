@@ -17,7 +17,21 @@ Windows 原生 GPU 渲染（Rust + GPUI / DirectX）的 AI Agent / 多项目并�
 - **跨重启惰性恢复**：自动落盘工作区骨架快照至 `%APPDATA%\wmux\snapshot.json`，电脑重启后按需惰性唤醒各 Workspace 的 Shell。
 - **AI Agent 状态感知与通知**：自动解析 `OSC 7/9/99/777/133` 与 `BEL`，并提供 `wmux status` / `wmux notify` 供 Claude Code / Codex / Gemini CLI Hooks 上报状态与触发 Windows Toast 系统通知（点击通知直达目标 Pane）。
 - **语义 CLI + `tmux` 子命令兼容**：支持 `--json` 输出以及常用 `tmux` 子命令（`new-session`、`split-window`、`send-keys`、`capture-pane`、`list-panes` 等）。
-- **零运行时依赖分发**：Release 构建静态链接 CRT，最终用户仅需 `wmux.exe` 与 `wmuxd.exe` 即可直接运行，无需安装 Rust、VC++ Redistributable、Node.js 或 WebView2。
+- **内置轻量代码编辑器升级（v0.7.0）**：支持鼠标点击精确定位（含宽字符对齐）、鼠标拖拽/双击选词/三击选行与 `Shift+方向键` 扩选、`Ctrl+A/C/X/V` 选区剪贴板读写、有界多步撤销与重做（`Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`）、保存严格保留原文件 `CRLF/LF` 与末尾换行、按可视窗口虚拟化渲染加滚动条指示，并扩展 YAML、PowerShell/Bash、SQL、HTML/CSS 语法着色。
+- **零运行时依赖分发与自动化安装体系（v0.7.0）**：Release 构建静态链接 CRT，最终用户仅需 `wmux.exe` 与 `wmuxd.exe` 即可直接运行（`package.ps1` 自动执行 `dumpbin` 零外部 DLL 严格门禁并生成 `.sha256` 校验文件），配套提供一键安装脚本（`scripts/install.ps1`）、免 UAC 用户级 PATH 配置（`wmux setup-path`）、可选非打扰式 GitHub Release 新版本提示、`scoop` / `winget` 清单模板及 GitHub Actions 自动发布流水线。
+
+## 快速安装（Windows x64）
+
+```powershell
+# 一键下载最新版、校验 SHA-256、解压至 %LOCALAPPDATA%\wmux 并自动配置用户 PATH（免管理员权限）
+irm https://raw.githubusercontent.com/nebulahu/wmux/main/scripts/install.ps1 | iex
+
+# 手动配置 / 移除当前目录到用户级 PATH（HKCU\Environment\Path）
+wmux setup-path
+wmux setup-path --uninstall
+```
+
+包管理器清单模板位于 [packaging/scoop/wmux.json](packaging/scoop/wmux.json) 与 [packaging/winget/](packaging/winget/)。
 
 ## 默认快捷键（可在 `%APPDATA%\wmux\config.toml` 自定义）
 
@@ -58,6 +72,11 @@ wmux up . --trust
 # 一键创建/清理并行 Git Worktree 工作区
 wmux workspace new --worktree feat/auth-refactor
 wmux workspace close <workspace_id> --remove-worktree
+
+# 配置 / 移除用户级 PATH（免 UAC，自动广播环境变量变更）
+wmux setup-path
+wmux setup-path --status
+wmux setup-path --uninstall
 
 # 注册 / 移除 Windows 资源管理器右键菜单（当前用户免 UAC）
 wmux context-menu install

@@ -1,0 +1,16 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: nebulahu.wmux
+PackageVersion: 0.7.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: wmux.exe
+    PortableCommandAlias: wmux
+  - RelativeFilePath: wmuxd.exe
+    PortableCommandAlias: wmuxd
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/nebulahu/wmux/releases/download/v0.7.0/wmux-v0.7.0-windows-x64.zip
+    InstallerSha256: 9AE06A41CB99B37D7B4B11FA5367E3F2BA66318F75391ABE2FE553233B088028
+ManifestType: installer
+ManifestVersion: 1.6.0

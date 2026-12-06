@@ -47,18 +47,22 @@ pub fn build_explorer_menu_entries(classes_prefix: &str, wmux_exe: &Path) -> Vec
 
 pub fn resolve_wmux_gui_exe() -> Result<PathBuf> {
     if let Ok(current) = std::env::current_exe() {
-        if current
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("wmux.exe"))
-            && current.is_file()
-        {
-            return Ok(strip_verbatim_prefix(&current));
-        }
-        if let Some(parent) = current.parent() {
-            let sibling = parent.join("wmux.exe");
-            if sibling.is_file() {
-                return Ok(strip_verbatim_prefix(&sibling));
+        // Prefer canonicalized target first so WinGet/Scoop symlink shims resolve to the real install dir.
+        let candidates = [std::fs::canonicalize(&current).ok(), Some(current)];
+        for candidate in candidates.into_iter().flatten() {
+            if candidate
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("wmux.exe"))
+                && candidate.is_file()
+            {
+                return Ok(strip_verbatim_prefix(&candidate));
+            }
+            if let Some(parent) = candidate.parent() {
+                let sibling = parent.join("wmux.exe");
+                if sibling.is_file() {
+                    return Ok(strip_verbatim_prefix(&sibling));
+                }
             }
         }
     }
@@ -110,7 +114,7 @@ mod win_reg {
     use std::path::Path;
 
     type Hkey = isize;
-    const HKEY_CURRENT_USER: Hkey = 0x8000_0001u32 as isize;
+    const HKEY_CURRENT_USER: Hkey = 0x8000_0001u32 as i32 as isize;
     const KEY_READ: u32 = 0x20019;
     const KEY_WRITE: u32 = 0x20006;
     const REG_OPTION_NON_VOLATILE: u32 = 0;
