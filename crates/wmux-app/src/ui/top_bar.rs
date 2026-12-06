@@ -438,6 +438,7 @@ impl WmuxApp {
                             })),
                     )
                     .when_some(self.available_update.as_ref(), |el, upd| {
+                        let installing = self.update_installing;
                         el.child(
                             div()
                                 .id("btn-titlebar-update")
@@ -448,14 +449,29 @@ impl WmuxApp {
                                 .font_family("Microsoft YaHei UI")
                                 .bg(Theme::bg_card_active())
                                 .border_1()
-                                .border_color(Theme::status_waiting())
-                                .hover(|s| s.bg(Theme::status_waiting()).text_color(Theme::bg_canvas()))
+                                .border_color(if installing {
+                                    Theme::accent_blue()
+                                } else {
+                                    Theme::status_waiting()
+                                })
+                                .hover(|s| {
+                                    s.bg(Theme::status_waiting())
+                                        .text_color(Theme::bg_canvas())
+                                })
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(Theme::status_waiting())
-                                .child(format!("↑ {}", upd.tag_name))
+                                .text_color(if installing {
+                                    Theme::accent_blue()
+                                } else {
+                                    Theme::status_waiting()
+                                })
+                                .child(if installing {
+                                    "⟳ 正在升级…".to_string()
+                                } else {
+                                    format!("↑ 升级 {}", upd.tag_name)
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_release_update_page(cx);
+                                    this.install_available_update(cx);
                                     cx.stop_propagation();
                                 })),
                         )

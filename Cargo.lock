@@ -7159,7 +7159,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wmux-app"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -7179,7 +7179,7 @@ dependencies = [
 
 [[package]]
 name = "wmux-cli"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -7193,7 +7193,7 @@ dependencies = [
 
 [[package]]
 name = "wmux-daemon"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -7214,7 +7214,7 @@ dependencies = [
 
 [[package]]
 name = "wmux-protocol"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "serde",
  "serde_json",

@@ -141,6 +141,7 @@ pub fn render_guide_modal(
     user_path_installed: bool,
     explorer_menu_installed: bool,
     available_update: Option<&ReleaseUpdateInfo>,
+    update_installing: bool,
     cx: &mut Context<WmuxApp>,
 ) -> impl IntoElement {
     let mono_font = config.font_family.as_str();
@@ -514,7 +515,7 @@ pub fn render_guide_modal(
                                                 .text_xs()
                                                 .text_color(Theme::text_muted())
                                                 .child(
-                                                    "wmux setup-path  ·  wmux up  ·  wmux workspace new --worktree feat/x  ·  wmux --json workspace list",
+                                                    "wmux update  ·  wmux setup-path  ·  wmux up  ·  wmux workspace new --worktree feat/x",
                                                 ),
                                         ),
                                 )
@@ -609,9 +610,13 @@ pub fn render_guide_modal(
                                                 } else {
                                                     Theme::text_secondary()
                                                 })
-                                                .child(match available_update {
-                                                    Some(u) => format!("↑ 新版本 {} 可用（前往下载）", u.tag_name),
-                                                    None => format!("检查更新 (v{})", env!("CARGO_PKG_VERSION")),
+                                                .child(if update_installing {
+                                                    "⟳ 正在下载并安装更新…".to_string()
+                                                } else {
+                                                    match available_update {
+                                                        Some(u) => format!("↑ 一键升级至 {}", u.tag_name),
+                                                        None => format!("检查更新 (v{})", env!("CARGO_PKG_VERSION")),
+                                                    }
                                                 })
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.check_for_updates_manual(cx);

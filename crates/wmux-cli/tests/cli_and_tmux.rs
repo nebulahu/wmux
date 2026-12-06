@@ -642,3 +642,75 @@ fn setup_path_is_idempotent_preserves_existing_entries_and_parses_cli() {
         delete_test_subkey(&subkey);
     }
 }
+
+#[test]
+fn self_update_parses_cli_checksums_validates_pe_and_swaps_atomically() {
+    use wmux_cli::commands::CliAction;
+    use wmux_cli::self_update::{
+        parse_github_latest_release, parse_sha256_sidecar, replace_exe_atomically,
+        validate_extracted_windows_exe,
+    };
+
+    // 1. CLI parsing
+    assert_eq!(
+        parse_args(["wmux", "update"], None).unwrap().action,
+        CliAction::SelfUpdate { check: false }
+    );
+    assert_eq!(
+        parse_args(["wmux", "update", "--check"], None)
+            .unwrap()
+            .action,
+        CliAction::SelfUpdate { check: true }
+    );
+
+    // 2. SHA-256 sidecar parsing
+    let hex_upper = "EA181591E4F3CCA346E75A1672B72F7340FA0E2021E332322DD52211AE48EBDA";
+    assert_eq!(
+        parse_sha256_sidecar(&format!("{hex_upper}  wmux-v0.7.1-windows-x64.zip\r\n")).unwrap(),
+        hex_upper.to_ascii_lowercase()
+    );
+    assert!(parse_sha256_sidecar("not-a-hash").is_err());
+    assert!(parse_sha256_sidecar("").is_err());
+
+    // 3. GitHub release asset URL derivation
+    let json = br#"{"tag_name":"v0.8.0","draft":false,"prerelease":false}"#;
+    let info = parse_github_latest_release("0.7.1", json).unwrap().unwrap();
+    assert_eq!(
+        info.zip_url,
+        "https://github.com/nebulahu/wmux/releases/download/v0.8.0/wmux-v0.8.0-windows-x64.zip"
+    );
+    assert_eq!(info.sha256_url, format!("{}.sha256", info.zip_url));
+
+    // 4. PE validation & atomic exe swap (including legacy wmuxd.exe cleanup)
+    let dir = std::env::temp_dir().join(format!("wmux_self_upd_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let bad_exe = dir.join("bad.exe");
+    std::fs::write(&bad_exe, b"not-pe-and-too-small").unwrap();
+    assert!(validate_extracted_windows_exe(&bad_exe).is_err());
+
+    let mut fake_pe = vec![0u8; 600 * 1024];
+    fake_pe[0] = b'M';
+    fake_pe[1] = b'Z';
+    let staged_new = dir.join("downloaded_wmux.exe");
+    std::fs::write(&staged_new, &fake_pe).unwrap();
+    validate_extracted_windows_exe(&staged_new).unwrap();
+
+    let install_dir = dir.join("install");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    let target_exe = install_dir.join("wmux.exe");
+    let legacy_daemon = install_dir.join("wmuxd.exe");
+    std::fs::write(&target_exe, b"OLD_BINARY").unwrap();
+    std::fs::write(&legacy_daemon, b"LEGACY_DAEMON").unwrap();
+
+    replace_exe_atomically(&target_exe, &staged_new).unwrap();
+    assert_eq!(std::fs::read(&target_exe).unwrap(), fake_pe);
+    assert_eq!(
+        std::fs::read(install_dir.join(format!("wmux.exe.old.{}", std::process::id()))).unwrap(),
+        b"OLD_BINARY"
+    );
+    assert!(!legacy_daemon.exists(), "legacy wmuxd.exe should be cleaned up");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -26,6 +26,10 @@ Windows 原生 GPU 渲染（Rust + GPUI / DirectX）的 AI Agent / 多项目并�
 # 一键下载最新版、校验 SHA-256、解压至 %LOCALAPPDATA%\wmux 并自动配置用户 PATH（免管理员权限）
 irm https://raw.githubusercontent.com/nebulahu/wmux/main/scripts/install.ps1 | iex
 
+# 检查并一键原地自更新（强制校验 SHA-256，也可在 GUI 顶栏点击「↑ 升级 vX.Y.Z」）
+wmux update
+wmux update --check
+
 # 手动配置 / 移除当前目录到用户级 PATH（HKCU\Environment\Path）
 wmux setup-path
 wmux setup-path --uninstall

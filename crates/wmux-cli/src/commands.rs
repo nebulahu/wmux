@@ -5,6 +5,7 @@ use crate::context_menu::{
 use crate::project_config::{
     LoadedProjectConfig, TrustedProjectsStore, execute_project_plan,
 };
+use crate::self_update::{check_latest_github_release, perform_self_update};
 use crate::user_path::{install_user_path, is_user_path_installed, uninstall_user_path};
 use crate::worktree::{
     create_git_worktree, inspect_linked_worktree, remove_git_worktree_with_retry,
@@ -118,6 +119,12 @@ enum Command {
         /// Check whether wmux's directory is currently present in user PATH.
         #[arg(long)]
         status: bool,
+    },
+    /// Check for and install the latest wmux release in-place (with strict SHA-256 verification).
+    Update {
+        /// Only check if a newer release is available without downloading or installing.
+        #[arg(long)]
+        check: bool,
     },
     Daemon {
         #[command(subcommand)]
@@ -364,6 +371,9 @@ pub enum CliAction {
     SetupPath {
         uninstall: bool,
         status: bool,
+    },
+    SelfUpdate {
+        check: bool,
     },
     StopDaemon,
 }
@@ -693,6 +703,7 @@ where
         }
         Command::ContextMenu { cmd } => CliAction::ContextMenu(cmd),
         Command::SetupPath { uninstall, status } => CliAction::SetupPath { uninstall, status },
+        Command::Update { check } => CliAction::SelfUpdate { check },
         Command::Daemon { cmd } => match cmd {
             DaemonCmd::Status => CliAction::Direct(ClientRequest::DaemonStatus),
             DaemonCmd::Stop => CliAction::StopDaemon,
@@ -847,6 +858,55 @@ pub async fn run_cli(args: Vec<String>) -> Result<String> {
         } else {
             format!("{} is already in user PATH", dir.display())
         });
+    }
+
+    if let CliAction::SelfUpdate { check } = inv.action {
+        let current = env!("CARGO_PKG_VERSION");
+        if check {
+            let latest = check_latest_github_release(current)?;
+            if inv.json {
+                return Ok(serde_json::json!({
+                    "current_version": current,
+                    "update_available": latest.is_some(),
+                    "latest": latest,
+                })
+                .to_string());
+            }
+            return match latest {
+                Some(info) => Ok(format!(
+                    "Update available: v{current} -> {} ({})\nRun `wmux update` to download, verify SHA-256, and install.",
+                    info.tag_name, info.html_url
+                )),
+                None => Ok(format!("wmux v{current} is already up to date.")),
+            };
+        }
+
+        let Some(report) = perform_self_update(current, None)? else {
+            if inv.json {
+                return Ok(serde_json::json!({
+                    "updated": false,
+                    "current_version": current
+                })
+                .to_string());
+            }
+            return Ok(format!("wmux v{current} is already up to date."));
+        };
+
+        // Gracefully stop any running old background daemon so the next launch uses the new binary.
+        if let Ok(client) = DaemonClient::connect_existing(None, ClientKind::Cli, false).await {
+            let _ = client.request(ClientRequest::ShutdownDaemon).await;
+        }
+
+        if inv.json {
+            return Ok(serde_json::to_string_pretty(&report)?);
+        }
+        return Ok(format!(
+            "Updated wmux v{} -> {} at {} (SHA-256 verified: {}...)",
+            report.previous_version,
+            report.tag_name,
+            report.installed_exe.display(),
+            &report.sha256_hex[..12]
+        ));
     }
 
     if matches!(inv.action, CliAction::StopDaemon) {
@@ -1135,6 +1195,7 @@ pub async fn run_cli(args: Vec<String>) -> Result<String> {
         | CliAction::CreateWorktreeWorkspace { .. }
         | CliAction::ContextMenu(_)
         | CliAction::SetupPath { .. }
+        | CliAction::SelfUpdate { .. }
         | CliAction::StopDaemon => unreachable!(),
     };
 

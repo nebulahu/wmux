@@ -2,7 +2,9 @@ use crate::config::{AppAction, AppConfig, KeymapRouter};
 use crate::ui::ai_panel::{
     AiAssistantController, render_ai_settings_modal, render_ai_sidebar,
 };
-use crate::ui::bridge::{DaemonBridge, DaemonUpdate, last_connected_daemon_pid};
+use crate::ui::bridge::{
+    DaemonBridge, DaemonUpdate, last_connected_daemon_pid, shutdown_background_daemon_once,
+};
 use crate::ui::code_editor::{CodeEditorState, render_code_editor_modal};
 use crate::ui::command_palette::{
     CommandPaletteState, PaletteCommand, PaletteEntry, render_command_palette_modal,
@@ -23,7 +25,9 @@ use crate::ui::workspace_dialogs::{
     DialogCommand, NewWorkspaceField, WorkspaceDialogController, render_workspace_dialog,
     resolve_default_new_workspace_cwd,
 };
-use crate::update_check::{ReleaseUpdateInfo, check_latest_github_release};
+use crate::update_check::{
+    ReleaseUpdateInfo, check_latest_github_release, perform_self_update, relaunch_updated_gui,
+};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, ClipboardItem, Context, FocusHandle, InteractiveElement, IntoElement, MouseButton,
@@ -124,6 +128,7 @@ pub struct WmuxApp {
     pub(crate) user_path_busy: bool,
     pub(crate) available_update: Option<ReleaseUpdateInfo>,
     pub(crate) update_check_in_flight: bool,
+    pub(crate) update_installing: bool,
     pub(crate) ime_preedit: Option<String>,
     pub(crate) active_drag: Option<ActiveSplitDrag>,
     pub(crate) reorder_drag: Option<ActiveReorderDrag>,
@@ -289,6 +294,7 @@ impl WmuxApp {
             user_path_busy: false,
             available_update: None,
             update_check_in_flight: false,
+            update_installing: false,
             ime_preedit: None,
             active_drag: None,
             reorder_drag: None,
@@ -1496,9 +1502,12 @@ impl WmuxApp {
         });
         entries.push(PaletteEntry {
             badge: "系统",
-            title: "检查新版本 (GitHub Releases)".to_string(),
+            title: match &self.available_update {
+                Some(info) => format!("一键升级到 {} (wmux update)", info.tag_name),
+                None => "检查并升级新版本 (wmux update)".to_string(),
+            },
             subtitle: match &self.available_update {
-                Some(info) => format!("发现新版本 {}（点击打开下载页）", info.tag_name),
+                Some(info) => format!("发现新版本 {}（自动下载、校验 SHA-256 并重启）", info.tag_name),
                 None => format!("当前版本 v{}", env!("CARGO_PKG_VERSION")),
             },
             shortcut: None,
@@ -1643,23 +1652,79 @@ impl WmuxApp {
         .detach();
     }
 
-    pub fn open_release_update_page(&mut self, cx: &mut Context<Self>) {
-        let url = self
-            .available_update
-            .as_ref()
-            .map(|u| u.html_url.as_str())
-            .unwrap_or(crate::update_check::LATEST_RELEASE_PAGE_URL);
-        if !win32_window::open_external_url(url) {
-            self.show_toast("无法打开默认浏览器访问 GitHub Release 页面", cx);
+    pub fn install_available_update(&mut self, cx: &mut Context<Self>) {
+        if self.update_installing {
+            return;
         }
+        let info = self.available_update.clone();
+        let target_label = info
+            .as_ref()
+            .map(|u| u.tag_name.clone())
+            .unwrap_or_else(|| "最新版本".to_string());
+        self.update_installing = true;
+        self.show_toast(
+            format!("⬇ 正在下载并校验 {target_label} 更新包，请稍候…"),
+            cx,
+        );
+
+        let (tx, rx) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("wmux-self-update".to_string())
+            .spawn(move || {
+                let res = perform_self_update(env!("CARGO_PKG_VERSION"), info.as_ref());
+                let _ = tx.send(res);
+            })
+            .ok();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = rx
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("更新下载线程中断")));
+            let _ = this.update(cx, |app, cx| match outcome {
+                Ok(Some(report)) => {
+                    win32_window::allow_any_foreground_window();
+                    // Persist workspace snapshot and cleanly stop old background daemon before relaunch.
+                    shutdown_background_daemon_once(true);
+                    match relaunch_updated_gui(&report.installed_exe) {
+                        Ok(()) => {
+                            cx.quit();
+                        }
+                        Err(err) => {
+                            app.update_installing = false;
+                            app.available_update = None;
+                            app.show_toast(
+                                format!(
+                                    "✓ 已升级至 {}，请手动重启 wmux（自动拉起失败: {err:#}）",
+                                    report.tag_name
+                                ),
+                                cx,
+                            );
+                        }
+                    }
+                }
+                Ok(None) => {
+                    app.update_installing = false;
+                    app.available_update = None;
+                    app.show_toast(
+                        format!("✓ 当前已是最新版本 (v{})", env!("CARGO_PKG_VERSION")),
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    app.update_installing = false;
+                    app.show_toast(format!("自动升级失败: {err:#}"), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn check_for_updates_manual(&mut self, cx: &mut Context<Self>) {
         if self.available_update.is_some() {
-            self.open_release_update_page(cx);
+            self.install_available_update(cx);
             return;
         }
-        if self.update_check_in_flight {
+        if self.update_check_in_flight || self.update_installing {
             return;
         }
         self.update_check_in_flight = true;
@@ -1683,7 +1748,7 @@ impl WmuxApp {
                         let tag = info.tag_name.clone();
                         app.available_update = Some(info);
                         app.show_toast(
-                            format!("发现新版本 {tag}！点击顶栏或说明页徽标前往下载"),
+                            format!("发现新版本 {tag}！再次点击顶栏或说明页按钮即可一键升级"),
                             cx,
                         );
                     }
@@ -2120,6 +2185,7 @@ impl Render for WmuxApp {
                             self.user_path_installed,
                             self.explorer_menu_installed,
                             self.available_update.as_ref(),
+                            self.update_installing,
                             cx,
                         ))
                     })

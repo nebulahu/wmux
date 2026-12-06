@@ -69,6 +69,7 @@ fn main() {
     }
 
     detach_console_if_launched_directly();
+    wmux_cli::self_update::cleanup_stale_update_artifacts();
 
     let config = AppConfig::load_or_create_default();
 
