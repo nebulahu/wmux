@@ -1,9 +1,9 @@
 # `wmux`
 
-Windows 原生 GPU 渲染（Rust + GPUI / DirectX）的 AI Agent / 多项目并行终端工作台，内置真 `tmux` 级独立后台守护进程（`wmuxd.exe`）。
+Windows 原生 GPU 渲染（Rust + GPUI / DirectX）的 AI Agent / 多项目并行终端工作台，**单文件 `wmux.exe`** 内置真 `tmux` 级后台会话守护服务（无需独立的 `wmuxd.exe`）。
 
 ## 核心特性
-- **干净彻底退出与骨架快照恢复**：默认关闭窗口（`×` / `Alt+F4`）时自动落盘工作区与路径快照至 `%APPDATA%\wmux\snapshot.json`，并同步终止后台 `wmuxd.exe` 及全部子 Shell / 孙进程树（零残留后台进程；如需关窗保活可在 `config.toml` 开启 `keep_daemon_on_close = true`）。
+- **干净彻底退出与骨架快照恢复**：默认关闭窗口（`×` / `Alt+F4`）时自动落盘工作区与路径快照至 `%APPDATA%\wmux\snapshot.json`，并同步终止内置后台会话守护进程及全部子 Shell / 孙进程树（零残留后台进程；如需关窗保活可在 `config.toml` 开启 `keep_daemon_on_close = true`）。
 - **独立多标签 + 三层工作区隔离**：顶部独立 Tab 栏（每个 Tab 拥有专属隔离的左侧 Workspace 列表）→ 自由水平/垂直二叉树分屏（Pane），支持鼠标拖拽调比例与 Pane Zoom 缩放。
 - **多 Pane 工作台 AI 智能体**：右侧独立可调宽 AI 侧边栏（`Ctrl+Shift+I` 或顶栏 `✦ AI`），支持 SSE 流式输出、按工作区持久化隔离的多轮对话（脱敏落盘至 `%APPDATA%\wmux\ai_sessions\` + 超长历史自动摘要压缩）、真实 PTY 命令执行结果回传闭环（ReAct）以及 11 个原生工具调用（只读浏览目录/代码/Git、**受控 `edit_file` / `write_file` 行级红绿 Diff 预览审批与一键撤回**、跨分屏读取日志、自动新建分屏编排前后端联调、定位打开内置编辑器），配合 `💡` 终端报错自动感知一键诊断；原生支持 OpenAI 兼容（百炼通义千问 Qwen / DeepSeek / OpenAI / 本地 Ollama）、**Anthropic Messages API（Claude）**与 **Google Gemini** 多模型配置快速切换，以及**本地 Stdio MCP（JSON-RPC 2.0）工具自动发现与审批调用**。
 - **多 Coding Agent 并行编排壁垒（v0.6.0）**：
@@ -18,7 +18,7 @@ Windows 原生 GPU 渲染（Rust + GPUI / DirectX）的 AI Agent / 多项目并�
 - **AI Agent 状态感知与通知**：自动解析 `OSC 7/9/99/777/133` 与 `BEL`，并提供 `wmux status` / `wmux notify` 供 Claude Code / Codex / Gemini CLI Hooks 上报状态与触发 Windows Toast 系统通知（点击通知直达目标 Pane）。
 - **语义 CLI + `tmux` 子命令兼容**：支持 `--json` 输出以及常用 `tmux` 子命令（`new-session`、`split-window`、`send-keys`、`capture-pane`、`list-panes` 等）。
 - **内置轻量代码编辑器升级（v0.7.0）**：支持鼠标点击精确定位（含宽字符对齐）、鼠标拖拽/双击选词/三击选行与 `Shift+方向键` 扩选、`Ctrl+A/C/X/V` 选区剪贴板读写、有界多步撤销与重做（`Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`）、保存严格保留原文件 `CRLF/LF` 与末尾换行、按可视窗口虚拟化渲染加滚动条指示，并扩展 YAML、PowerShell/Bash、SQL、HTML/CSS 语法着色。
-- **零运行时依赖分发与自动化安装体系（v0.7.0）**：Release 构建静态链接 CRT，最终用户仅需 `wmux.exe` 与 `wmuxd.exe` 即可直接运行（`package.ps1` 自动执行 `dumpbin` 零外部 DLL 严格门禁并生成 `.sha256` 校验文件），配套提供一键安装脚本（`scripts/install.ps1`）、免 UAC 用户级 PATH 配置（`wmux setup-path`）、可选非打扰式 GitHub Release 新版本提示、`scoop` / `winget` 清单模板及 GitHub Actions 自动发布流水线。
+- **零运行时依赖单文件分发与自动化安装体系**：Release 构建静态链接 CRT，最终用户仅需**单个 `wmux.exe`** 即可直接运行（内置 CLI / GUI / 后台会话守护，`package.ps1` 自动执行 `dumpbin` 零外部 DLL 严格门禁并生成 `.sha256` 校验文件），配套提供一键安装脚本（`scripts/install.ps1`）、免 UAC 用户级 PATH 配置（`wmux setup-path`）、可选非打扰式 GitHub Release 新版本提示、`scoop` / `winget` 清单模板及 GitHub Actions 自动发布流水线。
 
 ## 快速安装（Windows x64）
 

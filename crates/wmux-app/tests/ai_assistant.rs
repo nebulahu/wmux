@@ -577,21 +577,22 @@ async fn live_configured_model_drives_real_tools_and_multipane_conpty_closed_loo
     let pipe = format!(r"\\.\pipe\wmux-live-ai-e2e-{}", std::process::id());
     let snap_path = tmp.path().join("snapshot.json");
 
-    let daemon_exe = repo_root.join("target").join("debug").join("wmuxd.exe");
+    let wmux_exe = std::path::PathBuf::from(env!("CARGO_BIN_EXE_wmux"));
     assert!(
-        daemon_exe.exists(),
-        "build wmuxd first: {}",
-        daemon_exe.display()
+        wmux_exe.exists(),
+        "build wmux first: {}",
+        wmux_exe.display()
     );
 
-    let mut daemon_proc = std::process::Command::new(&daemon_exe)
+    let mut daemon_proc = std::process::Command::new(&wmux_exe)
+        .arg("__daemon")
         .env("WMUX_PIPE", &pipe)
         .env("WMUX_SNAPSHOT_PATH", &snap_path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .expect("spawn live test wmuxd");
+        .expect("spawn live test wmux __daemon");
 
     tokio::time::sleep(Duration::from_millis(350)).await;
 

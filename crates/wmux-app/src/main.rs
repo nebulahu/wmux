@@ -13,10 +13,26 @@ use wmux_protocol::model::PaneId;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
-    // Unified binary:
+    // Single-binary internal daemon mode (`wmux __daemon`): hosts ConPTY sessions,
+    // Named Pipe IPC, and snapshots headlessly without initializing GPUI/DirectX.
+    if matches!(args.as_slice(), [_, flag] if flag == "__daemon") {
+        detach_console_if_launched_directly();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("failed to start wmux daemon tokio runtime");
+        if let Err(err) = rt.block_on(wmux_daemon::run_daemon()) {
+            eprintln!("wmux daemon error: {err:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // Unified single binary (`wmux.exe`):
     // - No args or `--focus-pane <id>`: launch GUI window
     // - `--open-dir <path>` (invoked by Windows Explorer right-click): merge into an existing
     //   GUI window if one is open, or launch this GUI window directly focused on the new tab
+    // - `__daemon`: internal background session server
     // - Any other args: fast headless CLI path without initializing GPU/DirectX
     let mut focus_pane: Option<PaneId> = None;
     let mut open_dir_target: Option<String> = None;

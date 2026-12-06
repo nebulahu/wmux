@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 PackageIdentifier: nebulahu.wmux
-PackageVersion: 0.7.0
+PackageVersion: 0.7.1
 PackageLocale: en-US
 Publisher: nebulahu
 PublisherUrl: https://github.com/nebulahu
@@ -10,9 +10,10 @@ PackageUrl: https://github.com/nebulahu/wmux
 License: MIT
 ShortDescription: Windows native GPU terminal workbench for multi-project & coding agent workflows.
 Description: >-
-  wmux is a Windows native DirectX/GPUI terminal workbench with a persistent tmux-style daemon
-  (wmuxd), multi-provider AI sidebar, declarative .wmux.toml project orchestration, parallel
-  Git Worktree workspaces, Mission Control agent dashboard, and a built-in code editor.
+  wmux is a single-binary Windows native DirectX/GPUI terminal workbench with an embedded
+  tmux-style session daemon, multi-provider AI sidebar, declarative .wmux.toml project
+  orchestration, parallel Git Worktree workspaces, Mission Control agent dashboard, and a
+  built-in code editor.
 Tags:
   - terminal
   - multiplexer

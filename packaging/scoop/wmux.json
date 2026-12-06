@@ -1,17 +1,16 @@
 {
-    "version": "0.7.0",
+    "version": "0.7.1",
     "description": "Windows native GPU-rendered (Rust + GPUI / DirectX) AI Agent & multi-project terminal workbench with tmux-style daemon persistence.",
     "homepage": "https://github.com/nebulahu/wmux",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/nebulahu/wmux/releases/download/v0.7.0/wmux-v0.7.0-windows-x64.zip",
-            "hash": "9ae06a41cb99b37d7b4b11fa5367e3f2ba66318f75391abe2fe553233b088028"
+            "url": "https://github.com/nebulahu/wmux/releases/download/v0.7.1/wmux-v0.7.1-windows-x64.zip",
+            "hash": "ea181591e4f3cca346e75a1672b72f7340fa0e2021e332322dd52211ae48ebda"
         }
     },
     "bin": [
-        "wmux.exe",
-        "wmuxd.exe"
+        "wmux.exe"
     ],
     "shortcuts": [
         [

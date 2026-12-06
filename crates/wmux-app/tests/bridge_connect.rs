@@ -10,26 +10,22 @@ async fn gui_bridge_connects_auto_creates_workspace_and_receives_initial_screen(
         std::env::set_var("WMUX_PIPE", &pipe);
     }
 
-    // Spawn the built debug wmuxd binary alongside target/debug/wmuxd.exe
-    let daemon_exe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join("debug")
-        .join("wmuxd.exe");
+    // Spawn the built single-binary wmux.exe in internal `__daemon` mode.
+    let wmux_exe = std::path::PathBuf::from(env!("CARGO_BIN_EXE_wmux"));
     assert!(
-        daemon_exe.exists(),
-        "build wmuxd first: {}",
-        daemon_exe.display()
+        wmux_exe.exists(),
+        "build wmux first: {}",
+        wmux_exe.display()
     );
 
-    let mut child = std::process::Command::new(&daemon_exe)
+    let mut child = std::process::Command::new(&wmux_exe)
+        .arg("__daemon")
         .env("WMUX_PIPE", &pipe)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .expect("spawn wmuxd");
+        .expect("spawn wmux __daemon");
 
     tokio::time::sleep(Duration::from_millis(300)).await;
 

@@ -3,10 +3,6 @@ name = "wmux-daemon"
 version.workspace = true
 edition.workspace = true
 
-[[bin]]
-name = "wmuxd"
-path = "src/main.rs"
-
 [dependencies]
 wmux-protocol.workspace = true
 serde.workspace = true

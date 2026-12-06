@@ -424,7 +424,7 @@ impl WmuxApp {
                             })
                             .child(match &self.connection_error {
                                 Some(err) => format!("Daemon disconnected: {err}"),
-                                None => format!("wmuxd alive · {running_panes} active"),
+                                None => format!("daemon alive · {running_panes} active"),
                             }),
                     ),
             )

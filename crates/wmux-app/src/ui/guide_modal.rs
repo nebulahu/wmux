@@ -443,7 +443,7 @@ pub fn render_guide_modal(
                                 .child(render_info_card(
                                     "进程清理与工作区快照",
                                     &[
-                                        "• 关闭软件窗口时自动保存目录与标签骨架快照，并彻底关闭 wmuxd 及全部子终端进程树",
+                                        "• 关闭软件窗口时自动保存目录与标签骨架快照，并彻底关闭后台会话进程及全部子终端进程树",
                                         "• 下次打开 wmux 自动恢复之前的标签、工作区与路径（按需惰性拉起终端）",
                                         "• 若需关窗口后台保活，可在 config.toml 设置 keep_daemon_on_close = true",
                                     ],

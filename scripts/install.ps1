@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-    Installs or upgrades wmux on Windows (portable, zero admin/UAC required).
+    Installs or upgrades single-binary wmux on Windows (portable, zero admin/UAC required).
 .DESCRIPTION
     Downloads the official wmux Windows x64 zip from GitHub Releases, strictly verifies its
     SHA-256 checksum (fail-closed unless -AllowUnverified is explicitly passed), extracts
-    wmux.exe and wmuxd.exe into $InstallDir, adds $InstallDir to per-user PATH (`wmux setup-path`),
+    wmux.exe into $InstallDir, adds $InstallDir to per-user PATH (`wmux setup-path`),
     and optionally registers the Explorer context menu.
 .EXAMPLE
     irm https://raw.githubusercontent.com/nebulahu/wmux/main/scripts/install.ps1 | iex
@@ -98,32 +98,19 @@ try {
         Write-Host "  SHA-256 verified: $actual" -ForegroundColor Green
     }
 
-    Write-Host "[3/5] Extracting binaries to $InstallDir..." -ForegroundColor Cyan
+    Write-Host "[3/5] Extracting wmux.exe to $InstallDir..." -ForegroundColor Cyan
     Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
 
     $srcWmux = Join-Path $extractDir "wmux.exe"
-    $srcWmuxd = Join-Path $extractDir "wmuxd.exe"
-    if (-not (Test-Path $srcWmux) -or -not (Test-Path $srcWmuxd)) {
-        throw "Downloaded archive is missing wmux.exe or wmuxd.exe."
+    if (-not (Test-Path $srcWmux)) {
+        throw "Downloaded archive is missing wmux.exe."
     }
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     $resolvedInstallDir = (Resolve-Path -Path $InstallDir).Path.TrimEnd('\')
 
-    # Guard against overwriting a running wmux GUI from the same install directory (prevents mismatched binaries)
-    $runningGui = @(
-        Get-Process -Name "wmux" -ErrorAction SilentlyContinue |
-            Where-Object {
-                try {
-                    $_.Path -and ((Split-Path -Parent $_.Path).TrimEnd('\') -ieq $resolvedInstallDir)
-                } catch { $false }
-            }
-    )
-    if ($runningGui.Count -gt 0) {
-        throw "wmux.exe is currently running from '$resolvedInstallDir'. Please close wmux first and re-run this installer to upgrade cleanly."
-    }
-
-    # Stop running wmuxd cleanly if upgrading an existing installation, and wait for it to exit
+    # Stop any running background session daemon cleanly first (supports both single-binary
+    # `wmux.exe __daemon` and legacy `wmuxd.exe` from older installations).
     $existingWmux = Join-Path $resolvedInstallDir "wmux.exe"
     if (Test-Path $existingWmux) {
         try {
@@ -133,21 +120,39 @@ try {
         }
         $global:LASTEXITCODE = 0
         for ($i = 0; $i -lt 30; $i++) {
-            $runningDaemon = @(
-                Get-Process -Name "wmuxd" -ErrorAction SilentlyContinue |
+            $running = @(
+                Get-Process -Name "wmux", "wmuxd" -ErrorAction SilentlyContinue |
                     Where-Object {
                         try {
                             $_.Path -and ((Split-Path -Parent $_.Path).TrimEnd('\') -ieq $resolvedInstallDir)
                         } catch { $false }
                     }
             )
-            if ($runningDaemon.Count -eq 0) { break }
+            if ($running.Count -eq 0) { break }
             Start-Sleep -Milliseconds 100
         }
     }
 
+    # Guard against overwriting a still-running wmux GUI window from the same install directory
+    $stillRunning = @(
+        Get-Process -Name "wmux" -ErrorAction SilentlyContinue |
+            Where-Object {
+                try {
+                    $_.Path -and ((Split-Path -Parent $_.Path).TrimEnd('\') -ieq $resolvedInstallDir)
+                } catch { $false }
+            }
+    )
+    if ($stillRunning.Count -gt 0) {
+        throw "wmux.exe is currently running from '$resolvedInstallDir'. Please close wmux first and re-run this installer to upgrade cleanly."
+    }
+
     Copy-Item -Path $srcWmux -Destination (Join-Path $resolvedInstallDir "wmux.exe") -Force
-    Copy-Item -Path $srcWmuxd -Destination (Join-Path $resolvedInstallDir "wmuxd.exe") -Force
+
+    # Clean up obsolete legacy wmuxd.exe left over from <= v0.7.0 installations
+    $legacyDaemon = Join-Path $resolvedInstallDir "wmuxd.exe"
+    if (Test-Path $legacyDaemon) {
+        Remove-Item -Force -Path $legacyDaemon -ErrorAction SilentlyContinue
+    }
 
     $installedExe = Join-Path $resolvedInstallDir "wmux.exe"
 

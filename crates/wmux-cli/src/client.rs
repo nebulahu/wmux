@@ -199,47 +199,28 @@ async fn open_pipe_with_retry(pipe_name: &str, attempts: usize) -> Result<NamedP
     ))
 }
 
-fn find_daemon_executable() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        for candidate_exe in [Some(exe.clone()), std::fs::canonicalize(&exe).ok()]
-            .into_iter()
-            .flatten()
-        {
-            if let Some(dir) = candidate_exe.parent() {
-                let sibling = dir.join("wmuxd.exe");
-                if sibling.is_file() {
-                    return Some(sibling);
-                }
-            }
-        }
-    }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join("wmuxd.exe");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+fn find_wmux_executable() -> Option<PathBuf> {
+    crate::context_menu::resolve_wmux_gui_exe().ok()
 }
 
 fn spawn_background_daemon(pipe_name: &str) -> Result<()> {
-    let Some(daemon_exe) = find_daemon_executable() else {
-        bail!("could not locate wmuxd.exe next to wmux.exe or in PATH");
+    let Some(wmux_exe) = find_wmux_executable() else {
+        bail!("could not locate wmux.exe to launch background session daemon");
     };
-    let mut cmd = std::process::Command::new(&daemon_exe);
-    cmd.env("WMUX_PIPE", pipe_name)
+    let mut cmd = std::process::Command::new(&wmux_exe);
+    cmd.arg("__daemon")
+        .env("WMUX_PIPE", pipe_name)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
     cmd.spawn()
-        .with_context(|| format!("failed to launch daemon {}", daemon_exe.display()))?;
+        .with_context(|| format!("failed to launch wmux __daemon via {}", wmux_exe.display()))?;
     Ok(())
 }
