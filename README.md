@@ -6,6 +6,10 @@ Windows 原生 GPU 渲染（Rust + GPUI / DirectX）的 AI Agent / 多项目并�
 - **干净彻底退出与骨架快照恢复**：默认关闭窗口（`×` / `Alt+F4`）时自动落盘工作区与路径快照至 `%APPDATA%\wmux\snapshot.json`，并同步终止后台 `wmuxd.exe` 及全部子 Shell / 孙进程树（零残留后台进程；如需关窗保活可在 `config.toml` 开启 `keep_daemon_on_close = true`）。
 - **独立多标签 + 三层工作区隔离**：顶部独立 Tab 栏（每个 Tab 拥有专属隔离的左侧 Workspace 列表）→ 自由水平/垂直二叉树分屏（Pane），支持鼠标拖拽调比例与 Pane Zoom 缩放。
 - **多 Pane 工作台 AI 智能体**：右侧独立可调宽 AI 侧边栏（`Ctrl+Shift+I` 或顶栏 `✦ AI`），支持 SSE 流式输出、按工作区持久化隔离的多轮对话（脱敏落盘至 `%APPDATA%\wmux\ai_sessions\` + 超长历史自动摘要压缩）、真实 PTY 命令执行结果回传闭环（ReAct）以及 11 个原生工具调用（只读浏览目录/代码/Git、**受控 `edit_file` / `write_file` 行级红绿 Diff 预览审批与一键撤回**、跨分屏读取日志、自动新建分屏编排前后端联调、定位打开内置编辑器），配合 `💡` 终端报错自动感知一键诊断；原生支持 OpenAI 兼容（百炼通义千问 Qwen / DeepSeek / OpenAI / 本地 Ollama）、**Anthropic Messages API（Claude）**与 **Google Gemini** 多模型配置快速切换，以及**本地 Stdio MCP（JSON-RPC 2.0）工具自动发现与审批调用**。
+- **多 Coding Agent 并行编排壁垒（v0.6.0）**：
+  - **`.wmux.toml` 声明式项目环境编排**：支持递归分屏树 `[layout]` 与简洁 `[[panes]]` 语法一键拉起完整多 Pane 工作区（`wmux up [dir]` 或侧边栏「⚡ 检测到 `.wmux.toml` · 一键编排」），内置按规范化路径 + **SHA-256 哈希**绑定的安全信任门禁（`%APPDATA%\wmux\trusted_projects.json`），首次执行或文件变更后强制确认 `startup_command`。
+  - **Git Worktree 一键并行工作区**：新建工作区弹窗及 `wmux workspace new --worktree <branch>` 一键在同级 `<repo>-wt/<branch>` 创建隔离并行工作树；关闭关联 Worktree 的工作区时自动检测 `git status --porcelain`，干净工作树支持一键 `git worktree remove` 清理，脏工作树醒目告警并默认仅关闭终端保护未提交代码。
+  - **全局 Agent 态势看板（Mission Control，`Ctrl+Shift+M`）**：顶栏实时显示跨全部顶部 Tab 的待关注分屏计数徽标（`WaitingInput` / 待审批 AI / `Error` / `Completed+Unread`），浮层卡片按紧急度排序并展示所属 Tab/工作区、状态耗时与末尾 3 行输出预览，点击或回车一步跨 Tab 直达聚焦。
 - **全 Shell 非侵入式深度集成**：自动注入 PowerShell 7 / Windows PowerShell / Git Bash / **CMD（`OSC 9;9` 实时路径 + AI 命令退出码精确捕获，不开启 `/V:ON` 保留 `!` 字符）** / **WSL（`WSLENV` + `PROMPT_COMMAND` 透传 `OSC 7` 与 `OSC 133`）**。
 - **Windows 资源管理器右键直达合并**：支持免管理员权限一键注册文件夹/磁盘右键菜单（`在此处打开 wmux`），触发后自动在目标目录创建新 Tab + Workspace 并合并置顶至现有单窗口。
 - **现代交互细节与高效调度**：支持终端内增量搜索（`Ctrl+Shift+F`，跨 10,000 行历史回滚、大小写/正则高亮跳转）、全局命令面板（`Ctrl+Shift+P`，模糊秒切 Tab/Workspace/Shell/主题）、Tab 与 Workspace 拖拽重排、多 Pane 广播输入（`Ctrl+Alt+B`）、5 套内置深浅色主题与 `config.toml` 保存热重载；拖选文本自动弹出悬浮「复制 / 打开链接 / 问 AI」操作条，自动识别终端内 `http(s)://` 链接悬停高亮并单击跳转默认浏览器，内置轻量代码编辑器（支持 `vi` / `vim` 直调）。
@@ -29,6 +33,7 @@ Windows 原生 GPU 渲染（Rust + GPUI / DirectX）的 AI Agent / 多项目并�
 | 打开/聚焦右侧 AI 智能体 | `Ctrl+Shift+I`（或顶栏 `✦ AI`） | — |
 | 终端内增量搜索（含 10,000 行历史） | `Ctrl+Shift+F` | `Prefix` → `/` |
 | 全局命令面板（工作区/动作/Shell/主题） | `Ctrl+Shift+P` | `Prefix` → `:` |
+| 全局 Agent 态势看板（Mission Control） | `Ctrl+Shift+M`（或顶栏 `🔔 待关注` / `◎ 态势`） | — |
 | 切换多 Pane 广播输入 | `Ctrl+Alt+B` | — |
 | 打开/关闭使用与快捷键说明 | `Ctrl+Shift+H`（或标题栏 `? 说明`） | `Prefix` → `?` |
 | 切换相邻 Pane 焦点 | `Alt + 方向键` | `Prefix` → 方向键 |
@@ -46,6 +51,13 @@ wmux --json workspace list
 
 # 在指定目录打开并合并到现有 wmux 窗口（新增独立 Tab + Workspace）
 wmux open .
+
+# 按项目根目录 .wmux.toml 一键编排完整分屏环境（首次需 --trust 确认或 --no-run 仅建骨架）
+wmux up . --trust
+
+# 一键创建/清理并行 Git Worktree 工作区
+wmux workspace new --worktree feat/auth-refactor
+wmux workspace close <workspace_id> --remove-worktree
 
 # 注册 / 移除 Windows 资源管理器右键菜单（当前用户免 UAC）
 wmux context-menu install

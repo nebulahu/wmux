@@ -231,6 +231,11 @@ pub fn render_guide_modal(config: &AppConfig, cx: &mut Context<WmuxApp>) -> impl
             secondary: Some("多轮闭环与分屏编排"),
         },
         ShortcutRow {
+            label: "全局 Agent 态势看板 (Mission Control)",
+            keys: config.shortcut_label("toggle_mission_control", "ctrl+shift+m"),
+            secondary: Some("跨 Tab 聚合与跳转"),
+        },
+        ShortcutRow {
             label: "打开 / 关闭本说明",
             keys: toggle_help_key.clone(),
             secondary: Some("Prefix ?"),
@@ -502,7 +507,7 @@ pub fn render_guide_modal(config: &AppConfig, cx: &mut Context<WmuxApp>) -> impl
                                                 .text_xs()
                                                 .text_color(Theme::text_muted())
                                                 .child(
-                                                    "wmux --json workspace list  ·  wmux tmux split-window -h  ·  wmux daemon status",
+                                                    "wmux up  ·  wmux workspace new --worktree feat/x  ·  wmux --json workspace list  ·  wmux tmux split-window -h",
                                                 ),
                                         ),
                                 ),

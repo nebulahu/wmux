@@ -29,6 +29,8 @@ pub enum PaletteCommand {
     SelectTheme(ThemeId),
     OpenAiSettings,
     SwitchAiProfile(Option<String>),
+    RunProjectOrchestration,
+    OpenNewWorktreeWorkspace,
 }
 
 #[derive(Debug, Clone)]

@@ -13,7 +13,7 @@ pub const DEFAULT_MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 
 /// Wire protocol & behavioral version used to detect stale background `wmuxd` instances
 /// after an in-place application upgrade.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Leading payload byte marking a compact binary `ServerEvent::ScreenDelta` frame.
 /// JSON frames always start with `{` (0x7B) or ASCII whitespace, never 0x01.
@@ -112,6 +112,10 @@ pub enum ClientRequest {
     },
     FocusPane {
         pane_id: PaneId,
+    },
+    SetPaneTitle {
+        pane_id: PaneId,
+        title: String,
     },
     FocusDirection {
         tab_id: TabId,

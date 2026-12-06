@@ -10,6 +10,7 @@ pub mod context_menu;
 pub mod guide_modal;
 pub mod input_router;
 pub mod key_encoding;
+pub mod mission_control;
 pub mod search_bar;
 pub mod sidebar;
 pub mod split_view;

@@ -2,6 +2,12 @@ use crate::client::DaemonClient;
 use crate::context_menu::{
     install_context_menu, is_context_menu_installed, resolve_wmux_gui_exe, uninstall_context_menu,
 };
+use crate::project_config::{
+    LoadedProjectConfig, TrustedProjectsStore, execute_project_plan,
+};
+use crate::worktree::{
+    create_git_worktree, inspect_linked_worktree, remove_git_worktree_with_retry,
+};
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use wmux_protocol::ipc::{ClientKind, ClientRequest, ServerResponse};
@@ -82,6 +88,22 @@ enum Command {
         #[arg(long)]
         shell: Option<String>,
     },
+    /// Orchestrate a project workspace from `.wmux.toml` (with SHA-256 trust verification).
+    Up {
+        /// Project directory containing `.wmux.toml` (defaults to current working directory).
+        path: Option<String>,
+        /// Explicitly trust this `.wmux.toml` hash and execute its startup_command entries.
+        #[arg(long)]
+        trust: bool,
+        /// Trust `.wmux.toml` only if its SHA-256 hex matches this exact hash (TOCTOU-safe).
+        #[arg(long, value_name = "SHA256")]
+        trust_hash: Option<String>,
+        /// Build only the pane split skeleton without running any startup_command entries.
+        #[arg(long)]
+        no_run: bool,
+        #[arg(long)]
+        shell: Option<String>,
+    },
     /// Manage Windows File Explorer right-click ("Open in wmux") integration.
     ContextMenu {
         #[command(subcommand)]
@@ -146,6 +168,12 @@ enum WorkspaceCmd {
         cwd: Option<String>,
         #[arg(long)]
         shell: Option<String>,
+        /// Create a sibling Git Worktree for the given branch name and open a workspace in it.
+        #[arg(long)]
+        worktree: Option<String>,
+        /// Optional base branch/commit when creating a new Git Worktree branch.
+        #[arg(long)]
+        base: Option<String>,
     },
     Rename {
         id: String,
@@ -156,6 +184,12 @@ enum WorkspaceCmd {
     },
     Close {
         id: String,
+        /// Also run `git worktree remove` if this workspace points to a clean linked Git Worktree.
+        #[arg(long)]
+        remove_worktree: bool,
+        /// Force removal even if the linked Git Worktree has uncommitted changes.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -297,6 +331,24 @@ pub enum CliAction {
     OpenDirectory {
         cwd: String,
         shell: Option<String>,
+    },
+    ProjectUp {
+        dir: String,
+        trust: bool,
+        trust_hash: Option<String>,
+        no_run: bool,
+        shell: Option<String>,
+    },
+    CreateWorktreeWorkspace {
+        name: Option<String>,
+        repo_dir: String,
+        branch: String,
+        base_ref: Option<String>,
+        shell: Option<String>,
+    },
+    CloseWorktreeWorkspace {
+        workspace_id: WorkspaceId,
+        force: bool,
     },
     ContextMenu(ContextMenuCmd),
     StopDaemon,
@@ -455,12 +507,31 @@ where
     let action = match cli.command {
         Command::Workspace { cmd } => match cmd {
             WorkspaceCmd::List => CliAction::ListWorkspaces,
-            WorkspaceCmd::New { name, cwd, shell } => {
-                CliAction::Direct(ClientRequest::CreateWorkspace {
-                    name,
-                    cwd,
-                    shell_profile_id: shell,
-                })
+            WorkspaceCmd::New {
+                name,
+                cwd,
+                shell,
+                worktree,
+                base,
+            } => {
+                if let Some(branch) = worktree {
+                    let repo_dir = cwd
+                        .map(|p| resolve_open_directory_arg(&p))
+                        .unwrap_or_else(|| resolve_open_directory_arg("."));
+                    CliAction::CreateWorktreeWorkspace {
+                        name,
+                        repo_dir,
+                        branch,
+                        base_ref: base,
+                        shell,
+                    }
+                } else {
+                    CliAction::Direct(ClientRequest::CreateWorkspace {
+                        name,
+                        cwd,
+                        shell_profile_id: shell,
+                    })
+                }
             }
             WorkspaceCmd::Rename { id, name } => {
                 CliAction::Direct(ClientRequest::RenameWorkspace {
@@ -471,9 +542,21 @@ where
             WorkspaceCmd::Focus { id } => CliAction::Direct(ClientRequest::FocusWorkspace {
                 workspace_id: WorkspaceId::parse(&id)?,
             }),
-            WorkspaceCmd::Close { id } => CliAction::Direct(ClientRequest::CloseWorkspace {
-                workspace_id: WorkspaceId::parse(&id)?,
-            }),
+            WorkspaceCmd::Close {
+                id,
+                remove_worktree,
+                force,
+            } => {
+                let workspace_id = WorkspaceId::parse(&id)?;
+                if remove_worktree {
+                    CliAction::CloseWorktreeWorkspace {
+                        workspace_id,
+                        force,
+                    }
+                } else {
+                    CliAction::Direct(ClientRequest::CloseWorkspace { workspace_id })
+                }
+            }
         },
         Command::Tab { cmd } => match cmd {
             TabCmd::List => CliAction::ListTabs,
@@ -576,6 +659,23 @@ where
             let raw = path.unwrap_or_else(|| ".".to_string());
             let cwd = resolve_open_directory_arg(&raw);
             CliAction::OpenDirectory { cwd, shell }
+        }
+        Command::Up {
+            path,
+            trust,
+            trust_hash,
+            no_run,
+            shell,
+        } => {
+            let raw = path.unwrap_or_else(|| ".".to_string());
+            let dir = resolve_open_directory_arg(&raw);
+            CliAction::ProjectUp {
+                dir,
+                trust,
+                trust_hash,
+                no_run,
+                shell,
+            }
         }
         Command::ContextMenu { cmd } => CliAction::ContextMenu(cmd),
         Command::Daemon { cmd } => match cmd {
@@ -690,6 +790,124 @@ pub async fn run_cli(args: Vec<String>) -> Result<String> {
     if matches!(inv.action, CliAction::StopDaemon) {
         let client = DaemonClient::connect_existing(None, ClientKind::Cli, false).await?;
         let resp = client.request(ClientRequest::ShutdownDaemon).await?;
+        return format_response(resp, inv.json);
+    }
+
+    // Validate local config / trust gate / Git Worktree BEFORE spawning the daemon so
+    // rejected or invalid invocations never leave a stray wmuxd process running.
+    if let CliAction::ProjectUp {
+        dir,
+        trust,
+        trust_hash,
+        no_run,
+        shell,
+    } = inv.action
+    {
+        let dir_path = std::path::PathBuf::from(&dir);
+        let Some(plan) = LoadedProjectConfig::load_from_dir(&dir_path)? else {
+            bail!("目录 `{}` 下未找到 `.wmux.toml`", dir_path.display());
+        };
+        let previews = plan.startup_command_previews();
+        let should_run = if !no_run && !previews.is_empty() {
+            let mut store = TrustedProjectsStore::load_default()?;
+            let already_trusted = store.is_trusted(&plan.project_root, &plan.sha256_hex);
+            if !already_trusted {
+                let hash_matched = if let Some(expected) = trust_hash.as_deref() {
+                    let norm = expected.trim().to_ascii_lowercase();
+                    if norm != plan.sha256_hex {
+                        bail!(
+                            "安全信任门禁：`--trust-hash` 不匹配（期望 `{norm}`，实际 `{}`）。`.wmux.toml` 可能已发生变化，请重新审查后再执行。",
+                            plan.sha256_hex
+                        );
+                    }
+                    true
+                } else {
+                    false
+                };
+                if trust || hash_matched {
+                    store.trust(&plan.project_root, &plan.sha256_hex);
+                    store.save_default()?;
+                } else {
+                    let preview: Vec<String> = previews
+                        .iter()
+                        .map(|item| {
+                            let shell_note = item
+                                .shell
+                                .as_deref()
+                                .map(|s| format!(" shell={s}"))
+                                .unwrap_or_default();
+                            format!(
+                                "  - [{}] (cwd={}{shell_note}) {}",
+                                item.label,
+                                item.resolved_cwd.display(),
+                                item.command
+                            )
+                        })
+                        .collect();
+                    bail!(
+                        "安全信任门禁：`.wmux.toml`（SHA-256: {}）尚未获信任或已被修改。\n待执行命令：\n{}\n\n核对无误后请运行：\n  wmux up --trust-hash {}\n（或 `wmux up --trust` 信任并执行，`wmux up --no-run` 仅创建空分屏骨架）",
+                        plan.sha256_hex,
+                        preview.join("\n"),
+                        plan.sha256_hex
+                    );
+                }
+            }
+            true
+        } else {
+            false
+        };
+
+        allow_foreground_handoff();
+        let client = DaemonClient::connect_or_spawn(None, ClientKind::Cli, false).await?;
+        let report = execute_project_plan(&client, &plan, should_run, shell).await?;
+        if let Some(&first_pane) = report.pane_ids.first() {
+            let _ = client
+                .request(ClientRequest::FocusPane {
+                    pane_id: first_pane,
+                })
+                .await;
+            if !inv.json
+                && std::env::var_os("WMUX_PANE_ID").is_none()
+                && let Ok(ServerResponse::Status(st)) =
+                    client.request(ClientRequest::DaemonStatus).await
+                && st.connected_clients <= 1
+            {
+                let _ = spawn_detached_gui_for_pane(first_pane);
+            }
+        }
+        if inv.json {
+            return Ok(serde_json::to_string_pretty(&report)?);
+        }
+        return Ok(format!(
+            "Workspace `{}` ({}) started with {} pane(s), {} startup command(s) executed.",
+            report.workspace_name,
+            report.workspace_id,
+            report.pane_ids.len(),
+            report.commands_executed
+        ));
+    }
+
+    if let CliAction::CreateWorktreeWorkspace {
+        name,
+        repo_dir,
+        branch,
+        base_ref,
+        shell,
+    } = inv.action
+    {
+        let created =
+            create_git_worktree(std::path::Path::new(&repo_dir), &branch, base_ref.as_deref())?;
+        let ws_name = name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("wt:{}", created.branch));
+        let client = DaemonClient::connect_or_spawn(None, ClientKind::Cli, false).await?;
+        let resp = client
+            .request(ClientRequest::CreateWorkspace {
+                name: Some(ws_name),
+                cwd: Some(created.worktree_path.to_string_lossy().into_owned()),
+                shell_profile_id: shell,
+            })
+            .await?;
         return format_response(resp, inv.json);
     }
 
@@ -814,7 +1032,47 @@ pub async fn run_cli(args: Vec<String>) -> Result<String> {
             }
             resp
         }
-        CliAction::ContextMenu(_) | CliAction::StopDaemon => unreachable!(),
+        CliAction::CloseWorktreeWorkspace {
+            workspace_id,
+            force,
+        } => {
+            let state = client.request(ClientRequest::GetState).await?;
+            let ws_cwd = match state {
+                ServerResponse::State(s) => s
+                    .workspaces
+                    .into_iter()
+                    .find(|w| w.id == workspace_id)
+                    .and_then(|w| w.cwd),
+                _ => None,
+            };
+            let linked_wt = ws_cwd
+                .as_deref()
+                .and_then(|p| inspect_linked_worktree(std::path::Path::new(p)));
+            if let Some(wt) = &linked_wt
+                && wt.is_dirty
+                && !force
+            {
+                bail!(
+                    "Worktree `{}` 存在 {} 项未提交改动，已阻止删除（请先提交/清理，或使用普通 `wmux workspace close` 仅关闭终端，或加 `--force`）。",
+                    wt.worktree_path.display(),
+                    wt.dirty_entries.len()
+                );
+            }
+            let resp = client
+                .request(ClientRequest::CloseWorkspace { workspace_id })
+                .await?;
+            if let ServerResponse::Error { code, message } = &resp {
+                bail!("[{code}] {message}");
+            }
+            if let Some(wt) = linked_wt {
+                remove_git_worktree_with_retry(&wt, force, 2000)?;
+            }
+            resp
+        }
+        CliAction::ProjectUp { .. }
+        | CliAction::CreateWorktreeWorkspace { .. }
+        | CliAction::ContextMenu(_)
+        | CliAction::StopDaemon => unreachable!(),
     };
 
     format_response(resp, inv.json)

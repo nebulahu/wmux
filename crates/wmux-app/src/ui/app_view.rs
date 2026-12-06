@@ -8,6 +8,10 @@ use crate::ui::command_palette::{
     CommandPaletteState, PaletteCommand, PaletteEntry, render_command_palette_modal,
 };
 use crate::ui::guide_modal::render_guide_modal;
+use crate::ui::mission_control::{
+    MissionControlEntry, MissionControlState, collect_mission_control_entries,
+    count_attention_panes, render_mission_control_modal,
+};
 use crate::ui::search_bar::PaneSearchState;
 use crate::ui::terminal_element::{
     CursorBlinkState, GridSelection, TerminalMetrics, resolve_terminal_font_family,
@@ -32,10 +36,18 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::oneshot;
-use wmux_protocol::ipc::{ClientRequest, DaemonStateSnapshot};
+use wmux_cli::client::DaemonClient;
+use wmux_cli::project_config::{
+    LoadedProjectConfig, PROJECT_CONFIG_FILENAME, TrustedProjectsStore, execute_project_plan,
+};
+use wmux_cli::worktree::{
+    create_git_worktree, inspect_linked_worktree, remove_git_worktree_with_retry,
+};
+use wmux_protocol::ipc::{ClientKind, ClientRequest, DaemonStateSnapshot, ServerResponse};
 use wmux_protocol::layout::{SplitAxis, SplitBranch};
 use wmux_protocol::model::{
-    PaneId, PaneInfo, ShellProfile, TabId, TerminalScreen, TopTabInfo, WorkspaceId, WorkspaceInfo,
+    AgentStatus, PaneId, PaneInfo, ShellProfile, TabId, TerminalScreen, TopTabInfo, WorkspaceId,
+    WorkspaceInfo,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +131,9 @@ pub struct WmuxApp {
     pub(crate) editor: Option<CodeEditorState>,
     pub(crate) search: PaneSearchState,
     pub(crate) palette: CommandPaletteState,
+    pub(crate) mission_control: MissionControlState,
+    pub(crate) pane_status_since: HashMap<PaneId, (AgentStatus, Instant)>,
+    pub(crate) active_project_config_cache: (Option<String>, bool),
     pub ai: AiAssistantController,
     pub(crate) ai_split_waiters: Vec<oneshot::Sender<PaneInfo>>,
     pub(crate) ai_capture_waiters: Vec<(PaneId, oneshot::Sender<String>)>,
@@ -183,6 +198,10 @@ impl WmuxApp {
                     if app.config_poll_ticks.is_multiple_of(2)
                         && app.poll_config_hot_reload(now, cx)
                     {
+                        dirty = true;
+                    }
+                    if app.mission_control.open && app.config_poll_ticks.is_multiple_of(8) {
+                        app.refresh_mission_control_if_open();
                         dirty = true;
                     }
                     if dirty {
@@ -251,6 +270,9 @@ impl WmuxApp {
             editor: None,
             search: PaneSearchState::default(),
             palette: CommandPaletteState::default(),
+            mission_control: MissionControlState::default(),
+            pane_status_since: HashMap::new(),
+            active_project_config_cache: (None, false),
             ai: AiAssistantController::new(initial_ai_width),
             ai_split_waiters: Vec::new(),
             ai_capture_waiters: Vec::new(),
@@ -309,7 +331,7 @@ impl WmuxApp {
 
     pub fn submit_workspace_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(cmd) = self.dialogs.submit() {
-            self.dispatch_dialog_command(cmd);
+            self.dispatch_dialog_command(cmd, cx);
         }
         window.focus(&self.focus_handle);
         cx.notify();
@@ -379,7 +401,295 @@ impl WmuxApp {
         cx.notify();
     }
 
-    pub(crate) fn dispatch_dialog_command(&mut self, cmd: DialogCommand) {
+    pub(crate) fn open_new_worktree_workspace_dialog(&mut self, cx: &mut Context<Self>) {
+        let active_cwd = self.active_workspace().and_then(|w| w.cwd.as_deref());
+        let first_cwd = self
+            .visible_workspaces()
+            .first()
+            .and_then(|w| w.cwd.as_deref())
+            .or_else(|| self.state.workspaces.first().and_then(|w| w.cwd.as_deref()));
+        let default_cwd = resolve_default_new_workspace_cwd(
+            active_cwd,
+            first_cwd,
+            self.config.default_cwd.as_deref(),
+        );
+        self.ime_preedit = None;
+        self.dialogs.open_new_worktree_workspace(default_cwd);
+        cx.notify();
+    }
+
+    pub fn request_close_workspace(&mut self, workspace_id: WorkspaceId, cx: &mut Context<Self>) {
+        if self.dialogs.is_open() {
+            return;
+        }
+        let ws_opt = self
+            .state
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .map(|w| (w.name.clone(), w.cwd.clone()));
+        let Some((ws_name, Some(cwd))) = ws_opt else {
+            self.bridge
+                .send(ClientRequest::CloseWorkspace { workspace_id });
+            return;
+        };
+        let (tx, rx) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("wmux-wt-inspect".to_string())
+            .spawn(move || {
+                let st = inspect_linked_worktree(Path::new(&cwd));
+                let _ = tx.send(st);
+            })
+            .ok();
+        cx.spawn(async move |this, cx| {
+            let linked = rx.await.ok().flatten();
+            let _ = this.update(cx, |app, cx| {
+                if !app.state.workspaces.iter().any(|w| w.id == workspace_id) {
+                    return;
+                }
+                match linked {
+                    Some(status) => {
+                        if app.dialogs.is_open() {
+                            return;
+                        }
+                        app.ime_preedit = None;
+                        app.dialogs
+                            .open_close_worktree_prompt(workspace_id, ws_name, status);
+                        cx.notify();
+                    }
+                    None => {
+                        app.bridge
+                            .send(ClientRequest::CloseWorkspace { workspace_id });
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_project_orchestration(
+        &mut self,
+        dir_override: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let target_dir = dir_override
+            .or_else(|| self.active_workspace().and_then(|w| w.cwd.clone()))
+            .or_else(|| self.config.default_cwd.clone());
+        let Some(dir_str) = target_dir else {
+            self.show_toast("⚠ 当前工作区无有效目录", cx);
+            return;
+        };
+        match LoadedProjectConfig::load_from_dir(Path::new(&dir_str)) {
+            Ok(Some(plan)) => {
+                if !plan.has_startup_commands() {
+                    self.launch_project_plan_async(plan, false, cx);
+                } else {
+                    match TrustedProjectsStore::load_default() {
+                        Ok(store) => {
+                            if store.is_trusted(&plan.project_root, &plan.sha256_hex) {
+                                self.launch_project_plan_async(plan, true, cx);
+                            } else {
+                                self.ime_preedit = None;
+                                self.dialogs.open_project_trust_prompt(plan);
+                                cx.notify();
+                            }
+                        }
+                        Err(err) => {
+                            self.show_toast(
+                                format!("⚠ 读取信任列表失败（已阻止自动执行）: {err:#}"),
+                                cx,
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(None) => {
+                self.show_toast(format!("当前目录下未找到 {PROJECT_CONFIG_FILENAME}"), cx);
+            }
+            Err(err) => {
+                self.show_toast(format!("解析 .wmux.toml 失败: {err:#}"), cx);
+            }
+        }
+    }
+
+    fn launch_project_plan_async(
+        &mut self,
+        plan: LoadedProjectConfig,
+        run_commands: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let default_shell = self.current_shell_profile_id();
+        let ws_name = plan.workspace_name.clone();
+        self.show_toast(format!("⚡ 正在编排项目 `{ws_name}`..."), cx);
+        let (tx, rx) = oneshot::channel::<anyhow::Result<(usize, usize)>>();
+        std::thread::Builder::new()
+            .name("wmux-project-up".to_string())
+            .spawn(move || {
+                let res = (|| -> anyhow::Result<(usize, usize)> {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    rt.block_on(async move {
+                        let client =
+                            DaemonClient::connect_existing(None, ClientKind::Cli, false).await?;
+                        let rep =
+                            execute_project_plan(&client, &plan, run_commands, default_shell)
+                                .await?;
+                        Ok((rep.pane_ids.len(), rep.commands_executed))
+                    })
+                })();
+                let _ = tx.send(res);
+            })
+            .ok();
+        cx.spawn(async move |this, cx| {
+            let outcome = rx.await.unwrap_or_else(|_| Err(anyhow::anyhow!("编排线程中断")));
+            let _ = this.update(cx, |app, cx| match outcome {
+                Ok((panes, cmds)) => {
+                    app.show_toast(
+                        format!("✓ 已编排 `{ws_name}`（{panes} 分屏，执行 {cmds} 条启动命令）"),
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    app.show_toast(format!("编排失败: {err:#}"), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn active_workspace_has_project_config(&self) -> bool {
+        self.active_project_config_cache.1
+    }
+
+    fn refresh_active_project_config_probe(&mut self, cx: &mut Context<Self>) {
+        let current_cwd = self.active_workspace().and_then(|w| w.cwd.clone());
+        if current_cwd == self.active_project_config_cache.0 {
+            return;
+        }
+        self.active_project_config_cache = (current_cwd.clone(), false);
+        let Some(cwd_str) = current_cwd else {
+            return;
+        };
+        let probe_cwd = cwd_str.clone();
+        let (tx, rx) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("wmux-proj-probe".to_string())
+            .spawn(move || {
+                let exists = Path::new(&probe_cwd).join(PROJECT_CONFIG_FILENAME).is_file();
+                let _ = tx.send(exists);
+            })
+            .ok();
+        cx.spawn(async move |this, cx| {
+            let exists = rx.await.unwrap_or(false);
+            let _ = this.update(cx, |app, cx| {
+                if app.active_project_config_cache.0.as_deref() == Some(cwd_str.as_str())
+                    && app.active_project_config_cache.1 != exists
+                {
+                    app.active_project_config_cache.1 = exists;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_mission_control_if_open(&mut self) {
+        if !self.mission_control.open {
+            return;
+        }
+        let entries = collect_mission_control_entries(
+            &self.state,
+            &self.screens,
+            &self.ai.sessions,
+            &self.pane_status_since,
+            Instant::now(),
+            self.mission_control.show_all,
+        );
+        self.mission_control.refresh_entries(entries);
+    }
+
+    fn request_mission_control_background_screens(&self) {
+        let active_tab_id = self.active_tab_and_pane().map(|(_, tid, _)| tid);
+        for entry in &self.mission_control.entries {
+            let pane_tab = self
+                .state
+                .panes
+                .iter()
+                .find(|p| p.id == entry.pane_id)
+                .map(|p| p.tab_id);
+            if pane_tab != active_tab_id {
+                self.bridge.send(ClientRequest::GetScreen {
+                    pane_id: entry.pane_id,
+                });
+            }
+        }
+    }
+
+    pub fn toggle_mission_control(&mut self, cx: &mut Context<Self>) {
+        if self.mission_control.open {
+            self.mission_control.close();
+            cx.notify();
+            return;
+        }
+        self.palette.close();
+        self.context_menu = None;
+        self.ime_preedit = None;
+        let show_all = false;
+        let entries = collect_mission_control_entries(
+            &self.state,
+            &self.screens,
+            &self.ai.sessions,
+            &self.pane_status_since,
+            Instant::now(),
+            show_all,
+        );
+        self.mission_control.open_with(entries, show_all);
+        self.request_mission_control_background_screens();
+        cx.notify();
+    }
+
+    pub fn close_mission_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mission_control.close();
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn toggle_mission_control_filter(&mut self, cx: &mut Context<Self>) {
+        let next_all = !self.mission_control.show_all;
+        let entries = collect_mission_control_entries(
+            &self.state,
+            &self.screens,
+            &self.ai.sessions,
+            &self.pane_status_since,
+            Instant::now(),
+            next_all,
+        );
+        self.mission_control.open_with(entries, next_all);
+        self.request_mission_control_background_screens();
+        cx.notify();
+    }
+
+    pub fn jump_to_mission_control_entry(
+        &mut self,
+        entry: MissionControlEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mission_control.close();
+        // Daemon's FocusPane atomically switches TopTab, Workspace, Tab, wakes dormant
+        // workspaces, unzooms if another pane was zoomed, and clears unread ONLY on this pane.
+        self.bridge.send(ClientRequest::FocusPane {
+            pane_id: entry.pane_id,
+        });
+        if entry.pending_ai_approval {
+            self.ai.open_and_focus();
+        }
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub(crate) fn dispatch_dialog_command(&mut self, cmd: DialogCommand, cx: &mut Context<Self>) {
         match cmd {
             DialogCommand::RenameWorkspace { workspace_id, name } => {
                 self.bridge
@@ -388,12 +698,134 @@ impl WmuxApp {
             DialogCommand::RenameTab { tab_id, title } => {
                 self.bridge.send(ClientRequest::RenameTab { tab_id, title });
             }
-            DialogCommand::CreateWorkspace { name, cwd } => {
+            DialogCommand::CreateWorkspace {
+                name,
+                cwd,
+                worktree_branch: Some(branch),
+            } => {
+                let repo_dir = cwd.unwrap_or_else(|| {
+                    dirs::home_dir()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| ".".to_string())
+                });
+                let shell_id = self.current_shell_profile_id();
+                self.show_toast(format!("🌿 正在创建 Git Worktree `{branch}`..."), cx);
+                let (tx, rx) = oneshot::channel();
+                std::thread::Builder::new()
+                    .name("wmux-wt-create".to_string())
+                    .spawn(move || {
+                        let res = create_git_worktree(Path::new(&repo_dir), &branch, None);
+                        let _ = tx.send(res);
+                    })
+                    .ok();
+                cx.spawn(async move |this, cx| {
+                    let res = rx
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("Worktree 创建线程中断")));
+                    let _ = this.update(cx, |app, cx| match res {
+                        Ok(created) => {
+                            let ws_name = name.unwrap_or_else(|| format!("wt:{}", created.branch));
+                            app.bridge.send(ClientRequest::CreateWorkspace {
+                                name: Some(ws_name),
+                                cwd: Some(created.worktree_path.to_string_lossy().into_owned()),
+                                shell_profile_id: shell_id,
+                            });
+                            app.show_toast(
+                                format!("✓ 已创建 Git Worktree 分支 `{}`", created.branch),
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            app.show_toast(format!("创建 Worktree 失败: {err:#}"), cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+            DialogCommand::CreateWorkspace {
+                name,
+                cwd,
+                worktree_branch: None,
+            } => {
                 self.bridge.send(ClientRequest::CreateWorkspace {
                     name,
                     cwd,
                     shell_profile_id: self.current_shell_profile_id(),
                 });
+            }
+            DialogCommand::TrustAndRunProject(plan) => {
+                match TrustedProjectsStore::load_default() {
+                    Ok(mut store) => {
+                        store.trust(&plan.project_root, &plan.sha256_hex);
+                        if let Err(err) = store.save_default() {
+                            tracing::warn!("failed to persist trusted_projects.json: {err}");
+                            self.show_toast(format!("⚠ 保存信任记录失败: {err:#}"), cx);
+                        }
+                        self.launch_project_plan_async(*plan, true, cx);
+                    }
+                    Err(err) => {
+                        self.show_toast(
+                            format!("⚠ 无法读取信任列表（拒绝覆写）: {err:#}"),
+                            cx,
+                        );
+                    }
+                }
+            }
+            DialogCommand::RunProjectSkeletonOnly(plan) => {
+                self.launch_project_plan_async(*plan, false, cx);
+            }
+            DialogCommand::CloseWorkspaceOnly(workspace_id) => {
+                self.bridge
+                    .send(ClientRequest::CloseWorkspace { workspace_id });
+            }
+            DialogCommand::CloseWorkspaceAndWorktree {
+                workspace_id,
+                status,
+                force,
+            } => {
+                let wt_label = status
+                    .branch
+                    .clone()
+                    .unwrap_or_else(|| status.worktree_path.display().to_string());
+                let (tx, rx) = oneshot::channel();
+                std::thread::Builder::new()
+                    .name("wmux-wt-remove".to_string())
+                    .spawn(move || {
+                        let res = (|| -> anyhow::Result<()> {
+                            let rt = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()?;
+                            rt.block_on(async move {
+                                let client =
+                                    DaemonClient::connect_existing(None, ClientKind::Cli, false)
+                                        .await?;
+                                let resp = client
+                                    .request(ClientRequest::CloseWorkspace { workspace_id })
+                                    .await?;
+                                if let ServerResponse::Error { code, message } = resp {
+                                    anyhow::bail!("[{code}] {message}");
+                                }
+                                Ok::<(), anyhow::Error>(())
+                            })?;
+                            remove_git_worktree_with_retry(&status, force, 2000)
+                        })();
+                        let _ = tx.send(res);
+                    })
+                    .ok();
+                cx.spawn(async move |this, cx| {
+                    let res = rx
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("Worktree 清理线程中断")));
+                    let _ = this.update(cx, |app, cx| match res {
+                        Ok(()) => {
+                            app.show_toast(format!("✓ 已关闭并清理 Worktree `{wt_label}`"), cx);
+                        }
+                        Err(err) => {
+                            app.show_toast(format!("清理 Worktree 失败: {err:#}"), cx);
+                        }
+                    });
+                })
+                .detach();
             }
         }
     }
@@ -781,6 +1213,12 @@ impl WmuxApp {
             PaletteCommand::SwitchAiProfile(name) => {
                 self.switch_ai_profile(name, cx);
             }
+            PaletteCommand::RunProjectOrchestration => {
+                self.trigger_project_orchestration(None, cx);
+            }
+            PaletteCommand::OpenNewWorktreeWorkspace => {
+                self.open_new_worktree_workspace_dialog(cx);
+            }
         }
         window.focus(&self.focus_handle);
         cx.notify();
@@ -814,7 +1252,8 @@ impl WmuxApp {
         }
 
         // 2. Built-in quick actions (dynamic shortcut labels from active config)
-        let actions: [(&str, &str, AppAction, &str, &str); 15] = [
+        let actions: [(&str, &str, AppAction, &str, &str); 16] = [
+            ("动作", "全局 Agent 态势看板 (Mission Control)", AppAction::ToggleMissionControl, "toggle_mission_control", "ctrl+shift+m"),
             ("动作", "搜索当前终端历史 (Find in Pane)", AppAction::FindInPane, "find_in_pane", "ctrl+shift+f"),
             ("动作", "向右拆分终端分屏 (Split Right)", AppAction::SplitRight, "split_right", "ctrl+shift+d"),
             ("动作", "向下拆分终端分屏 (Split Down)", AppAction::SplitDown, "split_down", "ctrl+shift+e"),
@@ -840,6 +1279,23 @@ impl WmuxApp {
                 command: PaletteCommand::PerformAction(act),
             });
         }
+        entries.push(PaletteEntry {
+            badge: "编排",
+            title: "运行当前目录 .wmux.toml 项目编排 (wmux up)".to_string(),
+            subtitle: self
+                .active_workspace()
+                .and_then(|w| w.cwd.clone())
+                .unwrap_or_default(),
+            shortcut: None,
+            command: PaletteCommand::RunProjectOrchestration,
+        });
+        entries.push(PaletteEntry {
+            badge: "Git",
+            title: "新建 Git Worktree 并行工作区".to_string(),
+            subtitle: "在同级 <repo>-wt/ 创建隔离分支目录并打开终端".to_string(),
+            shortcut: None,
+            command: PaletteCommand::OpenNewWorktreeWorkspace,
+        });
 
         // Per-pane broadcast subset selection when current tab has multiple panes
         let tab_panes = self.active_tab_pane_ids();
@@ -1009,12 +1465,19 @@ impl WmuxApp {
                         win32_window::bind_pid_to_app_job(daemon_pid);
                     }
                 }
+                let now = Instant::now();
+                for pane in &state.panes {
+                    self.pane_status_since
+                        .entry(pane.id)
+                        .or_insert((pane.agent_status, now));
+                }
                 self.state = state;
                 self.shells = shells;
                 self.connection_error = None;
                 if let Some(ws_id) = self.state.active_workspace {
                     self.ensure_ai_session_loaded(ws_id);
                 }
+                self.refresh_active_project_config_probe(cx);
             }
             DaemonUpdate::StateChanged(state) => {
                 // Prune closed panes from client-side caches and broadcast set.
@@ -1025,6 +1488,21 @@ impl WmuxApp {
                     .borrow_mut()
                     .retain(|pid, _| live_ids.contains(pid));
                 self.broadcast_panes.retain(|pid| live_ids.contains(pid));
+                self.pane_status_since.retain(|pid, _| live_ids.contains(pid));
+                let now = Instant::now();
+                for pane in &state.panes {
+                    match self.pane_status_since.get_mut(&pane.id) {
+                        Some((prev_status, since)) if *prev_status != pane.agent_status => {
+                            *prev_status = pane.agent_status;
+                            *since = now;
+                        }
+                        None => {
+                            self.pane_status_since
+                                .insert(pane.id, (pane.agent_status, now));
+                        }
+                        _ => {}
+                    }
+                }
                 if let Some(spid) = self.search.pane_id
                     && !live_ids.contains(&spid)
                 {
@@ -1042,9 +1520,12 @@ impl WmuxApp {
                 if let Some(ws_id) = self.state.active_workspace {
                     self.ensure_ai_session_loaded(ws_id);
                 }
+                self.refresh_active_project_config_probe(cx);
+                self.refresh_mission_control_if_open();
             }
             DaemonUpdate::ScreenUpdated(screen) => {
                 self.screens.insert(screen.pane_id, Arc::new(screen));
+                self.refresh_mission_control_if_open();
             }
             DaemonUpdate::ScreenDelta(delta) => {
                 let pid = delta.pane_id;
@@ -1062,6 +1543,8 @@ impl WmuxApp {
                 };
                 if !applied {
                     self.bridge.send(ClientRequest::GetScreen { pane_id: pid });
+                } else {
+                    self.refresh_mission_control_if_open();
                 }
             }
             DaemonUpdate::ActivatePane(pane_id) => {
@@ -1407,6 +1890,16 @@ impl Render for WmuxApp {
                         el.child(render_command_palette_modal(
                             &self.palette,
                             self.cursor_blink.is_visible(),
+                            cx,
+                        ))
+                    })
+                    .when(self.mission_control.open, |el| {
+                        let attention = count_attention_panes(&self.state, &self.ai.sessions);
+                        el.child(render_mission_control_modal(
+                            &self.mission_control,
+                            attention,
+                            self.state.panes.len(),
+                            &self.resolved_font_family,
                             cx,
                         ))
                     })

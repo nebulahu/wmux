@@ -1,6 +1,7 @@
 use crate::config::AppAction;
 use crate::ui::app_view::{ActiveReorderDrag, ReorderDragKind, WmuxApp};
 use crate::ui::bridge::shutdown_background_daemon_once;
+use crate::ui::mission_control::count_attention_panes;
 use crate::ui::theme::Theme;
 use crate::ui::win32_window;
 use gpui::prelude::FluentBuilder;
@@ -43,6 +44,7 @@ impl WmuxApp {
             .collect();
 
         let prefix_armed = self.keymap.is_prefix_armed();
+        let attention_count = count_attention_panes(&self.state, &self.ai.sessions);
 
         div()
             .id("titlebar")
@@ -287,7 +289,51 @@ impl WmuxApp {
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .child("PREFIX"),
                         )
-                    }),
+                    })
+                    .child(
+                        div()
+                            .id("btn-mission-control")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(7.0))
+                            .py(px(2.5))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .bg(if attention_count > 0 {
+                                Theme::status_waiting()
+                            } else if self.mission_control.open {
+                                Theme::bg_card_active()
+                            } else {
+                                Theme::bg_card()
+                            })
+                            .hover(|s| {
+                                if attention_count > 0 {
+                                    s.bg(Theme::status_waiting())
+                                } else {
+                                    s.bg(Theme::bg_card_hover())
+                                }
+                            })
+                            .font_family("Microsoft YaHei UI")
+                            .text_xs()
+                            .font_weight(if attention_count > 0 {
+                                gpui::FontWeight::BOLD
+                            } else {
+                                gpui::FontWeight::MEDIUM
+                            })
+                            .text_color(if attention_count > 0 {
+                                Theme::bg_canvas()
+                            } else {
+                                Theme::text_secondary()
+                            })
+                            .child(if attention_count > 0 {
+                                format!("🔔 待关注 ({attention_count})")
+                            } else {
+                                "◎ 态势".to_string()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_mission_control(cx);
+                            })),
+                    ),
             )
             .child(
                 // Draggable titlebar spacer: uses native GPUI `WindowControlArea::Drag` so

@@ -1790,6 +1790,9 @@ impl DaemonService {
                     }
                     if let Some(tab) = guard.tabs.get_mut(&tab_id) {
                         tab.active_pane = pane_id;
+                        if tab.layout.zoomed_pane.is_some_and(|z| z != pane_id) {
+                            tab.layout.zoomed_pane = None;
+                        }
                     }
                     if let Some(p) = guard.panes.get_mut(&pane_id) {
                         p.unread = false;
@@ -1802,6 +1805,19 @@ impl DaemonService {
                 guard.broadcast(ServerEvent::StateChanged(state.clone()));
                 guard.emit_active_tab_deltas();
                 ServerResponse::State(state)
+            }
+            ClientRequest::SetPaneTitle { pane_id, title } => {
+                let cleaned = title.trim().to_string();
+                let mut guard = self.inner.lock().await;
+                let Some(pane) = guard.panes.get_mut(&pane_id) else {
+                    return err_not_found("pane");
+                };
+                if !cleaned.is_empty() {
+                    pane.title = cleaned;
+                }
+                let state = guard.state_snapshot();
+                guard.broadcast(ServerEvent::StateChanged(state));
+                ServerResponse::Ack
             }
             ClientRequest::FocusDirection { tab_id, direction } => {
                 let mut guard = self.inner.lock().await;

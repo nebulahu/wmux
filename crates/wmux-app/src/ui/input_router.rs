@@ -4,6 +4,7 @@ use crate::ui::app_view::WmuxApp;
 use crate::ui::code_editor::EditorKeyOutcome;
 use crate::ui::command_palette::PaletteKeyOutcome;
 use crate::ui::key_encoding::{encode_keystroke_to_pty, encode_paste_payload, to_config_keystroke};
+use crate::ui::mission_control::MissionControlKeyOutcome;
 use crate::ui::search_bar::SearchKeyOutcome;
 use crate::ui::win32_window;
 use crate::ui::workspace_dialogs::DialogKeyOutcome;
@@ -112,6 +113,9 @@ impl WmuxApp {
             }
             AppAction::ToggleBroadcastInput => {
                 self.toggle_broadcast_input(cx);
+            }
+            AppAction::ToggleMissionControl => {
+                self.toggle_mission_control(cx);
             }
             AppAction::FocusDirection(direction) => {
                 if let Some((_, tab_id, _)) = self.active_tab_and_pane() {
@@ -268,6 +272,40 @@ impl WmuxApp {
         if self.context_menu.is_some() && event.keystroke.key.eq_ignore_ascii_case("escape") {
             self.context_menu = None;
             cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.mission_control.open {
+            if event.keystroke.modifiers.control || event.keystroke.modifiers.alt {
+                let cfg_ks = to_config_keystroke(&event.keystroke);
+                if matches!(
+                    self.keymap.handle_key(&cfg_ks),
+                    KeyOutcome::Action(AppAction::ToggleMissionControl)
+                ) {
+                    self.close_mission_control(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+            match self.mission_control.handle_key(
+                &event.keystroke.key,
+                event.keystroke.modifiers.control,
+                event.keystroke.modifiers.alt,
+            ) {
+                MissionControlKeyOutcome::Close => {
+                    self.close_mission_control(window, cx);
+                }
+                MissionControlKeyOutcome::ToggleFilter => {
+                    self.toggle_mission_control_filter(cx);
+                }
+                MissionControlKeyOutcome::Jump(entry) => {
+                    self.jump_to_mission_control_entry(*entry, window, cx);
+                }
+                MissionControlKeyOutcome::Consumed => {
+                    cx.notify();
+                }
+            }
             cx.stop_propagation();
             return;
         }
@@ -439,7 +477,7 @@ impl WmuxApp {
                     cx.stop_propagation();
                 }
                 DialogKeyOutcome::Submit(cmd) => {
-                    self.dispatch_dialog_command(cmd);
+                    self.dispatch_dialog_command(cmd, cx);
                     window.focus(&self.focus_handle);
                     cx.notify();
                     cx.stop_propagation();
@@ -709,6 +747,9 @@ impl EntityInputHandler for WmuxApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.mission_control.open {
+            return;
+        }
         if self.palette.open {
             self.palette.commit_text(text);
             self.reset_cursor_blink();

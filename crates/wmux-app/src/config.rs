@@ -121,6 +121,7 @@ pub enum AppAction {
     FindInPane,
     CommandPalette,
     ToggleBroadcastInput,
+    ToggleMissionControl,
     FocusDirection(Direction),
     SelectWorkspace(usize),
     Copy,
@@ -723,7 +724,7 @@ pub struct KeymapRouter {
 impl KeymapRouter {
     pub fn new(config: &AppConfig) -> Self {
         let mut direct = HashMap::new();
-        let defaults: [(&str, &str, AppAction); 21] = [
+        let defaults: [(&str, &str, AppAction); 22] = [
             ("split_right", "ctrl+shift+d", AppAction::SplitRight),
             ("split_down", "ctrl+shift+e", AppAction::SplitDown),
             ("new_tab", "ctrl+shift+t", AppAction::NewTab),
@@ -739,6 +740,7 @@ impl KeymapRouter {
             ("find_in_pane", "ctrl+shift+f", AppAction::FindInPane),
             ("command_palette", "ctrl+shift+p", AppAction::CommandPalette),
             ("toggle_broadcast", "ctrl+alt+b", AppAction::ToggleBroadcastInput),
+            ("toggle_mission_control", "ctrl+shift+m", AppAction::ToggleMissionControl),
             ("copy", "ctrl+shift+c", AppAction::Copy),
             ("paste", "ctrl+shift+v", AppAction::Paste),
             ("focus_left", "alt+left", AppAction::FocusDirection(Direction::Left)),

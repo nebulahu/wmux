@@ -31,6 +31,7 @@ fn new_workspace_dialog_inherits_first_or_active_cwd_and_allows_custom_path_and_
     assert_eq!(ctrl.handle_key("enter", false, false), DialogKeyOutcome::Submit(DialogCommand::CreateWorkspace {
         name: None,
         cwd: Some("E:\\work\\first".to_string()),
+        worktree_branch: None,
     }));
     assert!(!ctrl.is_open());
 
@@ -46,6 +47,7 @@ fn new_workspace_dialog_inherits_first_or_active_cwd_and_allows_custom_path_and_
         DialogKeyOutcome::Submit(DialogCommand::CreateWorkspace {
             name: Some("前端项目".to_string()),
             cwd: Some("D:\\repos\\web".to_string()),
+            worktree_branch: None,
         })
     );
 }

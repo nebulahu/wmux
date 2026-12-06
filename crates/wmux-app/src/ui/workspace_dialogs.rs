@@ -1,9 +1,12 @@
 use crate::ui::app_view::WmuxApp;
 use crate::ui::theme::Theme;
+use gpui::prelude::FluentBuilder;
 use gpui::{
     Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, div, px,
 };
+use wmux_cli::project_config::LoadedProjectConfig;
+use wmux_cli::worktree::LinkedWorktreeStatus;
 use wmux_protocol::model::{TabId, WorkspaceId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,9 +19,10 @@ pub enum RenameTarget {
 pub enum NewWorkspaceField {
     Cwd,
     Name,
+    WorktreeBranch,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DialogCommand {
     RenameWorkspace {
         workspace_id: WorkspaceId,
@@ -31,10 +35,19 @@ pub enum DialogCommand {
     CreateWorkspace {
         name: Option<String>,
         cwd: Option<String>,
+        worktree_branch: Option<String>,
+    },
+    TrustAndRunProject(Box<LoadedProjectConfig>),
+    RunProjectSkeletonOnly(Box<LoadedProjectConfig>),
+    CloseWorkspaceOnly(WorkspaceId),
+    CloseWorkspaceAndWorktree {
+        workspace_id: WorkspaceId,
+        status: Box<LinkedWorktreeStatus>,
+        force: bool,
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DialogKeyOutcome {
     Consumed,
     PassToIme,
@@ -51,7 +64,16 @@ pub enum ActiveDialog {
     NewWorkspace {
         cwd: String,
         name: String,
+        worktree_branch: String,
         active_field: NewWorkspaceField,
+    },
+    ProjectTrustPrompt {
+        plan: Box<LoadedProjectConfig>,
+    },
+    CloseWorktreePrompt {
+        workspace_id: WorkspaceId,
+        workspace_name: String,
+        status: Box<LinkedWorktreeStatus>,
     },
 }
 
@@ -123,11 +145,16 @@ impl WorkspaceDialogController {
             ActiveDialog::NewWorkspace {
                 cwd,
                 name,
+                worktree_branch,
                 active_field,
             } => match active_field {
                 NewWorkspaceField::Cwd => Some(cwd.as_str()),
                 NewWorkspaceField::Name => Some(name.as_str()),
+                NewWorkspaceField::WorktreeBranch => Some(worktree_branch.as_str()),
             },
+            ActiveDialog::ProjectTrustPrompt { .. } | ActiveDialog::CloseWorktreePrompt { .. } => {
+                None
+            }
         }
     }
 
@@ -193,6 +220,7 @@ impl WorkspaceDialogController {
         if let Some(ActiveDialog::NewWorkspace {
             cwd,
             name,
+            worktree_branch,
             active_field,
         }) = &mut self.active
         {
@@ -202,6 +230,7 @@ impl WorkspaceDialogController {
                 self.cursor = match field {
                     NewWorkspaceField::Cwd => cwd.chars().count(),
                     NewWorkspaceField::Name => name.chars().count(),
+                    NewWorkspaceField::WorktreeBranch => worktree_branch.chars().count(),
                 };
             }
             self.ime_preedit = None;
@@ -249,7 +278,45 @@ impl WorkspaceDialogController {
         self.active = Some(ActiveDialog::NewWorkspace {
             cwd: default_cwd,
             name: String::new(),
+            worktree_branch: String::new(),
             active_field: NewWorkspaceField::Cwd,
+        });
+    }
+
+    pub fn open_new_worktree_workspace(&mut self, default_cwd: String) {
+        self.cursor = 0;
+        self.ime_preedit = None;
+        self.selected_all = false;
+        self.active = Some(ActiveDialog::NewWorkspace {
+            cwd: default_cwd,
+            name: String::new(),
+            worktree_branch: String::new(),
+            active_field: NewWorkspaceField::WorktreeBranch,
+        });
+    }
+
+    pub fn open_project_trust_prompt(&mut self, plan: LoadedProjectConfig) {
+        self.cursor = 0;
+        self.ime_preedit = None;
+        self.selected_all = false;
+        self.active = Some(ActiveDialog::ProjectTrustPrompt {
+            plan: Box::new(plan),
+        });
+    }
+
+    pub fn open_close_worktree_prompt(
+        &mut self,
+        workspace_id: WorkspaceId,
+        workspace_name: String,
+        status: LinkedWorktreeStatus,
+    ) {
+        self.cursor = 0;
+        self.ime_preedit = None;
+        self.selected_all = false;
+        self.active = Some(ActiveDialog::CloseWorktreePrompt {
+            workspace_id,
+            workspace_name,
+            status: Box::new(status),
         });
     }
 
@@ -266,11 +333,16 @@ impl WorkspaceDialogController {
             ActiveDialog::NewWorkspace {
                 cwd,
                 name,
+                worktree_branch,
                 active_field,
             } => match active_field {
                 NewWorkspaceField::Cwd => Some(cwd),
                 NewWorkspaceField::Name => Some(name),
+                NewWorkspaceField::WorktreeBranch => Some(worktree_branch),
             },
+            ActiveDialog::ProjectTrustPrompt { .. } | ActiveDialog::CloseWorktreePrompt { .. } => {
+                None
+            }
         }
     }
 
@@ -315,10 +387,40 @@ impl WorkspaceDialogController {
                     },
                 }
             }
-            ActiveDialog::NewWorkspace { cwd, name, .. } => {
+            ActiveDialog::NewWorkspace {
+                cwd,
+                name,
+                worktree_branch,
+                ..
+            } => {
                 let cwd = Some(cwd.trim().to_string()).filter(|s| !s.is_empty());
                 let name = Some(name.trim().to_string()).filter(|s| !s.is_empty());
-                DialogCommand::CreateWorkspace { name, cwd }
+                let worktree_branch =
+                    Some(worktree_branch.trim().to_string()).filter(|s| !s.is_empty());
+                DialogCommand::CreateWorkspace {
+                    name,
+                    cwd,
+                    worktree_branch,
+                }
+            }
+            ActiveDialog::ProjectTrustPrompt { plan } => {
+                DialogCommand::TrustAndRunProject(plan.clone())
+            }
+            ActiveDialog::CloseWorktreePrompt {
+                workspace_id,
+                status,
+                ..
+            } => {
+                if status.is_dirty {
+                    // Safe default on dirty worktree: only close terminal and preserve directory!
+                    DialogCommand::CloseWorkspaceOnly(*workspace_id)
+                } else {
+                    DialogCommand::CloseWorkspaceAndWorktree {
+                        workspace_id: *workspace_id,
+                        status: status.clone(),
+                        force: false,
+                    }
+                }
             }
         };
         self.close();
@@ -417,16 +519,19 @@ impl WorkspaceDialogController {
                 if let Some(ActiveDialog::NewWorkspace {
                     cwd,
                     name,
+                    worktree_branch,
                     active_field,
                 }) = &mut self.active
                 {
                     *active_field = match *active_field {
                         NewWorkspaceField::Cwd => NewWorkspaceField::Name,
-                        NewWorkspaceField::Name => NewWorkspaceField::Cwd,
+                        NewWorkspaceField::Name => NewWorkspaceField::WorktreeBranch,
+                        NewWorkspaceField::WorktreeBranch => NewWorkspaceField::Cwd,
                     };
                     self.cursor = match *active_field {
                         NewWorkspaceField::Cwd => cwd.chars().count(),
                         NewWorkspaceField::Name => name.chars().count(),
+                        NewWorkspaceField::WorktreeBranch => worktree_branch.chars().count(),
                     };
                     self.ime_preedit = None;
                     self.selected_all = false;
@@ -674,10 +779,12 @@ pub fn render_workspace_dialog(
         Some(ActiveDialog::NewWorkspace {
             cwd,
             name,
+            worktree_branch,
             active_field,
         }) => {
             let cwd_active = *active_field == NewWorkspaceField::Cwd;
             let name_active = *active_field == NewWorkspaceField::Name;
+            let wt_active = *active_field == NewWorkspaceField::WorktreeBranch;
             let home_cwd = dirs::home_dir().map(|p| p.to_string_lossy().into_owned());
 
             div()
@@ -797,6 +904,32 @@ pub fn render_workspace_dialog(
                 )
                 .child(
                     div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(Theme::text_secondary())
+                                .child("Git Worktree 分支（可选，留空为普通工作区；填写将在同级 <repo>-wt/ 创建独立并行目录）"),
+                        )
+                        .child(
+                            div().text_xs().child(render_editable_input_box(
+                                "new-ws-wt-branch",
+                                worktree_branch,
+                                "例如 feat/parallel-agent（留空跳过）",
+                                wt_active,
+                                if wt_active { cursor_pos } else { 0 },
+                                if wt_active { &preedit } else { "" },
+                                wt_active && selected_all,
+                                14.0,
+                                Some(NewWorkspaceField::WorktreeBranch),
+                                cx,
+                            )),
+                        ),
+                )
+                .child(
+                    div()
                         .text_xs()
                         .text_color(Theme::text_muted())
                         .child("Enter 创建 · Tab 切换 · 双击或 Ctrl+A 全选 · 点击/方向键移光标"),
@@ -837,6 +970,356 @@ pub fn render_workspace_dialog(
                                 .child("创建 (Enter)")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.submit_workspace_dialog(window, cx);
+                                })),
+                        ),
+                )
+        }
+        Some(ActiveDialog::ProjectTrustPrompt { plan }) => {
+            let previews = plan.startup_command_previews();
+            let pane_count = plan.root_node.pane_count();
+            let hash_short = &plan.sha256_hex[..12.min(plan.sha256_hex.len())];
+            let plan_for_skeleton = plan.clone();
+
+            div()
+                .id("dialog-project-trust-card")
+                .w(px(600.0))
+                .p(px(18.0))
+                .rounded(px(10.0))
+                .bg(Theme::bg_sidebar())
+                .border_1()
+                .border_color(Theme::status_waiting())
+                .font_family("Microsoft YaHei UI")
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(Theme::status_waiting())
+                        .child("⚠ 安全信任确认：执行项目 `.wmux.toml` 启动命令"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Theme::text_secondary())
+                        .child(format!(
+                            "项目目录：{}（共 {pane_count} 个分屏 · SHA-256: {hash_short}…）",
+                            plan.project_root.display()
+                        )),
+                )
+                .child(
+                    div()
+                        .id("proj-trust-cmds-scroll")
+                        .max_h(px(220.0))
+                        .overflow_y_scroll()
+                        .p(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(Theme::bg_canvas())
+                        .border_1()
+                        .border_color(Theme::border_subtle())
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .text_xs()
+                        .child(
+                            div()
+                                .text_color(Theme::text_muted())
+                                .child("以下 startup_command 将在对应分屏与目录自动执行，请先仔细核对："),
+                        )
+                        .children(previews.into_iter().map(|item| {
+                            let meta = match item.shell {
+                                Some(sh) => format!("cwd: {} · shell: {sh}", item.resolved_cwd.display()),
+                                None => format!("cwd: {}", item.resolved_cwd.display()),
+                            };
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_color(Theme::accent_blue())
+                                                .child(format!("[{}]", item.label)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(Theme::text_primary())
+                                                .child(item.command),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .pl(px(8.0))
+                                        .text_color(Theme::text_muted())
+                                        .child(meta),
+                                )
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("btn-proj-trust-cancel")
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .bg(Theme::bg_card())
+                                .hover(|s| s.bg(Theme::bg_card_hover()))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(Theme::text_secondary())
+                                .child("取消 (Esc)")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_workspace_dialog(window, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("btn-proj-trust-skeleton")
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .bg(Theme::bg_card_active())
+                                .hover(|s| s.bg(Theme::bg_card_hover()))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(Theme::text_primary())
+                                .child("仅建分屏不执行命令")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.dialogs.close();
+                                    this.dispatch_dialog_command(
+                                        DialogCommand::RunProjectSkeletonOnly(
+                                            plan_for_skeleton.clone(),
+                                        ),
+                                        cx,
+                                    );
+                                    window.focus(&this.focus_handle);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("btn-proj-trust-run")
+                                .px(px(12.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .bg(Theme::accent_blue())
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(Theme::bg_canvas())
+                                .child("✓ 信任并启动 (Enter)")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_workspace_dialog(window, cx);
+                                })),
+                        ),
+                )
+        }
+        Some(ActiveDialog::CloseWorktreePrompt {
+            workspace_id,
+            workspace_name,
+            status,
+        }) => {
+            let ws_id = *workspace_id;
+            let status_for_force = status.clone();
+            let status_for_clean = status.clone();
+            let is_dirty = status.is_dirty;
+            let dirty_count = status.dirty_entries.len();
+            let branch_label = status.branch.as_deref().unwrap_or("(detached)");
+
+            div()
+                .id("dialog-close-wt-card")
+                .w(px(540.0))
+                .p(px(18.0))
+                .rounded(px(10.0))
+                .bg(Theme::bg_sidebar())
+                .border_1()
+                .border_color(if is_dirty {
+                    Theme::status_error()
+                } else {
+                    Theme::border_focus()
+                })
+                .font_family("Microsoft YaHei UI")
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(if is_dirty {
+                            Theme::status_error()
+                        } else {
+                            Theme::text_primary()
+                        })
+                        .child(format!("关闭关联 Git Worktree 的工作区：{workspace_name}")),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Theme::text_secondary())
+                        .child(format!(
+                            "分支：{branch_label} · 目录：{}",
+                            status.worktree_path.display()
+                        )),
+                )
+                .child(
+                    div()
+                        .p(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(Theme::bg_canvas())
+                        .border_1()
+                        .border_color(if is_dirty {
+                            Theme::status_error()
+                        } else {
+                            Theme::status_completed()
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .text_xs()
+                        .child(
+                            div()
+                                .text_color(if is_dirty {
+                                    Theme::status_error()
+                                } else {
+                                    Theme::status_completed()
+                                })
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(if is_dirty {
+                                    format!("⚠ 检测到 {dirty_count} 项未提交改动（默认仅关闭终端，保留目录以防丢代码）")
+                                } else {
+                                    "✓ 工作树完全干净，可安全关闭并清理该 Worktree 目录".to_string()
+                                }),
+                        )
+                        .when(is_dirty, |el| {
+                            el.children(status.dirty_entries.iter().take(6).map(|line| {
+                                div()
+                                    .text_color(Theme::text_secondary())
+                                    .child(line.clone())
+                            }))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("btn-close-wt-cancel")
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .bg(Theme::bg_card())
+                                .hover(|s| s.bg(Theme::bg_card_hover()))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(Theme::text_secondary())
+                                .child("取消 (Esc)")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_workspace_dialog(window, cx);
+                                })),
+                        )
+                        .when(is_dirty, |el| {
+                            el.child(
+                                div()
+                                    .id("btn-close-wt-force-rm")
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(Theme::bg_card_active())
+                                    .hover(|s| s.text_color(Theme::status_error()))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(Theme::status_error())
+                                    .child("强制删除 Worktree 并关闭")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.dialogs.close();
+                                        this.dispatch_dialog_command(
+                                            DialogCommand::CloseWorkspaceAndWorktree {
+                                                workspace_id: ws_id,
+                                                status: status_for_force.clone(),
+                                                force: true,
+                                            },
+                                            cx,
+                                        );
+                                        window.focus(&this.focus_handle);
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .when(!is_dirty, |el| {
+                            el.child(
+                                div()
+                                    .id("btn-close-wt-only")
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(Theme::bg_card_active())
+                                    .hover(|s| s.bg(Theme::bg_card_hover()))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(Theme::text_primary())
+                                    .child("仅关闭终端（保留目录）")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.dialogs.close();
+                                        this.dispatch_dialog_command(
+                                            DialogCommand::CloseWorkspaceOnly(ws_id),
+                                            cx,
+                                        );
+                                        window.focus(&this.focus_handle);
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("btn-close-wt-primary")
+                                .px(px(12.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .bg(Theme::accent_blue())
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(Theme::bg_canvas())
+                                .child(if is_dirty {
+                                    "仅关闭终端（保留目录）(Enter)"
+                                } else {
+                                    "✓ 关闭并清理 Worktree (Enter)"
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.dialogs.close();
+                                    let cmd = if is_dirty {
+                                        DialogCommand::CloseWorkspaceOnly(ws_id)
+                                    } else {
+                                        DialogCommand::CloseWorkspaceAndWorktree {
+                                            workspace_id: ws_id,
+                                            status: status_for_clean.clone(),
+                                            force: false,
+                                        }
+                                    };
+                                    this.dispatch_dialog_command(cmd, cx);
+                                    window.focus(&this.focus_handle);
+                                    cx.notify();
                                 })),
                         ),
                 )

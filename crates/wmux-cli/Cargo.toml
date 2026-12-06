@@ -5,7 +5,10 @@ edition.workspace = true
 
 [dependencies]
 wmux-protocol.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
+dirs.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 clap.workspace = true

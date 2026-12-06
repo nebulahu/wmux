@@ -245,11 +245,7 @@ impl WmuxApp {
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
                                                             cx.stop_propagation();
-                                                            this.bridge.send(
-                                                                ClientRequest::CloseWorkspace {
-                                                                    workspace_id: ws_id,
-                                                                },
-                                                            );
+                                                            this.request_close_workspace(ws_id, cx);
                                                         },
                                                     )),
                                             ),
@@ -307,6 +303,27 @@ impl WmuxApp {
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
+                    .when(self.active_workspace_has_project_config(), |el| {
+                        el.child(
+                            div()
+                                .id("btn-run-project-wmux-toml")
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .bg(Theme::bg_card_active())
+                                .border_1()
+                                .border_color(Theme::accent_blue())
+                                .hover(|s| s.bg(Theme::accent_blue()).text_color(Theme::bg_canvas()))
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(Theme::accent_blue())
+                                .child("⚡ 检测到 .wmux.toml · 一键编排")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_project_orchestration(None, cx);
+                                })),
+                        )
+                    })
                     .child(
                         div()
                             .id("btn-cycle-shell")
