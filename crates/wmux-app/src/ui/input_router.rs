@@ -1,11 +1,18 @@
 use crate::config::{AppAction, KeyOutcome};
-use crate::ui::ai_panel::{AiDialogKeyOutcome, AiSidebarKeyOutcome};
+use crate::ui::ai_panel::{
+    AgentSessionTarget, AiDialogKeyOutcome, AiSidebarKeyOutcome, ApprovalTarget,
+    ContextAttachment, PendingAgentAction,
+};
 use crate::ui::app_view::WmuxApp;
-use crate::ui::code_editor::EditorKeyOutcome;
 use crate::ui::command_palette::PaletteKeyOutcome;
 use crate::ui::key_encoding::{encode_keystroke_to_pty, encode_paste_payload, to_config_keystroke};
 use crate::ui::mission_control::MissionControlKeyOutcome;
 use crate::ui::search_bar::SearchKeyOutcome;
+use crate::ui::warp_input::{
+    CompletionItem, CompletionKind, ResolvedInputKind, WarpInputAction,
+    detect_shell_continuation_prompt, format_submission_for_shell_with_options,
+    should_use_warp_input,
+};
 use crate::ui::win32_window;
 use crate::ui::workspace_dialogs::DialogKeyOutcome;
 use gpui::{
@@ -97,9 +104,7 @@ impl WmuxApp {
                 self.show_guide = !self.show_guide;
                 if self.show_guide {
                     self.ime_preedit = None;
-                    self.explorer_menu_installed =
-                        wmux_cli::context_menu::is_context_menu_installed();
-                    self.user_path_installed = wmux_cli::user_path::is_user_path_installed(None);
+                    self.system.refresh_os_flags();
                 }
                 cx.notify();
             }
@@ -119,6 +124,37 @@ impl WmuxApp {
             }
             AppAction::ToggleMissionControl => {
                 self.toggle_mission_control(cx);
+            }
+            AppAction::TogglePaneViewMode => {
+                if let Some((_, _, pane_id)) = self.active_tab_and_pane() {
+                    self.toggle_pane_view_mode(pane_id, cx);
+                }
+            }
+            AppAction::SelectPrevBlock => {
+                if let Some((_, _, pane_id)) = self.active_tab_and_pane()
+                    && self.pane_view_mode(pane_id) == wmux_protocol::model::PaneViewMode::Blocks
+                {
+                    let default_mode = self.default_pane_view_mode();
+                    let entry = self
+                        .pane_blocks
+                        .entry(pane_id)
+                        .or_insert_with(|| crate::ui::block_state::PaneBlockUiState::new(default_mode));
+                    entry.select_prev();
+                    cx.notify();
+                }
+            }
+            AppAction::SelectNextBlock => {
+                if let Some((_, _, pane_id)) = self.active_tab_and_pane()
+                    && self.pane_view_mode(pane_id) == wmux_protocol::model::PaneViewMode::Blocks
+                {
+                    let default_mode = self.default_pane_view_mode();
+                    let entry = self
+                        .pane_blocks
+                        .entry(pane_id)
+                        .or_insert_with(|| crate::ui::block_state::PaneBlockUiState::new(default_mode));
+                    entry.select_next();
+                    cx.notify();
+                }
             }
             AppAction::FocusDirection(direction) => {
                 if let Some((_, tab_id, _)) = self.active_tab_and_pane() {
@@ -140,6 +176,309 @@ impl WmuxApp {
                 self.paste_from_clipboard(cx);
             }
         }
+    }
+
+    pub(crate) fn is_warp_input_active(&self, pane_id: PaneId) -> bool {
+        if self.search.open && self.search.pane_id == Some(pane_id) {
+            return false;
+        }
+        let Some(entry) = self.pane_blocks.get(&pane_id) else {
+            return false;
+        };
+        let is_running = entry.active_block.is_some();
+        let alt_screen = self.screens.get(&pane_id).is_some_and(|s| s.alt_screen);
+        should_use_warp_input(
+            entry.view_mode,
+            is_running,
+            alt_screen,
+            entry.running_fullscreen,
+            entry.warp_input.raw_pty_override,
+        )
+    }
+
+    pub(crate) fn is_warp_input_ime_target(&self, pane_id: PaneId) -> bool {
+        self.is_warp_input_active(pane_id)
+            && self
+                .pane_blocks
+                .get(&pane_id)
+                .is_some_and(|e| e.filter_open.is_none())
+    }
+
+    pub(crate) fn submit_warp_input_command(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let shell_id = self
+            .pane_info(pane_id)
+            .map(|p| p.shell.id.clone())
+            .unwrap_or_else(|| "pwsh".to_string());
+        let in_cont = self
+            .screens
+            .get(&pane_id)
+            .is_some_and(|s| detect_shell_continuation_prompt(s).is_some());
+        let submitted = {
+            let Some(entry) = self.pane_blocks.get_mut(&pane_id) else {
+                return;
+            };
+            entry.warp_input.in_continuation = in_cont;
+            let kind = entry.warp_input.resolve_input_kind();
+            entry.warp_input.submit_checked(&shell_id).map(|cmd| {
+                let atts = if kind == ResolvedInputKind::Agent {
+                    entry.warp_input.take_attachments()
+                } else {
+                    Vec::new()
+                };
+                (cmd, kind, atts)
+            })
+        };
+        let Some((cmd, kind, attachments)) = submitted else {
+            self.reset_cursor_blink();
+            cx.notify();
+            return;
+        };
+        self.dispatch_warp_input_submission(pane_id, &cmd, kind, attachments, cx);
+    }
+
+    fn dispatch_warp_input_submission(
+        &mut self,
+        pane_id: PaneId,
+        cmd: &str,
+        kind: ResolvedInputKind,
+        attachments: Vec<ContextAttachment>,
+        cx: &mut Context<Self>,
+    ) {
+        match kind {
+            ResolvedInputKind::Shell => {
+                self.submit_warp_input_text(pane_id, cmd, cx);
+            }
+            ResolvedInputKind::Nl2Cmd => {
+                let intent = cmd.trim().strip_prefix("# ").unwrap_or(cmd.trim()).trim();
+                if !intent.is_empty() {
+                    self.generate_nl2cmd_into_warp_input(pane_id, intent.to_string(), cx);
+                }
+            }
+            ResolvedInputKind::Agent => {
+                self.submit_universal_agent_input(pane_id, cmd.to_string(), attachments, cx);
+            }
+        }
+    }
+
+    pub(crate) fn refresh_warp_special_completions(&mut self, pane_id: PaneId) {
+        let Some((at_opt, slash_opt, was_special_open)) = self.pane_blocks.get(&pane_id).map(|e| {
+            let special_open = e.warp_input.completion().open
+                && e.warp_input.completion().items.iter().any(|it| {
+                    matches!(
+                        it.kind,
+                        CompletionKind::ContextAttachment | CompletionKind::SlashCommand
+                    )
+                });
+            (
+                e.warp_input.active_at_mention(),
+                e.warp_input.active_slash_command(),
+                special_open,
+            )
+        }) else {
+            return;
+        };
+
+        if let Some((range, query)) = at_opt {
+            let items = self.build_at_context_completions(pane_id, range, &query);
+            if let Some(entry) = self.pane_blocks.get_mut(&pane_id) {
+                entry.warp_input.open_custom_completion(items);
+            }
+            return;
+        }
+
+        if let Some((range, query)) = slash_opt {
+            let items = self.build_slash_command_completions(pane_id, range, &query);
+            if let Some(entry) = self.pane_blocks.get_mut(&pane_id) {
+                entry.warp_input.open_custom_completion(items);
+            }
+            return;
+        }
+
+        if was_special_open
+            && let Some(entry) = self.pane_blocks.get_mut(&pane_id)
+        {
+            entry.warp_input.open_custom_completion(Vec::new());
+        }
+    }
+
+    fn build_at_context_completions(
+        &self,
+        pane_id: PaneId,
+        replace_range: Range<usize>,
+        query: &str,
+    ) -> Vec<CompletionItem> {
+        let q_lower = query.trim().to_ascii_lowercase();
+        let mut items: Vec<CompletionItem> = Vec::new();
+
+        // 1. @git diff
+        if q_lower.is_empty() || "git".contains(&q_lower) || "diff".contains(&q_lower) {
+            items.push(CompletionItem {
+                label: "@git diff".to_string(),
+                insert_text: String::new(),
+                replace_range: replace_range.clone(),
+                kind: CompletionKind::ContextAttachment,
+                detail: Some("附带当前仓库 Git 状态与 Diff".to_string()),
+                attachment: Some(ContextAttachment::GitDiff { staged: false }),
+            });
+        }
+
+        // 2. @block (recent completed terminal blocks in this pane)
+        if let Some(ui) = self.pane_blocks.get(&pane_id) {
+            for blk in ui.blocks.iter().rev().take(6) {
+                let cmd_short: String = blk.summary.command.trim().chars().take(36).collect();
+                let label = format!("@block #{} · {cmd_short}", blk.summary.id);
+                let searchable = format!("block {} {}", blk.summary.id, blk.summary.command)
+                    .to_ascii_lowercase();
+                if q_lower.is_empty() || searchable.contains(&q_lower) {
+                    let exit_code = match blk.summary.state {
+                        wmux_protocol::model::BlockState::Completed { exit_code } => exit_code,
+                        _ => None,
+                    };
+                    items.push(CompletionItem {
+                        label,
+                        insert_text: String::new(),
+                        replace_range: replace_range.clone(),
+                        kind: CompletionKind::ContextAttachment,
+                        detail: Some(match exit_code {
+                            Some(0) => "命令块 · 成功".to_string(),
+                            Some(c) => format!("命令块 · 失败 ({c})"),
+                            None => "命令块".to_string(),
+                        }),
+                        attachment: Some(ContextAttachment::Block {
+                            block_id: blk.summary.id,
+                            command_preview: blk.summary.command.clone(),
+                            exit_code,
+                        }),
+                    });
+                }
+            }
+        }
+
+        // 3. @pane (other panes in the same workspace)
+        if let Some(ws_id) = self.pane_info(pane_id).map(|p| p.workspace_id) {
+            for p in self
+                .state
+                .panes
+                .iter()
+                .filter(|p| p.workspace_id == ws_id && p.id != pane_id)
+                .take(4)
+            {
+                let label = format!("@pane #{} · {}", p.id.short(), p.shell.name);
+                let searchable = format!("pane {} {}", p.id.short(), p.title).to_ascii_lowercase();
+                if q_lower.is_empty() || searchable.contains(&q_lower) {
+                    items.push(CompletionItem {
+                        label,
+                        insert_text: String::new(),
+                        replace_range: replace_range.clone(),
+                        kind: CompletionKind::ContextAttachment,
+                        detail: Some(p.cwd.clone().unwrap_or_else(|| "分屏输出".to_string())),
+                        attachment: Some(ContextAttachment::PaneOutput {
+                            pane_id: p.id,
+                            label: p.shell.name.clone(),
+                        }),
+                    });
+                }
+            }
+        }
+
+        // 4. @file (Worktree-aware cached file index fuzzy search)
+        if let Some(ws_id) = self.pane_info(pane_id).map(|p| p.workspace_id)
+            && let Some(root) = self.resolve_pane_effective_cwd(ws_id, Some(pane_id))
+        {
+            let file_query = q_lower
+                .strip_prefix("file:")
+                .or_else(|| q_lower.strip_prefix("file/"))
+                .unwrap_or(&q_lower);
+            let index = crate::repo_index::get_or_build_repo_index(&root);
+            for (rel, abs) in index.search_files(file_query, 12) {
+                items.push(CompletionItem {
+                    label: format!("@file {rel}"),
+                    insert_text: String::new(),
+                    replace_range: replace_range.clone(),
+                    kind: CompletionKind::ContextAttachment,
+                    detail: Some("引用文件内容".to_string()),
+                    attachment: Some(ContextAttachment::File {
+                        path: abs,
+                        line_range: None,
+                    }),
+                });
+            }
+        }
+
+        items.truncate(16);
+        items
+    }
+
+    fn build_slash_command_completions(
+        &self,
+        pane_id: PaneId,
+        replace_range: Range<usize>,
+        query: &str,
+    ) -> Vec<CompletionItem> {
+        let q_lower = query.trim().to_ascii_lowercase();
+        let builtins: &[(&str, &str, &str)] = &[
+            ("/plan", "/plan ", "先只读调研并生成可审批执行计划"),
+            ("/execute", "/execute ", "切换为动手执行模式并执行任务"),
+            ("/diagnose", "/diagnose ", "切换为只读诊断问答模式"),
+            ("/clear", "/clear", "清空当前分屏内联 AI 会话上下文"),
+            ("/compact", "/compact", "立即压缩较早对话上下文为证据摘要"),
+            ("/rules", "/rules", "查看当前项目已自动加载的 AI Rules"),
+        ];
+        let mut items = Vec::new();
+        for (label, insert, desc) in builtins {
+            let name = label.trim_start_matches('/');
+            if q_lower.is_empty() || name.contains(&q_lower) {
+                items.push(CompletionItem {
+                    label: (*label).to_string(),
+                    insert_text: (*insert).to_string(),
+                    replace_range: replace_range.clone(),
+                    kind: CompletionKind::SlashCommand,
+                    detail: Some((*desc).to_string()),
+                    attachment: None,
+                });
+            }
+        }
+        if let Some(ws_id) = self.pane_info(pane_id).map(|p| p.workspace_id)
+            && let Some(dir) = self.resolve_pane_effective_cwd(ws_id, Some(pane_id))
+        {
+            for wf in crate::project_rules::load_project_workflows(&dir) {
+                if q_lower.is_empty() || wf.name.to_ascii_lowercase().contains(&q_lower) {
+                    items.push(CompletionItem {
+                        label: format!("/{}", wf.name),
+                        insert_text: format!("/{} ", wf.name),
+                        replace_range: replace_range.clone(),
+                        kind: CompletionKind::SlashCommand,
+                        detail: Some(format!("工作流 · {}", wf.description)),
+                        attachment: None,
+                    });
+                }
+            }
+        }
+        items
+    }
+
+    fn submit_warp_input_text(&mut self, pane_id: PaneId, cmd: &str, cx: &mut Context<Self>) {
+        let shell_id = self
+            .pane_info(pane_id)
+            .map(|p| p.shell.id.clone())
+            .unwrap_or_else(|| "pwsh".to_string());
+        let bracketed_paste = self
+            .screens
+            .get(&pane_id)
+            .is_some_and(|s| s.bracketed_paste);
+        let bytes = format_submission_for_shell_with_options(cmd, &shell_id, bracketed_paste);
+        if !bytes.is_empty() {
+            self.selection = None;
+            self.context_menu = None;
+            self.send_terminal_input_bytes(pane_id, bytes);
+        }
+        if let Some(entry) = self.pane_blocks.get_mut(&pane_id) {
+            entry.clear_selection();
+            entry.pinned_to_bottom = true;
+            entry.scroll_handle.scroll_to_bottom();
+        }
+        self.reset_cursor_blink();
+        cx.notify();
     }
 
     pub(crate) fn send_terminal_input_bytes(&mut self, primary_pane: PaneId, data: Vec<u8>) {
@@ -184,6 +523,14 @@ impl WmuxApp {
         if self.search.open && self.search.input_focused {
             if self.search.commit_text(&text) {
                 self.dispatch_pane_search();
+            }
+            self.reset_cursor_blink();
+            cx.notify();
+            return;
+        }
+        if self.is_warp_input_active(pane_id) {
+            if let Some(entry) = self.pane_blocks.get_mut(&pane_id) {
+                entry.warp_input.paste(&text);
             }
             self.reset_cursor_blink();
             cx.notify();
@@ -400,64 +747,6 @@ impl WmuxApp {
             return;
         }
 
-        if self.editor.is_some() {
-            if event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
-                if event.keystroke.key.eq_ignore_ascii_case("c") {
-                    if let Some(ed) = &mut self.editor
-                        && let Some(text) = ed.copy_selection()
-                    {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        cx.notify();
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                if event.keystroke.key.eq_ignore_ascii_case("x") {
-                    if let Some(ed) = &mut self.editor
-                        && let Some(text) = ed.cut_selection()
-                    {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        self.reset_cursor_blink();
-                        cx.notify();
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                if event.keystroke.key.eq_ignore_ascii_case("v") {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
-                        && let Some(ed) = &mut self.editor
-                    {
-                        ed.commit_text(&text);
-                        self.reset_cursor_blink();
-                        cx.notify();
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-            }
-            let outcome = self.editor.as_mut().map(|ed| {
-                ed.handle_key(
-                    &event.keystroke.key,
-                    event.keystroke.modifiers.control,
-                    event.keystroke.modifiers.alt,
-                    event.keystroke.modifiers.shift,
-                )
-            });
-            match outcome {
-                Some(EditorKeyOutcome::PassToIme) => {}
-                Some(EditorKeyOutcome::Closed) => {
-                    self.close_editor(window, cx);
-                    cx.stop_propagation();
-                }
-                Some(EditorKeyOutcome::Saved | EditorKeyOutcome::Consumed) | None => {
-                    self.reset_cursor_blink();
-                    cx.notify();
-                    cx.stop_propagation();
-                }
-            }
-            return;
-        }
-
         if self.dialogs.is_open() {
             if event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
                 if event.keystroke.key.eq_ignore_ascii_case("v") {
@@ -628,10 +917,6 @@ impl WmuxApp {
                             self.reject_pending_ai_action(cx);
                             cx.stop_propagation();
                         }
-                        AiSidebarKeyOutcome::ContinueStepLimit => {
-                            self.continue_step_limit_ai_action(cx);
-                            cx.stop_propagation();
-                        }
                         AiSidebarKeyOutcome::StopActiveRun => {
                             self.stop_active_ai_run(cx);
                             cx.stop_propagation();
@@ -645,17 +930,366 @@ impl WmuxApp {
                     return;
                 }
 
-                if let Some((_, _, pane_id)) = self.active_tab_and_pane()
-                    && let Some(bytes) = encode_keystroke_to_pty(&event.keystroke)
-                {
-                    self.selection = None;
-                    self.context_menu = None;
-                    self.reset_cursor_blink();
-                    self.send_terminal_input_bytes(pane_id, bytes);
-                    cx.stop_propagation();
+                if let Some((_, _, pane_id)) = self.active_tab_and_pane() {
+                    if self.handle_block_pane_key(pane_id, &event.keystroke, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if self.is_warp_input_active(pane_id) {
+                        // Keyboard approval shortcuts when bottom WarpInput is empty and this
+                        // pane's inline Agent has a pending approval or active run!
+                        if let Some(ws_id) = self.pane_info(pane_id).map(|p| p.workspace_id)
+                            && self
+                                .pane_blocks
+                                .get(&pane_id)
+                                .is_some_and(|e| e.warp_input.is_empty() && !e.warp_input.completion().open)
+                            && !event.keystroke.modifiers.control
+                            && !event.keystroke.modifiers.alt
+                        {
+                            let target = AgentSessionTarget::Pane { ws_id, pane_id };
+                            let lower_k = event.keystroke.key.to_ascii_lowercase();
+                            let pending_kind = self
+                                .ai
+                                .pane_session(pane_id)
+                                .and_then(|s| s.pending_action.as_ref())
+                                .map(|p| matches!(
+                                    p,
+                                    PendingAgentAction::Approval {
+                                        target: ApprovalTarget::RunCommand { .. },
+                                        ..
+                                    }
+                                ));
+                            if let Some(is_cmd) = pending_kind {
+                                if lower_k == "enter" && !event.keystroke.modifiers.shift {
+                                    self.approve_pending_ai_action_for(target, cx);
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                                if lower_k == "tab" && is_cmd {
+                                    self.fill_pending_command_to_terminal_for(target, window, cx);
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                                if lower_k == "escape" {
+                                    self.reject_pending_ai_action_for(target, cx);
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                            } else if lower_k == "escape"
+                                && self.ai.pane_session(pane_id).is_some_and(|s| s.is_running())
+                            {
+                                self.stop_active_ai_run_for(target, cx);
+                                cx.stop_propagation();
+                                return;
+                            }
+                        }
+
+                        let cwd_path = self
+                            .pane_info(pane_id)
+                            .and_then(|p| self.resolve_pane_effective_cwd(p.workspace_id, Some(pane_id)))
+                            .or_else(|| {
+                                self.pane_info(pane_id)
+                                    .and_then(|p| p.cwd.as_deref())
+                                    .map(std::path::PathBuf::from)
+                            });
+                        let shell_id = self
+                            .pane_info(pane_id)
+                            .map(|p| p.shell.id.clone())
+                            .unwrap_or_else(|| "pwsh".to_string());
+                        let in_cont = self
+                            .screens
+                            .get(&pane_id)
+                            .is_some_and(|s| detect_shell_continuation_prompt(s).is_some());
+                        let pre_kind = self
+                            .pane_blocks
+                            .get(&pane_id)
+                            .map(|e| e.warp_input.resolve_input_kind())
+                            .unwrap_or(ResolvedInputKind::Shell);
+                        let action = self.pane_blocks.get_mut(&pane_id).map(|entry| {
+                            entry.warp_input.in_continuation = in_cont;
+                            entry.warp_input.handle_key(
+                                &event.keystroke.key,
+                                event.keystroke.modifiers.control,
+                                event.keystroke.modifiers.alt,
+                                event.keystroke.modifiers.shift,
+                                cwd_path.as_deref(),
+                                &shell_id,
+                            )
+                        });
+                        if let Some(action) = action {
+                            match action {
+                                WarpInputAction::PassToIme => {
+                                    // Do NOT stop_propagation so GPUI / Win32 IME delivers text via EntityInputHandler.
+                                    return;
+                                }
+                                WarpInputAction::Ignored => {
+                                    // Unbound Ctrl/Alt chord: do not leak raw bytes to hidden idle PTY.
+                                    return;
+                                }
+                                WarpInputAction::Consumed => {
+                                    if matches!(
+                                        event.keystroke.key.to_ascii_lowercase().as_str(),
+                                        "backspace" | "delete"
+                                    ) {
+                                        self.refresh_warp_special_completions(pane_id);
+                                        self.schedule_ghost_command_suggestion(pane_id, false, cx);
+                                    }
+                                    self.reset_cursor_blink();
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                                WarpInputAction::SubmitCommand(cmd) => {
+                                    let attachments = if pre_kind == ResolvedInputKind::Agent {
+                                        self.pane_blocks
+                                            .get_mut(&pane_id)
+                                            .map(|e| e.warp_input.take_attachments())
+                                            .unwrap_or_default()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    self.dispatch_warp_input_submission(
+                                        pane_id,
+                                        &cmd,
+                                        pre_kind,
+                                        attachments,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                                WarpInputAction::CopyToClipboard(text) => {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                    self.reset_cursor_blink();
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                                WarpInputAction::RequestPaste => {
+                                    if let Some(text) =
+                                        cx.read_from_clipboard().and_then(|i| i.text())
+                                        && let Some(entry) = self.pane_blocks.get_mut(&pane_id)
+                                    {
+                                        entry.warp_input.paste(&text);
+                                    }
+                                    self.reset_cursor_blink();
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                                WarpInputAction::ForwardCtrlC => {
+                                    self.send_terminal_input_bytes(pane_id, vec![0x03]);
+                                    self.reset_cursor_blink();
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                                WarpInputAction::SelectPrevBlock => {
+                                    if let Some(entry) = self.pane_blocks.get_mut(&pane_id) {
+                                        entry.select_prev();
+                                    }
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                                WarpInputAction::SelectNextBlock => {
+                                    if let Some(entry) = self.pane_blocks.get_mut(&pane_id) {
+                                        entry.select_next();
+                                    }
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                                WarpInputAction::FocusChanged(_) => {
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(bytes) = encode_keystroke_to_pty(&event.keystroke) {
+                        self.selection = None;
+                        self.context_menu = None;
+                        self.reset_cursor_blink();
+                        self.send_terminal_input_bytes(pane_id, bytes);
+                        cx.stop_propagation();
+                    }
                 }
             }
         }
+    }
+
+    fn handle_block_pane_key(
+        &mut self,
+        pane_id: PaneId,
+        keystroke: &gpui::Keystroke,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.pane_view_mode(pane_id) != wmux_protocol::model::PaneViewMode::Blocks {
+            return false;
+        }
+        if self
+            .screens
+            .get(&pane_id)
+            .is_some_and(|scr| scr.alt_screen)
+        {
+            return false;
+        }
+        let (filter_block, selected_block, running_fullscreen) = {
+            let Some(entry) = self.pane_blocks.get(&pane_id) else {
+                return false;
+            };
+            (
+                entry.filter_open,
+                entry.selected_block,
+                entry.running_fullscreen,
+            )
+        };
+        if running_fullscreen {
+            return false;
+        }
+
+        let key = keystroke.key.as_str();
+        let has_ctrl_or_alt = keystroke.modifiers.control || keystroke.modifiers.alt;
+
+        // 1. Active inline per-block filter typing.
+        if let Some(block_id) = filter_block {
+            if key == "escape" {
+                if let Some(entry) = self.pane_blocks.get_mut(&pane_id) {
+                    entry.filter_open = None;
+                }
+                cx.notify();
+                return true;
+            }
+            if key == "backspace" {
+                if let Some(entry) = self.pane_blocks.get_mut(&pane_id) {
+                    entry.pop_filter_query(block_id);
+                }
+                cx.notify();
+                return true;
+            }
+            if key == "enter" {
+                if let Some(entry) = self.pane_blocks.get_mut(&pane_id) {
+                    entry.filter_open = None;
+                }
+                cx.notify();
+                return true;
+            }
+            if !has_ctrl_or_alt {
+                let text = keystroke.key_char.as_deref().or_else(|| {
+                    if key.chars().count() == 1 {
+                        Some(key)
+                    } else if key == "space" {
+                        Some(" ")
+                    } else {
+                        None
+                    }
+                });
+                if let Some(ch) = text
+                    && !ch.chars().any(char::is_control)
+                {
+                    if let Some(entry) = self.pane_blocks.get_mut(&pane_id) {
+                        entry.push_filter_query(block_id, ch);
+                    }
+                    cx.notify();
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // 2. Selected Block card keyboard shortcuts (when browsing cards via Ctrl+Up/Down or click).
+        if let Some(block_id) = selected_block {
+            if !has_ctrl_or_alt {
+                match key {
+                    "escape" => {
+                        if let Some(entry) = self.pane_blocks.get_mut(&pane_id) {
+                            entry.clear_selection();
+                            entry.pinned_to_bottom = true;
+                            entry.scroll_handle.scroll_to_bottom();
+                        }
+                        cx.notify();
+                        return true;
+                    }
+                    "space" | "enter" => {
+                        if let Some(entry) = self.pane_blocks.get_mut(&pane_id) {
+                            entry.toggle_collapsed(block_id);
+                        }
+                        cx.notify();
+                        return true;
+                    }
+                    "c" => {
+                        let copied = self.pane_blocks.get(&pane_id).and_then(|e| {
+                            e.find_block(block_id)
+                                .map(|b| b.plain_output())
+                                .or_else(|| {
+                                    e.active_block
+                                        .as_ref()
+                                        .filter(|a| a.id == block_id)
+                                        .map(|a| a.command.clone())
+                                })
+                        });
+                        if let Some(txt) = copied {
+                            cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                            self.show_toast("已复制选中块内容", cx);
+                        }
+                        return true;
+                    }
+                    "r" => {
+                        self.rerun_block_command(pane_id, Some(block_id), cx);
+                        return true;
+                    }
+                    "i" => {
+                        let blk = self
+                            .pane_blocks
+                            .get(&pane_id)
+                            .and_then(|e| e.find_block(block_id).cloned());
+                        if let Some(b) = blk {
+                            self.ask_ai_about_block(pane_id, &b, cx);
+                        }
+                        return true;
+                    }
+                    "f" | "/" => {
+                        if let Some(entry) = self.pane_blocks.get_mut(&pane_id)
+                            && entry.find_block(block_id).is_some()
+                        {
+                            entry.toggle_filter_open(block_id);
+                            cx.notify();
+                            return true;
+                        }
+                    }
+                    "e" => {
+                        if let Some(entry) = self.pane_blocks.get_mut(&pane_id)
+                            && entry.find_block(block_id).is_some()
+                        {
+                            entry.toggle_errors_only(block_id);
+                            cx.notify();
+                            return true;
+                        }
+                    }
+                    "delete" | "backspace" => {
+                        let is_completed = self
+                            .pane_blocks
+                            .get(&pane_id)
+                            .is_some_and(|e| e.find_block(block_id).is_some());
+                        if is_completed {
+                            self.delete_pane_block(pane_id, block_id, cx);
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Any other input immediately returns focus to the native PTY prompt without swallowing keys.
+            if let Some(entry) = self.pane_blocks.get_mut(&pane_id) {
+                entry.clear_selection();
+                entry.pinned_to_bottom = true;
+                entry.scroll_handle.scroll_to_bottom();
+            }
+        }
+
+        false
     }
 
 }
@@ -672,14 +1306,17 @@ impl WmuxApp {
             self.palette.ime_preedit.as_deref()
         } else if let Some(modal) = &self.ai.settings_modal {
             modal.ime_preedit.as_deref()
-        } else if let Some(ed) = &self.editor {
-            ed.ime_preedit()
         } else if self.dialogs.is_open() {
             self.dialogs.ime_preedit()
         } else if self.search.open && self.search.input_focused {
             self.search.ime_preedit.as_deref()
         } else if self.ai.sidebar_open && self.ai.input_focused {
             self.ai.ime_preedit.as_deref()
+        } else if let Some((_, _, pane_id)) = self.active_tab_and_pane()
+            && self.is_warp_input_ime_target(pane_id)
+            && let Some(entry) = self.pane_blocks.get(&pane_id)
+        {
+            entry.warp_input.ime_preedit()
         } else {
             self.ime_preedit.as_deref()
         }
@@ -749,8 +1386,6 @@ impl EntityInputHandler for WmuxApp {
             self.palette.ime_preedit = None;
         } else if let Some(modal) = &mut self.ai.settings_modal {
             modal.ime_preedit = None;
-        } else if let Some(ed) = &mut self.editor {
-            ed.set_ime_preedit(None);
         } else if self.dialogs.is_open() {
             self.dialogs.set_ime_preedit(None);
         } else if self.search.open && self.search.input_focused {
@@ -758,6 +1393,12 @@ impl EntityInputHandler for WmuxApp {
         } else if self.ai.sidebar_open && self.ai.input_focused {
             self.ai.ime_preedit = None;
         } else {
+            if let Some((_, _, pane_id)) = self.active_tab_and_pane()
+                && self.is_warp_input_ime_target(pane_id)
+                && let Some(entry) = self.pane_blocks.get_mut(&pane_id)
+            {
+                entry.warp_input.set_ime_preedit(None);
+            }
             self.ime_preedit = None;
         }
         cx.notify();
@@ -781,12 +1422,6 @@ impl EntityInputHandler for WmuxApp {
         }
         if let Some(modal) = &mut self.ai.settings_modal {
             modal.commit_text(text);
-            self.reset_cursor_blink();
-            cx.notify();
-            return;
-        }
-        if let Some(ed) = &mut self.editor {
-            ed.commit_text(text);
             self.reset_cursor_blink();
             cx.notify();
             return;
@@ -815,12 +1450,41 @@ impl EntityInputHandler for WmuxApp {
             cx.notify();
             return;
         }
-        if !text.is_empty()
-            && let Some((_, _, pane_id)) = self.active_tab_and_pane()
-        {
-            self.selection = None;
-            self.reset_cursor_blink();
-            self.send_terminal_input_bytes(pane_id, text.as_bytes().to_vec());
+        if let Some((_, _, pane_id)) = self.active_tab_and_pane() {
+            if self.pane_view_mode(pane_id) == wmux_protocol::model::PaneViewMode::Blocks
+                && let Some(entry) = self.pane_blocks.get_mut(&pane_id)
+            {
+                if let Some(block_id) = entry.filter_open {
+                    if !text.is_empty() {
+                        entry.push_filter_query(block_id, text);
+                    }
+                    cx.notify();
+                    return;
+                }
+                if entry.selected_block.is_some() && !text.is_empty() {
+                    entry.clear_selection();
+                    entry.pinned_to_bottom = true;
+                    entry.scroll_handle.scroll_to_bottom();
+                }
+            }
+            if self.is_warp_input_active(pane_id) {
+                if let Some(entry) = self.pane_blocks.get_mut(&pane_id) {
+                    entry.warp_input.commit_text(text);
+                }
+                if !text.is_empty() {
+                    self.refresh_warp_special_completions(pane_id);
+                    self.schedule_ghost_command_suggestion(pane_id, false, cx);
+                    self.selection = None;
+                    self.reset_cursor_blink();
+                }
+                cx.notify();
+                return;
+            }
+            if !text.is_empty() {
+                self.selection = None;
+                self.reset_cursor_blink();
+                self.send_terminal_input_bytes(pane_id, text.as_bytes().to_vec());
+            }
         }
         cx.notify();
     }
@@ -850,12 +1514,6 @@ impl EntityInputHandler for WmuxApp {
             cx.notify();
             return;
         }
-        if let Some(ed) = &mut self.editor {
-            ed.set_ime_preedit(next_preedit);
-            self.reset_cursor_blink();
-            cx.notify();
-            return;
-        }
         if self.dialogs.is_open() {
             self.dialogs.set_ime_preedit(next_preedit);
             cx.notify();
@@ -878,6 +1536,16 @@ impl EntityInputHandler for WmuxApp {
             cx.notify();
             return;
         }
+        if let Some((_, _, pane_id)) = self.active_tab_and_pane()
+            && self.is_warp_input_ime_target(pane_id)
+            && let Some(entry) = self.pane_blocks.get_mut(&pane_id)
+        {
+            entry.warp_input.set_ime_preedit(next_preedit);
+            self.ime_preedit = None;
+            self.reset_cursor_blink();
+            cx.notify();
+            return;
+        }
         self.reset_cursor_blink();
         self.ime_preedit = next_preedit;
         cx.notify();
@@ -891,20 +1559,44 @@ impl EntityInputHandler for WmuxApp {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let (_, _, pane_id) = self.active_tab_and_pane()?;
+        if self.is_warp_input_ime_target(pane_id)
+            && let Some(caret_rect) = self
+                .pane_blocks
+                .get(&pane_id)
+                .and_then(|e| e.warp_input.caret_bounds())
+        {
+            return Some(caret_rect);
+        }
         let metrics = self.metrics.borrow().get(&pane_id).copied()?;
-        let cursor = self
-            .screens
-            .get(&pane_id)
+        let screen_opt = self.screens.get(&pane_id);
+        let cursor = screen_opt
             .map(|s| s.cursor)
             .unwrap_or(wmux_protocol::model::CursorSnapshot {
                 col: 0,
                 row: 0,
                 visible: true,
             });
+        let slice_start = if self.pane_view_mode(pane_id) == wmux_protocol::model::PaneViewMode::Blocks
+            && !screen_opt.is_some_and(|s| s.alt_screen)
+            && !self
+                .pane_blocks
+                .get(&pane_id)
+                .is_some_and(|b| b.running_fullscreen)
+        {
+            let is_running = self
+                .pane_blocks
+                .get(&pane_id)
+                .is_some_and(|b| b.active_block.is_some());
+            crate::ui::block_view::compute_live_slice(screen_opt.map(|s| s.as_ref()), is_running).0
+                as u16
+        } else {
+            0
+        };
+        let vis_row = cursor.row.saturating_sub(slice_start);
         Some(Bounds::new(
             Point::new(
                 metrics.origin.x + metrics.cell_width * cursor.col as f32,
-                metrics.origin.y + metrics.line_height * cursor.row as f32,
+                metrics.origin.y + metrics.line_height * vis_row as f32,
             ),
             gpui::Size::new(metrics.cell_width, metrics.line_height)
                 .min(&element_bounds.size),

@@ -122,6 +122,9 @@ pub enum AppAction {
     CommandPalette,
     ToggleBroadcastInput,
     ToggleMissionControl,
+    TogglePaneViewMode,
+    SelectPrevBlock,
+    SelectNextBlock,
     FocusDirection(Direction),
     SelectWorkspace(usize),
     Copy,
@@ -185,6 +188,87 @@ fn default_mcp_enabled() -> bool {
     true
 }
 
+/// High-level operating mode of the built-in Workspace Agent.
+///
+/// - `Diagnose` (default): read-only Q&A & error diagnosis. Host physically withholds execution/write
+///   tools from the LLM API and caps tool steps at 2 so simple errors answer immediately in 0 steps.
+/// - `Execute`: explicit action mode enabling controlled command execution & file edits, capped at 6
+///   steps per turn with Host-enforced reject-stops-loop safety.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiAgentMode {
+    #[default]
+    #[serde(alias = "ask", alias = "qa", alias = "readonly", alias = "chat")]
+    Diagnose,
+    #[serde(alias = "planning", alias = "architect")]
+    Plan,
+    #[serde(alias = "act", alias = "agent", alias = "run", alias = "work")]
+    Execute,
+}
+
+impl AiAgentMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Diagnose => "诊断 / 问答",
+            Self::Plan => "规划 / 方案",
+            Self::Execute => "动手执行",
+        }
+    }
+
+    pub fn as_toml_str(self) -> &'static str {
+        match self {
+            Self::Diagnose => "diagnose",
+            Self::Plan => "plan",
+            Self::Execute => "execute",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiModelRole {
+    Fast,
+    Plan,
+    Execute,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiPermissionMode {
+    #[serde(alias = "ask", alias = "strict")]
+    Manual,
+    #[default]
+    #[serde(alias = "safe", alias = "readonly")]
+    AutoSafe,
+    #[serde(alias = "yolo", alias = "all", alias = "auto_all", alias = "turbo")]
+    FullAuto,
+}
+
+impl AiPermissionMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "全手动",
+            Self::AutoSafe => "自动只读",
+            Self::FullAuto => "全自动",
+        }
+    }
+
+    pub fn as_toml_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::AutoSafe => "auto_safe",
+            Self::FullAuto => "full_auto",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Manual => Self::AutoSafe,
+            Self::AutoSafe => Self::FullAuto,
+            Self::FullAuto => Self::Manual,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiConfig {
@@ -194,12 +278,30 @@ pub struct AiConfig {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    #[serde(default)]
+    pub agent_mode: AiAgentMode,
     #[serde(default = "default_auto_approve_safe")]
     pub auto_approve_safe: bool,
+    #[serde(default)]
+    pub permission_mode: Option<AiPermissionMode>,
     #[serde(default = "default_ai_sidebar_width")]
     pub sidebar_width: u16,
     #[serde(default)]
     pub active_profile: Option<String>,
+    /// Optional tiered model profile names by role (fall back to `active_profile` / default `[ai]`).
+    #[serde(default)]
+    pub fast_profile: Option<String>,
+    #[serde(default)]
+    pub plan_profile: Option<String>,
+    #[serde(default)]
+    pub execute_profile: Option<String>,
+    /// Configurable step ceiling for `Execute` mode (defaults to `MAX_EXECUTE_AGENT_STEPS` when None,
+    /// or `24` when explicitly raised via config).
+    #[serde(default)]
+    pub max_execute_steps: Option<usize>,
+    /// Enable Active AI inline ghost-text command suggestions in `WarpInput`.
+    #[serde(default = "default_ghost_suggestions")]
+    pub ghost_suggestions: bool,
     #[serde(default)]
     pub profiles: Vec<AiModelProfile>,
     #[serde(default)]
@@ -214,6 +316,10 @@ fn default_ai_sidebar_width() -> u16 {
     380
 }
 
+fn default_ghost_suggestions() -> bool {
+    true
+}
+
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
@@ -222,9 +328,16 @@ impl Default for AiConfig {
             base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1".to_string(),
             api_key: String::new(),
             model: "qwen-plus".to_string(),
+            agent_mode: AiAgentMode::Diagnose,
             auto_approve_safe: true,
+            permission_mode: None,
             sidebar_width: 380,
             active_profile: None,
+            fast_profile: None,
+            plan_profile: None,
+            execute_profile: None,
+            max_execute_steps: None,
+            ghost_suggestions: true,
             profiles: Vec::new(),
             mcp_servers: Vec::new(),
         }
@@ -232,25 +345,69 @@ impl Default for AiConfig {
 }
 
 impl AiConfig {
+    /// Resolves the active permission tier, honoring explicit `permission_mode` while staying
+    /// backward-compatible with legacy `auto_approve_safe`-only configs.
+    pub fn effective_permission_mode(&self) -> AiPermissionMode {
+        if let Some(mode) = self.permission_mode {
+            mode
+        } else if self.auto_approve_safe {
+            AiPermissionMode::AutoSafe
+        } else {
+            AiPermissionMode::Manual
+        }
+    }
+
+    pub fn is_full_auto(&self) -> bool {
+        self.effective_permission_mode() == AiPermissionMode::FullAuto
+    }
+
+    pub fn set_permission_mode(&mut self, mode: AiPermissionMode) {
+        self.permission_mode = Some(mode);
+        self.auto_approve_safe = mode != AiPermissionMode::Manual;
+    }
+
     /// Returns the active runtime AI configuration, resolving `active_profile` if configured.
     /// Never inherits top-level `[ai].api_key` into a named profile so cross-provider keys cannot
     /// leak and protocol-specific environment variables (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`)
     /// are honored cleanly when a profile leaves `api_key = ""`.
     pub fn effective_config(&self) -> AiConfig {
-        if let Some(active_name) = self.active_profile.as_deref()
-            && let Some(prof) = self
-                .profiles
-                .iter()
-                .find(|p| p.name.eq_ignore_ascii_case(active_name.trim()))
-        {
-            let mut eff = self.clone();
-            eff.protocol = prof.protocol;
-            eff.base_url = prof.base_url.clone();
-            eff.model = prof.model.clone();
-            eff.api_key = prof.api_key.clone();
-            return eff;
+        self.resolve_named_profile(self.active_profile.as_deref())
+            .unwrap_or_else(|| self.clone())
+    }
+
+    /// Resolves the runtime AI config for a specific model role (`Fast` / `Plan` / `Execute`),
+    /// falling back gracefully to `effective_config()` when no dedicated profile is bound.
+    pub fn effective_config_for_role(&self, role: AiModelRole) -> AiConfig {
+        let preferred = match role {
+            AiModelRole::Fast => self.fast_profile.as_deref(),
+            AiModelRole::Plan => self.plan_profile.as_deref(),
+            AiModelRole::Execute => self.execute_profile.as_deref(),
+        };
+        self.resolve_named_profile(preferred)
+            .unwrap_or_else(|| self.effective_config())
+    }
+
+    fn resolve_named_profile(&self, profile_name: Option<&str>) -> Option<AiConfig> {
+        let name = profile_name?.trim();
+        if name.is_empty() {
+            return None;
         }
-        self.clone()
+        let prof = self
+            .profiles
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name))?;
+        let mut eff = self.clone();
+        eff.protocol = prof.protocol;
+        eff.base_url = prof.base_url.clone();
+        eff.model = prof.model.clone();
+        eff.api_key = prof.api_key.clone();
+        Some(eff)
+    }
+
+    pub fn effective_max_execute_steps(&self) -> usize {
+        self.max_execute_steps
+            .unwrap_or(crate::ai::MAX_EXECUTE_AGENT_STEPS)
+            .clamp(2, 48)
     }
 
     /// Collects all non-empty configured API keys across top-level `[ai]` and `[[ai.profiles]]`
@@ -404,6 +561,72 @@ pub struct AppConfig {
     pub keybindings: HashMap<String, String>,
     pub profiles: Vec<ShellProfile>,
     pub ai: AiConfig,
+    #[serde(default)]
+    pub blocks: BlocksConfig,
+}
+
+pub const DEFAULT_BLOCKS_AUTO_COLLAPSE_LINES: usize = 200;
+pub const MIN_BLOCKS_AUTO_COLLAPSE_LINES: usize = 32;
+pub const MAX_BLOCKS_AUTO_COLLAPSE_LINES: usize = 50_000;
+
+pub const DEFAULT_MAX_BLOCKS_PER_PANE: usize = 200;
+pub const MIN_MAX_BLOCKS_PER_PANE: usize = 1;
+pub const MAX_MAX_BLOCKS_PER_PANE: usize = 5_000;
+
+pub const DEFAULT_MAX_LINES_PER_PANE: usize = 10_000;
+pub const MIN_MAX_LINES_PER_PANE: usize = 100;
+pub const MAX_MAX_LINES_PER_PANE: usize = 500_000;
+
+pub const DEFAULT_PROCESS_PROBE_DELAY_MS: u64 = 2_000;
+pub const MIN_PROCESS_PROBE_DELAY_MS: u64 = 250;
+pub const MAX_PROCESS_PROBE_DELAY_MS: u64 = 60_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BlocksConfig {
+    pub enabled_by_default: bool,
+    pub auto_collapse_lines: usize,
+    pub max_blocks_per_pane: usize,
+    pub max_lines_per_pane: usize,
+    pub process_probe_delay_ms: u64,
+}
+
+impl Default for BlocksConfig {
+    fn default() -> Self {
+        Self {
+            enabled_by_default: true,
+            auto_collapse_lines: DEFAULT_BLOCKS_AUTO_COLLAPSE_LINES,
+            max_blocks_per_pane: DEFAULT_MAX_BLOCKS_PER_PANE,
+            max_lines_per_pane: DEFAULT_MAX_LINES_PER_PANE,
+            process_probe_delay_ms: DEFAULT_PROCESS_PROBE_DELAY_MS,
+        }
+    }
+}
+
+impl BlocksConfig {
+    /// Clamps numeric settings into safe runtime bounds so malformed or extreme
+    /// user values cannot disable retention or cause unbounded memory usage.
+    pub fn clamp_bounds(&mut self) {
+        self.auto_collapse_lines = self.auto_collapse_lines.clamp(
+            MIN_BLOCKS_AUTO_COLLAPSE_LINES,
+            MAX_BLOCKS_AUTO_COLLAPSE_LINES,
+        );
+        self.max_blocks_per_pane = self
+            .max_blocks_per_pane
+            .clamp(MIN_MAX_BLOCKS_PER_PANE, MAX_MAX_BLOCKS_PER_PANE);
+        self.max_lines_per_pane = self
+            .max_lines_per_pane
+            .clamp(MIN_MAX_LINES_PER_PANE, MAX_MAX_LINES_PER_PANE);
+        self.process_probe_delay_ms = self
+            .process_probe_delay_ms
+            .clamp(MIN_PROCESS_PROBE_DELAY_MS, MAX_PROCESS_PROBE_DELAY_MS);
+    }
+
+    pub fn clamped(&self) -> Self {
+        let mut copy = self.clone();
+        copy.clamp_bounds();
+        copy
+    }
 }
 
 fn default_theme_name() -> String {
@@ -430,6 +653,7 @@ impl Default for AppConfig {
             keybindings: HashMap::new(),
             profiles: Vec::new(),
             ai: AiConfig::default(),
+            blocks: BlocksConfig::default(),
         }
     }
 }
@@ -443,7 +667,9 @@ impl AppConfig {
     }
 
     pub fn from_toml(src: &str) -> Result<Self> {
-        Ok(toml::from_str(src)?)
+        let mut cfg: Self = toml::from_str(src)?;
+        cfg.blocks.clamp_bounds();
+        Ok(cfg)
     }
 
     pub fn load_or_create_default() -> Self {
@@ -599,13 +825,35 @@ impl AppConfig {
         kept_lines.push(format!("base_url = {}", toml_str(ai.base_url.trim())));
         kept_lines.push(format!("model = {}", toml_str(ai.model.trim())));
         kept_lines.push(format!("api_key = {}", toml_str(ai.api_key.trim())));
+        kept_lines.push(format!(
+            "agent_mode = {}",
+            toml_str(ai.agent_mode.as_toml_str())
+        ));
         kept_lines.push(format!("auto_approve_safe = {}", ai.auto_approve_safe));
+        if let Some(mode) = ai.permission_mode {
+            kept_lines.push(format!("permission_mode = {}", toml_str(mode.as_toml_str())));
+        }
         kept_lines.push(format!(
             "sidebar_width = {}",
             ai.sidebar_width.clamp(280, 640)
         ));
         if let Some(active) = ai.active_profile.as_deref().filter(|s| !s.trim().is_empty()) {
             kept_lines.push(format!("active_profile = {}", toml_str(active.trim())));
+        }
+        if let Some(fast) = ai.fast_profile.as_deref().filter(|s| !s.trim().is_empty()) {
+            kept_lines.push(format!("fast_profile = {}", toml_str(fast.trim())));
+        }
+        if let Some(plan) = ai.plan_profile.as_deref().filter(|s| !s.trim().is_empty()) {
+            kept_lines.push(format!("plan_profile = {}", toml_str(plan.trim())));
+        }
+        if let Some(exec) = ai.execute_profile.as_deref().filter(|s| !s.trim().is_empty()) {
+            kept_lines.push(format!("execute_profile = {}", toml_str(exec.trim())));
+        }
+        if let Some(steps) = ai.max_execute_steps {
+            kept_lines.push(format!("max_execute_steps = {}", steps.clamp(2, 48)));
+        }
+        if !ai.ghost_suggestions {
+            kept_lines.push("ghost_suggestions = false".to_string());
         }
 
         for prof in &ai.profiles {
@@ -696,8 +944,18 @@ check_for_updates = true
 # toggle_sidebar = "ctrl+shift+b"
 # toggle_help = "ctrl+shift+h"
 # toggle_ai_agent = "ctrl+shift+i"
+# toggle_block_mode = "ctrl+shift+k"
+# select_prev_block = "ctrl+up"
+# select_next_block = "ctrl+down"
 # copy = "ctrl+shift+c"
 # paste = "ctrl+shift+v"
+
+[blocks]
+enabled_by_default = true
+auto_collapse_lines = 200
+max_blocks_per_pane = 200
+max_lines_per_pane = 10000
+process_probe_delay_ms = 2000
 
 [ai]
 enabled = true
@@ -707,6 +965,8 @@ base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 model = "qwen-plus"
 # Supports env WMUX_AI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY / DASHSCOPE_API_KEY / DEEPSEEK_API_KEY / OPENAI_API_KEY:
 api_key = ""
+# Permission mode: "manual" (ask every tool), "auto_safe" (auto read-only), or "full_auto" (auto all tools)
+# permission_mode = "auto_safe"
 auto_approve_safe = true
 sidebar_width = 380
 
@@ -735,7 +995,7 @@ pub struct KeymapRouter {
 impl KeymapRouter {
     pub fn new(config: &AppConfig) -> Self {
         let mut direct = HashMap::new();
-        let defaults: [(&str, &str, AppAction); 22] = [
+        let defaults: [(&str, &str, AppAction); 25] = [
             ("split_right", "ctrl+shift+d", AppAction::SplitRight),
             ("split_down", "ctrl+shift+e", AppAction::SplitDown),
             ("new_tab", "ctrl+shift+t", AppAction::NewTab),
@@ -752,6 +1012,9 @@ impl KeymapRouter {
             ("command_palette", "ctrl+shift+p", AppAction::CommandPalette),
             ("toggle_broadcast", "ctrl+alt+b", AppAction::ToggleBroadcastInput),
             ("toggle_mission_control", "ctrl+shift+m", AppAction::ToggleMissionControl),
+            ("toggle_block_mode", "ctrl+shift+k", AppAction::TogglePaneViewMode),
+            ("select_prev_block", "ctrl+up", AppAction::SelectPrevBlock),
+            ("select_next_block", "ctrl+down", AppAction::SelectNextBlock),
             ("copy", "ctrl+shift+c", AppAction::Copy),
             ("paste", "ctrl+shift+v", AppAction::Paste),
             ("focus_left", "alt+left", AppAction::FocusDirection(Direction::Left)),
@@ -829,5 +1092,73 @@ impl KeymapRouter {
         }
 
         KeyOutcome::PassThrough
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_config_defaults_and_template_parse_cleanly() {
+        let defaults = BlocksConfig::default();
+        assert!(defaults.enabled_by_default);
+        assert_eq!(defaults.auto_collapse_lines, 200);
+        assert_eq!(defaults.max_blocks_per_pane, 200);
+        assert_eq!(defaults.max_lines_per_pane, 10_000);
+        assert_eq!(defaults.process_probe_delay_ms, 2_000);
+
+        let from_template = AppConfig::from_toml(DEFAULT_CONFIG_TEMPLATE).unwrap();
+        assert_eq!(from_template.blocks, defaults);
+    }
+
+    #[test]
+    fn blocks_config_partial_toml_uses_defaults_for_missing_fields() {
+        let cfg = AppConfig::from_toml(
+            r#"
+            [blocks]
+            enabled_by_default = false
+            max_lines_per_pane = 25000
+            "#,
+        )
+        .unwrap();
+        assert!(!cfg.blocks.enabled_by_default);
+        assert_eq!(cfg.blocks.auto_collapse_lines, 200);
+        assert_eq!(cfg.blocks.max_blocks_per_pane, 200);
+        assert_eq!(cfg.blocks.max_lines_per_pane, 25_000);
+        assert_eq!(cfg.blocks.process_probe_delay_ms, 2_000);
+    }
+
+    #[test]
+    fn blocks_config_clamps_out_of_bounds_values() {
+        let low = AppConfig::from_toml(
+            r#"
+            [blocks]
+            auto_collapse_lines = 0
+            max_blocks_per_pane = 0
+            max_lines_per_pane = 5
+            process_probe_delay_ms = 10
+            "#,
+        )
+        .unwrap();
+        assert_eq!(low.blocks.auto_collapse_lines, MIN_BLOCKS_AUTO_COLLAPSE_LINES);
+        assert_eq!(low.blocks.max_blocks_per_pane, MIN_MAX_BLOCKS_PER_PANE);
+        assert_eq!(low.blocks.max_lines_per_pane, MIN_MAX_LINES_PER_PANE);
+        assert_eq!(low.blocks.process_probe_delay_ms, MIN_PROCESS_PROBE_DELAY_MS);
+
+        let high = AppConfig::from_toml(
+            r#"
+            [blocks]
+            auto_collapse_lines = 999999
+            max_blocks_per_pane = 999999
+            max_lines_per_pane = 99999999
+            process_probe_delay_ms = 9999999
+            "#,
+        )
+        .unwrap();
+        assert_eq!(high.blocks.auto_collapse_lines, MAX_BLOCKS_AUTO_COLLAPSE_LINES);
+        assert_eq!(high.blocks.max_blocks_per_pane, MAX_MAX_BLOCKS_PER_PANE);
+        assert_eq!(high.blocks.max_lines_per_pane, MAX_MAX_LINES_PER_PANE);
+        assert_eq!(high.blocks.process_probe_delay_ms, MAX_PROCESS_PROBE_DELAY_MS);
     }
 }

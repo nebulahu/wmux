@@ -56,6 +56,8 @@ fn make_screen(pane_id: PaneId, lines: &[&str]) -> Arc<TerminalScreen> {
             visible: true,
         },
         bracketed_paste: false,
+        alt_screen: false,
+        active_start_row: None,
         title: String::new(),
         rows_data,
     })
@@ -163,6 +165,7 @@ fn mission_control_aggregates_across_top_tabs_prioritizes_and_handles_keyboard()
                 unread: false,
                 cols: 80,
                 rows: 24,
+                active_block: None,
             },
             PaneInfo {
                 id: p_err,
@@ -177,6 +180,7 @@ fn mission_control_aggregates_across_top_tabs_prioritizes_and_handles_keyboard()
                 unread: false,
                 cols: 80,
                 rows: 24,
+                active_block: None,
             },
             PaneInfo {
                 id: p_wait,
@@ -191,6 +195,7 @@ fn mission_control_aggregates_across_top_tabs_prioritizes_and_handles_keyboard()
                 unread: true,
                 cols: 80,
                 rows: 24,
+                active_block: None,
             },
             PaneInfo {
                 id: p_done_unread,
@@ -205,6 +210,7 @@ fn mission_control_aggregates_across_top_tabs_prioritizes_and_handles_keyboard()
                 unread: true,
                 cols: 80,
                 rows: 24,
+                active_block: None,
             },
         ],
     };
@@ -225,6 +231,7 @@ fn mission_control_aggregates_across_top_tabs_prioritizes_and_handles_keyboard()
                 command: "cargo test".to_string(),
                 wait_mode: CommandWaitMode::Completion,
                 risk: wmux_app::ai::RiskLevel::Caution,
+                snapshot: None,
             },
             queue: ToolExecutionQueue {
                 run_id: 1,
@@ -303,6 +310,7 @@ fn mission_control_aggregates_across_top_tabs_prioritizes_and_handles_keyboard()
         unread: false,
         cols: 80,
         rows: 24,
+        active_block: None,
     });
     assert_eq!(
         count_attention_panes(&multi_state, &ai_sessions),

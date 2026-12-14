@@ -1,9 +1,11 @@
 //! Background session daemon library embedded directly into the single `wmux.exe` binary
 //! (ConPTY hosting, terminal state machine, Named Pipe IPC, notifications).
 
+pub mod blocks;
 pub mod git;
 pub mod notify;
 pub mod pipe_server;
+pub mod process_probe;
 pub mod pty;
 pub mod shells;
 pub mod state;
@@ -14,8 +16,8 @@ use notify::{ActivationCallback, WindowsToastNotifier};
 use pipe_server::spawn_pipe_server;
 use pty::ConPtyBackend;
 use shells::detect_shells;
-use state::{DaemonConfig, DaemonService};
-use std::path::PathBuf;
+use state::{DaemonBlockSettings, DaemonConfig, DaemonService};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use wmux_protocol::ipc::default_pipe_name;
 
@@ -23,6 +25,57 @@ fn app_data_dir() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("wmux")
+}
+
+/// Parses `[blocks]` runtime retention & process-probe limits from `config.toml`
+/// without pulling a TOML parser crate into `wmux-daemon`, clamping values into safe bounds.
+pub fn load_daemon_block_settings(config_path: &Path) -> DaemonBlockSettings {
+    let Ok(raw) = std::fs::read_to_string(config_path) else {
+        return DaemonBlockSettings::default();
+    };
+    parse_daemon_block_settings_toml(&raw)
+}
+
+fn parse_daemon_block_settings_toml(raw: &str) -> DaemonBlockSettings {
+    let mut settings = DaemonBlockSettings::default();
+    let mut in_blocks_section = false;
+    for line in raw.lines() {
+        let no_comment = line.split('#').next().unwrap_or("").trim();
+        if no_comment.is_empty() {
+            continue;
+        }
+        if no_comment.starts_with('[') {
+            in_blocks_section = no_comment.eq_ignore_ascii_case("[blocks]");
+            continue;
+        }
+        if !in_blocks_section {
+            continue;
+        }
+        let Some((key, val)) = no_comment.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim().replace('_', "");
+        match key {
+            "max_blocks_per_pane" => {
+                if let Ok(v) = val.parse::<usize>() {
+                    settings.max_blocks_per_pane = v.clamp(1, 5_000);
+                }
+            }
+            "max_lines_per_pane" => {
+                if let Ok(v) = val.parse::<usize>() {
+                    settings.max_lines_per_pane = v.clamp(100, 500_000);
+                }
+            }
+            "process_probe_delay_ms" => {
+                if let Ok(v) = val.parse::<u64>() {
+                    settings.process_probe_delay_ms = v.clamp(250, 60_000);
+                }
+            }
+            _ => {}
+        }
+    }
+    settings
 }
 
 fn current_wmux_exe() -> Option<PathBuf> {
@@ -71,12 +124,14 @@ pub async fn run_daemon() -> Result<()> {
         Some(on_activate),
     ));
     let pty_backend = Arc::new(ConPtyBackend::new());
-    let service = DaemonService::new(
+    let block_settings = load_daemon_block_settings(&data_dir.join("config.toml"));
+    let service = DaemonService::new_with_block_settings(
         DaemonConfig {
             pipe_name: pipe_name.clone(),
             snapshot_path,
             shells,
         },
+        block_settings,
         pty_backend,
         notifier,
     );
@@ -99,4 +154,45 @@ pub async fn run_daemon() -> Result<()> {
     let _ = service.save_snapshot().await;
     service.terminate_all_ptys().await;
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_clamps_blocks_section_from_config_toml() {
+        let parsed = parse_daemon_block_settings_toml(
+            r#"
+            font_size = 14.0
+
+            [ai]
+            max_blocks_per_pane = 999
+
+            [blocks]
+            enabled_by_default = true
+            max_blocks_per_pane = 350 # inline comment
+            max_lines_per_pane = 25_000
+            process_probe_delay_ms = 3500
+
+            [keybindings]
+            max_lines_per_pane = 500
+            "#,
+        );
+        assert_eq!(parsed.max_blocks_per_pane, 350);
+        assert_eq!(parsed.max_lines_per_pane, 25_000);
+        assert_eq!(parsed.process_probe_delay_ms, 3_500);
+
+        let clamped = parse_daemon_block_settings_toml(
+            r#"
+            [blocks]
+            max_blocks_per_pane = 0
+            max_lines_per_pane = 10
+            process_probe_delay_ms = 5
+            "#,
+        );
+        assert_eq!(clamped.max_blocks_per_pane, 1);
+        assert_eq!(clamped.max_lines_per_pane, 100);
+        assert_eq!(clamped.process_probe_delay_ms, 250);
+    }
 }

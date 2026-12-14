@@ -1,18 +1,21 @@
+use crate::ai_runtime::{AgentRuntime, ConfigUpdate, RuntimeConfig};
 use crate::config::{AppAction, AppConfig, KeymapRouter};
 use crate::ui::ai_panel::{
     AiAssistantController, render_ai_settings_modal, render_ai_sidebar,
 };
+use crate::ui::block_state::PaneBlockUiState;
 use crate::ui::bridge::{
     DaemonBridge, DaemonUpdate, last_connected_daemon_pid, shutdown_background_daemon_once,
 };
-use crate::ui::code_editor::{CodeEditorState, render_code_editor_modal};
 use crate::ui::command_palette::{
     CommandPaletteState, PaletteCommand, PaletteEntry, render_command_palette_modal,
 };
+use crate::ui::daemon_host::DaemonTerminalHost;
 use crate::ui::guide_modal::render_guide_modal;
 use crate::ui::mission_control::{
-    MissionControlEntry, MissionControlState, collect_mission_control_entries,
-    count_attention_panes, render_mission_control_modal,
+    MissionControlEntry, MissionControlFilter, MissionControlState,
+    collect_mission_control_entries_with_inline, count_attention_panes_with_inline,
+    render_mission_control_modal,
 };
 use crate::ui::search_bar::PaneSearchState;
 use crate::ui::terminal_element::{
@@ -51,8 +54,8 @@ use wmux_cli::worktree::{
 use wmux_protocol::ipc::{ClientKind, ClientRequest, DaemonStateSnapshot, ServerResponse};
 use wmux_protocol::layout::{SplitAxis, SplitBranch};
 use wmux_protocol::model::{
-    AgentStatus, PaneId, PaneInfo, ShellProfile, TabId, TerminalScreen, TopTabInfo, WorkspaceId,
-    WorkspaceInfo,
+    AgentStatus, BlockId, CommandBlock, PaneId, PaneInfo, PaneViewMode, ShellProfile, TabId,
+    TerminalScreen, TopTabInfo, WorkspaceId, WorkspaceInfo,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,14 +101,54 @@ pub(crate) struct PaneContextMenu {
     pub(crate) url: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum ContextMenuTarget {
+    Pane(PaneContextMenu),
+    Workspace {
+        workspace_id: WorkspaceId,
+        workspace_name: String,
+        cwd: Option<String>,
+        branch: Option<String>,
+        position: Point<Pixels>,
+    },
+}
+
+#[derive(Default)]
+pub(crate) struct ConfigWatchState {
+    pub(crate) last_stamp: Option<(SystemTime, u64)>,
+    pub(crate) pending_stamp: Option<(SystemTime, u64, u64)>,
+    pub(crate) error_banner: Option<String>,
+    pub(crate) poll_ticks: u8,
+}
+
+#[derive(Default)]
+pub struct SystemIntegrationState {
+    pub(crate) explorer_menu_installed: bool,
+    pub(crate) user_path_installed: bool,
+    pub(crate) user_path_busy: bool,
+    pub(crate) available_update: Option<ReleaseUpdateInfo>,
+    pub(crate) update_check_in_flight: bool,
+    pub(crate) update_installing: bool,
+}
+
+impl SystemIntegrationState {
+    pub(crate) fn probe_os_state() -> Self {
+        let mut s = Self::default();
+        s.refresh_os_flags();
+        s
+    }
+
+    pub(crate) fn refresh_os_flags(&mut self) {
+        self.explorer_menu_installed = wmux_cli::context_menu::is_context_menu_installed();
+        self.user_path_installed = wmux_cli::user_path::is_user_path_installed(None);
+    }
+}
+
 pub struct WmuxApp {
     pub(crate) config: AppConfig,
     pub(crate) available_fonts: Vec<String>,
     pub(crate) resolved_font_family: SharedString,
-    pub(crate) last_config_stamp: Option<(SystemTime, u64)>,
-    pub(crate) pending_config_stamp: Option<(SystemTime, u64, u64)>,
-    pub(crate) config_error_banner: Option<String>,
-    pub(crate) config_poll_ticks: u8,
+    pub(crate) config_watch: ConfigWatchState,
     pub(crate) keymap: KeymapRouter,
     pub(crate) bridge: DaemonBridge,
     pub(crate) focus_handle: FocusHandle,
@@ -113,7 +156,9 @@ pub struct WmuxApp {
     pub(crate) shells: Vec<ShellProfile>,
     pub(crate) selected_shell_idx: usize,
     pub(crate) screens: HashMap<PaneId, Arc<TerminalScreen>>,
+    pub(crate) pane_blocks: HashMap<PaneId, PaneBlockUiState>,
     pub(crate) metrics: Rc<RefCell<HashMap<PaneId, TerminalMetrics>>>,
+    pub(crate) pane_viewport_sizes: Rc<RefCell<HashMap<PaneId, gpui::Size<Pixels>>>>,
     pub(crate) last_sent_sizes: Rc<RefCell<HashMap<PaneId, (u16, u16)>>>,
     pub(crate) sidebar_visible: bool,
     pub(crate) show_guide: bool,
@@ -121,14 +166,10 @@ pub struct WmuxApp {
     pub(crate) selecting_pane: Option<PaneId>,
     pub(crate) had_selection_before_click: bool,
     pub(crate) hovered_link: Option<(PaneId, DetectedUrl)>,
-    pub(crate) context_menu: Option<PaneContextMenu>,
+    pub(crate) last_hover_cell: Option<(PaneId, usize, usize)>,
+    pub(crate) context_menu: Option<ContextMenuTarget>,
     pub(crate) toast_banner: Option<(String, u64)>,
-    pub(crate) explorer_menu_installed: bool,
-    pub(crate) user_path_installed: bool,
-    pub(crate) user_path_busy: bool,
-    pub(crate) available_update: Option<ReleaseUpdateInfo>,
-    pub(crate) update_check_in_flight: bool,
-    pub(crate) update_installing: bool,
+    pub(crate) system: SystemIntegrationState,
     pub(crate) ime_preedit: Option<String>,
     pub(crate) active_drag: Option<ActiveSplitDrag>,
     pub(crate) reorder_drag: Option<ActiveReorderDrag>,
@@ -138,16 +179,15 @@ pub struct WmuxApp {
     pub(crate) started_at: Instant,
     pub(crate) cursor_blink: CursorBlinkState,
     pub(crate) dialogs: WorkspaceDialogController,
-    pub(crate) editor: Option<CodeEditorState>,
     pub(crate) search: PaneSearchState,
     pub(crate) palette: CommandPaletteState,
     pub(crate) mission_control: MissionControlState,
     pub(crate) pane_status_since: HashMap<PaneId, (AgentStatus, Instant)>,
     pub(crate) active_project_config_cache: (Option<String>, bool),
     pub ai: AiAssistantController,
-    pub(crate) ai_split_waiters: Vec<oneshot::Sender<PaneInfo>>,
-    pub(crate) ai_capture_waiters: Vec<(PaneId, oneshot::Sender<String>)>,
-    pub(crate) ai_cmd_finish_waiters: Vec<(PaneId, oneshot::Sender<Option<i32>>)>,
+    pub(crate) _agent_tokio_rt: Arc<tokio::runtime::Runtime>,
+    pub(crate) daemon_host: Arc<DaemonTerminalHost>,
+    pub(crate) agent_runtime: AgentRuntime,
 }
 
 impl WmuxApp {
@@ -168,6 +208,33 @@ impl WmuxApp {
             config.default_cwd.clone(),
         )
         .expect("start IPC bridge");
+
+        let agent_tokio_rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("wmux-agent-rt")
+                .enable_all()
+                .build()
+                .expect("start AI runtime tokio executor"),
+        );
+        let daemon_host = Arc::new(DaemonTerminalHost::new(bridge.clone()));
+        let (agent_runtime, mut agent_events) = AgentRuntime::spawn_default(
+            RuntimeConfig::production(config.ai.clone()),
+            daemon_host.clone(),
+            agent_tokio_rt.handle().clone(),
+        );
+
+        cx.spawn(async move |this, cx| {
+            while let Some(ev) = agent_events.recv().await {
+                let res = this.update(cx, |app, cx| {
+                    app.apply_agent_runtime_event(ev, cx);
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
@@ -204,14 +271,22 @@ impl WmuxApp {
                         app.toast_banner = None;
                         dirty = true;
                     }
-                    app.config_poll_ticks = app.config_poll_ticks.wrapping_add(1);
-                    if app.config_poll_ticks.is_multiple_of(2)
+                    app.config_watch.poll_ticks = app.config_watch.poll_ticks.wrapping_add(1);
+                    if app.config_watch.poll_ticks.is_multiple_of(2)
                         && app.poll_config_hot_reload(now, cx)
                     {
                         dirty = true;
                     }
-                    if app.mission_control.open && app.config_poll_ticks.is_multiple_of(8) {
+                    if app.mission_control.open && app.config_watch.poll_ticks.is_multiple_of(8) {
                         app.refresh_mission_control_if_open();
+                        dirty = true;
+                    }
+                    if app.config_watch.poll_ticks.is_multiple_of(8)
+                        && app
+                            .pane_blocks
+                            .values()
+                            .any(|b| b.active_block.is_some())
+                    {
                         dirty = true;
                     }
                     if dirty {
@@ -233,8 +308,7 @@ impl WmuxApp {
         ));
         let last_config_stamp = read_config_stamp(&AppConfig::config_path());
 
-        let explorer_menu_installed = wmux_cli::context_menu::is_context_menu_installed();
-        let user_path_installed = wmux_cli::user_path::is_user_path_installed(None);
+        let system = SystemIntegrationState::probe_os_state();
         let initial_ai_width = config.ai.sidebar_width;
         let should_check_updates = config.check_for_updates;
 
@@ -250,7 +324,7 @@ impl WmuxApp {
             cx.spawn(async move |this, cx| {
                 if let Ok(Some(info)) = rx.await {
                     let _ = this.update(cx, |app, cx| {
-                        app.available_update = Some(info);
+                        app.system.available_update = Some(info);
                         cx.notify();
                     });
                 }
@@ -262,10 +336,10 @@ impl WmuxApp {
             config,
             available_fonts,
             resolved_font_family,
-            last_config_stamp,
-            pending_config_stamp: None,
-            config_error_banner: None,
-            config_poll_ticks: 0,
+            config_watch: ConfigWatchState {
+                last_stamp: last_config_stamp,
+                ..ConfigWatchState::default()
+            },
             keymap,
             bridge,
             focus_handle,
@@ -279,7 +353,9 @@ impl WmuxApp {
             shells: Vec::new(),
             selected_shell_idx: 0,
             screens: HashMap::new(),
+            pane_blocks: HashMap::new(),
             metrics: Rc::new(RefCell::new(HashMap::new())),
+            pane_viewport_sizes: Rc::new(RefCell::new(HashMap::new())),
             last_sent_sizes: Rc::new(RefCell::new(HashMap::new())),
             sidebar_visible: true,
             show_guide,
@@ -287,14 +363,10 @@ impl WmuxApp {
             selecting_pane: None,
             had_selection_before_click: false,
             hovered_link: None,
+            last_hover_cell: None,
             context_menu: None,
             toast_banner: None,
-            explorer_menu_installed,
-            user_path_installed,
-            user_path_busy: false,
-            available_update: None,
-            update_check_in_flight: false,
-            update_installing: false,
+            system,
             ime_preedit: None,
             active_drag: None,
             reorder_drag: None,
@@ -304,123 +376,15 @@ impl WmuxApp {
             started_at: Instant::now(),
             cursor_blink: CursorBlinkState::new(0, 530),
             dialogs: WorkspaceDialogController::default(),
-            editor: None,
             search: PaneSearchState::default(),
             palette: CommandPaletteState::default(),
             mission_control: MissionControlState::default(),
             pane_status_since: HashMap::new(),
             active_project_config_cache: (None, false),
             ai: AiAssistantController::new(initial_ai_width),
-            ai_split_waiters: Vec::new(),
-            ai_capture_waiters: Vec::new(),
-            ai_cmd_finish_waiters: Vec::new(),
-        }
-    }
-
-    pub fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor = None;
-        window.focus(&self.focus_handle);
-        cx.notify();
-    }
-
-    pub fn editor_save(&mut self, cx: &mut Context<Self>) {
-        if let Some(ed) = &mut self.editor {
-            let _ = ed.handle_key("s", true, false, false);
-            cx.notify();
-        }
-    }
-
-    pub fn editor_undo(&mut self, cx: &mut Context<Self>) {
-        if let Some(ed) = &mut self.editor
-            && ed.undo()
-        {
-            self.reset_cursor_blink();
-            cx.notify();
-        }
-    }
-
-    pub fn editor_redo(&mut self, cx: &mut Context<Self>) {
-        if let Some(ed) = &mut self.editor
-            && ed.redo()
-        {
-            self.reset_cursor_blink();
-            cx.notify();
-        }
-    }
-
-    pub fn editor_open_find(&mut self, cx: &mut Context<Self>) {
-        if let Some(ed) = &mut self.editor {
-            let _ = ed.handle_key("f", true, false, false);
-            cx.notify();
-        }
-    }
-
-    pub fn editor_open_goto(&mut self, cx: &mut Context<Self>) {
-        if let Some(ed) = &mut self.editor {
-            let _ = ed.handle_key("g", true, false, false);
-            cx.notify();
-        }
-    }
-
-    pub fn editor_scroll(&mut self, delta: i32, cx: &mut Context<Self>) {
-        if let Some(ed) = &mut self.editor {
-            ed.scroll_by(delta);
-            cx.notify();
-        }
-    }
-
-    pub fn editor_mouse_down_line(
-        &mut self,
-        line_idx: usize,
-        window_x: f32,
-        shift: bool,
-        click_count: usize,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(ed) = &mut self.editor {
-            let col = ed.col_from_window_x(line_idx, window_x);
-            ed.click_at(line_idx, col, shift, click_count);
-            self.reset_cursor_blink();
-            cx.notify();
-        }
-    }
-
-    pub fn editor_mouse_down_point(
-        &mut self,
-        window_x: f32,
-        window_y: f32,
-        shift: bool,
-        click_count: usize,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(ed) = &mut self.editor {
-            let (line, col, _) = ed.pos_from_window_point(window_x, window_y);
-            ed.click_at(line, col, shift, click_count);
-            self.reset_cursor_blink();
-            cx.notify();
-        }
-    }
-
-    pub fn editor_mouse_drag_point(
-        &mut self,
-        window_x: f32,
-        window_y: f32,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(ed) = &mut self.editor
-            && ed.is_dragging()
-        {
-            ed.drag_at_window_point(window_x, window_y);
-            cx.notify();
-        }
-    }
-
-    pub fn editor_mouse_up(&mut self, cx: &mut Context<Self>) {
-        if let Some(ed) = &mut self.editor
-            && ed.is_dragging()
-        {
-            ed.end_drag();
-            cx.notify();
+            _agent_tokio_rt: agent_tokio_rt,
+            daemon_host,
+            agent_runtime,
         }
     }
 
@@ -695,17 +659,18 @@ impl WmuxApp {
         .detach();
     }
 
-    fn refresh_mission_control_if_open(&mut self) {
+    pub(crate) fn refresh_mission_control_if_open(&mut self) {
         if !self.mission_control.open {
             return;
         }
-        let entries = collect_mission_control_entries(
+        let entries = collect_mission_control_entries_with_inline(
             &self.state,
             &self.screens,
             &self.ai.sessions,
+            &self.ai.pane_sessions,
             &self.pane_status_since,
             Instant::now(),
-            self.mission_control.show_all,
+            self.mission_control.filter,
         );
         self.mission_control.refresh_entries(entries);
     }
@@ -736,16 +701,33 @@ impl WmuxApp {
         self.palette.close();
         self.context_menu = None;
         self.ime_preedit = None;
-        let show_all = false;
-        let entries = collect_mission_control_entries(
+        let attention_count = count_attention_panes_with_inline(
+            &self.state,
+            &self.ai.sessions,
+            &self.ai.pane_sessions,
+        );
+        let has_running = self.state.panes.iter().any(|p| {
+            p.active_block.is_some()
+                || p.agent_status == AgentStatus::Running
+                || self.ai.pane_sessions.get(&p.id).is_some_and(|s| s.is_running())
+        });
+        let initial_filter = if attention_count > 0 {
+            MissionControlFilter::Attention
+        } else if has_running {
+            MissionControlFilter::Running
+        } else {
+            MissionControlFilter::All
+        };
+        let entries = collect_mission_control_entries_with_inline(
             &self.state,
             &self.screens,
             &self.ai.sessions,
+            &self.ai.pane_sessions,
             &self.pane_status_since,
             Instant::now(),
-            show_all,
+            initial_filter,
         );
-        self.mission_control.open_with(entries, show_all);
+        self.mission_control.open_with_filter(entries, initial_filter);
         self.request_mission_control_background_screens();
         cx.notify();
     }
@@ -756,19 +738,28 @@ impl WmuxApp {
         cx.notify();
     }
 
-    pub fn toggle_mission_control_filter(&mut self, cx: &mut Context<Self>) {
-        let next_all = !self.mission_control.show_all;
-        let entries = collect_mission_control_entries(
+    pub fn set_mission_control_filter(
+        &mut self,
+        filter: MissionControlFilter,
+        cx: &mut Context<Self>,
+    ) {
+        let entries = collect_mission_control_entries_with_inline(
             &self.state,
             &self.screens,
             &self.ai.sessions,
+            &self.ai.pane_sessions,
             &self.pane_status_since,
             Instant::now(),
-            next_all,
+            filter,
         );
-        self.mission_control.open_with(entries, next_all);
+        self.mission_control.open_with_filter(entries, filter);
         self.request_mission_control_background_screens();
         cx.notify();
+    }
+
+    pub fn toggle_mission_control_filter(&mut self, cx: &mut Context<Self>) {
+        let next_filter = self.mission_control.filter.next();
+        self.set_mission_control_filter(next_filter, cx);
     }
 
     pub fn jump_to_mission_control_entry(
@@ -956,8 +947,8 @@ impl WmuxApp {
         self.show_guide = !self.show_guide;
         if self.show_guide {
             self.ime_preedit = None;
-            self.explorer_menu_installed = wmux_cli::context_menu::is_context_menu_installed();
-            self.user_path_installed = wmux_cli::user_path::is_user_path_installed(None);
+            self.system.explorer_menu_installed = wmux_cli::context_menu::is_context_menu_installed();
+            self.system.user_path_installed = wmux_cli::user_path::is_user_path_installed(None);
         }
         window.focus(&self.focus_handle);
         cx.notify();
@@ -987,7 +978,35 @@ impl WmuxApp {
         self.show_toast("✓ 已复制到剪贴板", cx);
     }
 
+    pub fn open_directory_in_explorer(&mut self, dir: &str, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        if win32_window::open_folder_in_explorer(dir) {
+            self.show_toast("✓ 已在资源管理器中打开文件夹", cx);
+        } else {
+            self.show_toast(format!("⚠ 无法打开文件夹: {dir}"), cx);
+        }
+    }
+
     pub fn copy_active_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, _, pane_id)) = self.active_tab_and_pane() {
+            if self.is_warp_input_active(pane_id)
+                && let Some(text) = self
+                    .pane_blocks
+                    .get(&pane_id)
+                    .and_then(|b| b.warp_input.selected_text().map(str::to_string))
+            {
+                self.copy_text_with_toast(text, cx);
+                return;
+            }
+            if let Some((_, text)) = self
+                .pane_blocks
+                .get(&pane_id)
+                .and_then(|b| b.extract_selected_block_text())
+            {
+                self.copy_text_with_toast(text, cx);
+                return;
+            }
+        }
         if let Some(text) = self.extract_selected_text() {
             self.copy_text_with_toast(text, cx);
         }
@@ -1069,8 +1088,8 @@ impl WmuxApp {
     }
 
     pub(crate) fn refresh_config_stamp(&mut self) {
-        self.last_config_stamp = read_config_stamp(&AppConfig::config_path());
-        self.pending_config_stamp = None;
+        self.config_watch.last_stamp = read_config_stamp(&AppConfig::config_path());
+        self.config_watch.pending_stamp = None;
     }
 
     pub(crate) fn poll_config_hot_reload(&mut self, now_ms: u64, cx: &mut Context<Self>) -> bool {
@@ -1078,20 +1097,20 @@ impl WmuxApp {
         let Some((modified, len)) = read_config_stamp(&path) else {
             return false;
         };
-        if self.last_config_stamp == Some((modified, len)) {
-            self.pending_config_stamp = None;
+        if self.config_watch.last_stamp == Some((modified, len)) {
+            self.config_watch.pending_stamp = None;
             return false;
         }
 
         // 300ms debounce so multi-step editor saves settle before reading.
-        match self.pending_config_stamp {
+        match self.config_watch.pending_stamp {
             Some((pm, pl, first_seen)) if pm == modified && pl == len => {
                 if now_ms.saturating_sub(first_seen) < 300 {
                     return false;
                 }
             }
             _ => {
-                self.pending_config_stamp = Some((modified, len, now_ms));
+                self.config_watch.pending_stamp = Some((modified, len, now_ms));
                 return false;
             }
         }
@@ -1100,8 +1119,8 @@ impl WmuxApp {
         let Ok(raw) = std::fs::read_to_string(&path) else {
             return false;
         };
-        self.last_config_stamp = Some((modified, len));
-        self.pending_config_stamp = None;
+        self.config_watch.last_stamp = Some((modified, len));
+        self.config_watch.pending_stamp = None;
 
         match AppConfig::from_toml(&raw) {
             Ok(updated) => {
@@ -1112,18 +1131,16 @@ impl WmuxApp {
                 Theme::set_active(ThemeId::parse(&updated.theme));
                 self.keymap = KeymapRouter::new(&updated);
                 self.ai.sidebar_width = (updated.ai.sidebar_width.clamp(280, 640)) as f32;
-                if updated.ai.mcp_servers != self.config.ai.mcp_servers {
-                    self.ai.mcp_tools_cache.clear();
-                    self.ai.mcp_tools_loaded = false;
-                }
+                self.agent_runtime
+                    .configure(ConfigUpdate::ReplaceConfig(updated.ai.clone()));
                 self.config = updated;
-                self.config_error_banner = None;
+                self.config_watch.error_banner = None;
                 self.show_toast("✓ 已热重载 config.toml 配置", cx);
                 true
             }
             Err(err) => {
                 let msg = err.to_string().lines().take(2).collect::<Vec<_>>().join(" ");
-                self.config_error_banner = Some(format!(
+                self.config_watch.error_banner = Some(format!(
                     "config.toml 解析失败（已保留原配置）: {}",
                     msg.chars().take(120).collect::<String>()
                 ));
@@ -1246,7 +1263,7 @@ impl WmuxApp {
         self.show_guide = false;
         self.ai.unfocus_input();
         self.search.input_focused = false;
-        self.user_path_installed = wmux_cli::user_path::is_user_path_installed(None);
+        self.system.user_path_installed = wmux_cli::user_path::is_user_path_installed(None);
         let entries = self.build_palette_entries();
         self.palette.open_with_entries(entries);
         self.reset_cursor_blink();
@@ -1362,8 +1379,9 @@ impl WmuxApp {
         }
 
         // 2. Built-in quick actions (dynamic shortcut labels from active config)
-        let actions: [(&str, &str, AppAction, &str, &str); 16] = [
+        let actions: [(&str, &str, AppAction, &str, &str); 17] = [
             ("动作", "全局 Agent 态势看板 (Mission Control)", AppAction::ToggleMissionControl, "toggle_mission_control", "ctrl+shift+m"),
+            ("动作", "切换当前分屏视图模式 (Blocks / 经典流)", AppAction::TogglePaneViewMode, "toggle_block_mode", "ctrl+shift+k"),
             ("动作", "搜索当前终端历史 (Find in Pane)", AppAction::FindInPane, "find_in_pane", "ctrl+shift+f"),
             ("动作", "向右拆分终端分屏 (Split Right)", AppAction::SplitRight, "split_right", "ctrl+shift+d"),
             ("动作", "向下拆分终端分屏 (Split Down)", AppAction::SplitDown, "split_down", "ctrl+shift+e"),
@@ -1487,12 +1505,12 @@ impl WmuxApp {
 
         entries.push(PaletteEntry {
             badge: "系统",
-            title: if self.user_path_installed {
+            title: if self.system.user_path_installed {
                 "从用户 PATH 移除 wmux (wmux setup-path --uninstall)".to_string()
             } else {
                 "将 wmux 添加到用户 PATH (wmux setup-path)".to_string()
             },
-            subtitle: if self.user_path_installed {
+            subtitle: if self.system.user_path_installed {
                 "当前已注入 HKCU\\Environment\\Path".to_string()
             } else {
                 "免管理员权限，配置后任意终端可直接运行 wmux".to_string()
@@ -1502,11 +1520,11 @@ impl WmuxApp {
         });
         entries.push(PaletteEntry {
             badge: "系统",
-            title: match &self.available_update {
+            title: match &self.system.available_update {
                 Some(info) => format!("一键升级到 {} (wmux update)", info.tag_name),
                 None => "检查并升级新版本 (wmux update)".to_string(),
             },
-            subtitle: match &self.available_update {
+            subtitle: match &self.system.available_update {
                 Some(info) => format!("发现新版本 {}（自动下载、校验 SHA-256 并重启）", info.tag_name),
                 None => format!("当前版本 v{}", env!("CARGO_PKG_VERSION")),
             },
@@ -1567,10 +1585,10 @@ impl WmuxApp {
     }
 
     pub fn toggle_explorer_context_menu(&mut self, cx: &mut Context<Self>) {
-        if self.explorer_menu_installed {
+        if self.system.explorer_menu_installed {
             match wmux_cli::context_menu::uninstall_context_menu() {
                 Ok(()) => {
-                    self.explorer_menu_installed = false;
+                    self.system.explorer_menu_installed = false;
                     self.show_toast("已移除 Windows 资源管理器右键菜单", cx);
                 }
                 Err(err) => {
@@ -1580,7 +1598,7 @@ impl WmuxApp {
         } else {
             match wmux_cli::context_menu::install_context_menu(None) {
                 Ok(_) => {
-                    self.explorer_menu_installed = true;
+                    self.system.explorer_menu_installed = true;
                     self.show_toast("✓ 已注册右键菜单「在此处打开 wmux」", cx);
                 }
                 Err(err) => {
@@ -1592,11 +1610,11 @@ impl WmuxApp {
 
 
     pub fn toggle_user_path(&mut self, cx: &mut Context<Self>) {
-        if self.user_path_busy {
+        if self.system.user_path_busy {
             return;
         }
-        self.user_path_busy = true;
-        let removing = self.user_path_installed;
+        self.system.user_path_busy = true;
+        let removing = self.system.user_path_installed;
         self.show_toast(
             if removing {
                 "正在从用户 PATH 移除 wmux…"
@@ -1622,10 +1640,10 @@ impl WmuxApp {
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("PATH 配置线程中断")));
             let _ = this.update(cx, |app, cx| {
-                app.user_path_busy = false;
+                app.system.user_path_busy = false;
                 match outcome {
                     Ok((dir, changed)) => {
-                        app.user_path_installed = !removing;
+                        app.system.user_path_installed = !removing;
                         if removing {
                             app.show_toast(format!("已从用户 PATH 移除 {}", dir.display()), cx);
                         } else if changed {
@@ -1653,15 +1671,15 @@ impl WmuxApp {
     }
 
     pub fn install_available_update(&mut self, cx: &mut Context<Self>) {
-        if self.update_installing {
+        if self.system.update_installing {
             return;
         }
-        let info = self.available_update.clone();
+        let info = self.system.available_update.clone();
         let target_label = info
             .as_ref()
             .map(|u| u.tag_name.clone())
             .unwrap_or_else(|| "最新版本".to_string());
-        self.update_installing = true;
+        self.system.update_installing = true;
         self.show_toast(
             format!("⬇ 正在下载并校验 {target_label} 更新包，请稍候…"),
             cx,
@@ -1690,8 +1708,8 @@ impl WmuxApp {
                             cx.quit();
                         }
                         Err(err) => {
-                            app.update_installing = false;
-                            app.available_update = None;
+                            app.system.update_installing = false;
+                            app.system.available_update = None;
                             app.show_toast(
                                 format!(
                                     "✓ 已升级至 {}，请手动重启 wmux（自动拉起失败: {err:#}）",
@@ -1703,15 +1721,15 @@ impl WmuxApp {
                     }
                 }
                 Ok(None) => {
-                    app.update_installing = false;
-                    app.available_update = None;
+                    app.system.update_installing = false;
+                    app.system.available_update = None;
                     app.show_toast(
                         format!("✓ 当前已是最新版本 (v{})", env!("CARGO_PKG_VERSION")),
                         cx,
                     );
                 }
                 Err(err) => {
-                    app.update_installing = false;
+                    app.system.update_installing = false;
                     app.show_toast(format!("自动升级失败: {err:#}"), cx);
                 }
             });
@@ -1720,14 +1738,14 @@ impl WmuxApp {
     }
 
     pub fn check_for_updates_manual(&mut self, cx: &mut Context<Self>) {
-        if self.available_update.is_some() {
+        if self.system.available_update.is_some() {
             self.install_available_update(cx);
             return;
         }
-        if self.update_check_in_flight || self.update_installing {
+        if self.system.update_check_in_flight || self.system.update_installing {
             return;
         }
-        self.update_check_in_flight = true;
+        self.system.update_check_in_flight = true;
         self.show_toast("正在检查 GitHub 最新版本…", cx);
         let (tx, rx) = oneshot::channel();
         std::thread::Builder::new()
@@ -1742,11 +1760,11 @@ impl WmuxApp {
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("版本检查线程中断")));
             let _ = this.update(cx, |app, cx| {
-                app.update_check_in_flight = false;
+                app.system.update_check_in_flight = false;
                 match outcome {
                     Ok(Some(info)) => {
                         let tag = info.tag_name.clone();
-                        app.available_update = Some(info);
+                        app.system.available_update = Some(info);
                         app.show_toast(
                             format!("发现新版本 {tag}！再次点击顶栏或说明页按钮即可一键升级"),
                             cx,
@@ -1787,6 +1805,7 @@ impl WmuxApp {
                         .or_insert((pane.agent_status, now));
                 }
                 self.state = state;
+                self.daemon_host.sync_state(&self.state);
                 self.shells = shells;
                 self.connection_error = None;
                 if let Some(ws_id) = self.state.active_workspace {
@@ -1798,7 +1817,11 @@ impl WmuxApp {
                 // Prune closed panes from client-side caches and broadcast set.
                 let live_ids: HashSet<PaneId> = state.panes.iter().map(|p| p.id).collect();
                 self.screens.retain(|pid, _| live_ids.contains(pid));
+                self.pane_blocks.retain(|pid, _| live_ids.contains(pid));
                 self.metrics.borrow_mut().retain(|pid, _| live_ids.contains(pid));
+                self.pane_viewport_sizes
+                    .borrow_mut()
+                    .retain(|pid, _| live_ids.contains(pid));
                 self.last_sent_sizes
                     .borrow_mut()
                     .retain(|pid, _| live_ids.contains(pid));
@@ -1824,14 +1847,36 @@ impl WmuxApp {
                     self.search.close();
                     self.search.pane_id = None;
                 }
-                // Request screen snapshots for any newly discovered panes we don't have yet.
+                // Request screen snapshots and block history for any newly discovered panes.
+                let default_mode = self.default_pane_view_mode();
                 for pane in &state.panes {
                     if !self.screens.contains_key(&pane.id) {
                         self.bridge
                             .send(ClientRequest::GetScreen { pane_id: pane.id });
                     }
+                    let entry = self
+                        .pane_blocks
+                        .entry(pane.id)
+                        .or_insert_with(|| PaneBlockUiState::new(default_mode));
+                    if !entry.fetched_initial {
+                        entry.fetched_initial = true;
+                        self.bridge
+                            .send(ClientRequest::GetPaneBlocks { pane_id: pane.id });
+                    }
+                    match &pane.active_block {
+                        Some(active) => {
+                            if !entry.blocks.iter().any(|b| b.summary.id == active.id) {
+                                entry.active_block = Some(active.clone());
+                            }
+                        }
+                        None => {
+                            entry.active_block = None;
+                            entry.running_fullscreen = false;
+                        }
+                    }
                 }
                 self.state = state;
+                self.daemon_host.sync_state(&self.state);
                 if let Some(ws_id) = self.state.active_workspace {
                     self.ensure_ai_session_loaded(ws_id);
                 }
@@ -1839,7 +1884,10 @@ impl WmuxApp {
                 self.refresh_mission_control_if_open();
             }
             DaemonUpdate::ScreenUpdated(screen) => {
-                self.screens.insert(screen.pane_id, Arc::new(screen));
+                let pid = screen.pane_id;
+                let arc_scr = Arc::new(screen);
+                self.screens.insert(pid, arc_scr.clone());
+                self.daemon_host.sync_screen(pid, arc_scr);
                 self.refresh_mission_control_if_open();
             }
             DaemonUpdate::ScreenDelta(delta) => {
@@ -1859,6 +1907,9 @@ impl WmuxApp {
                 if !applied {
                     self.bridge.send(ClientRequest::GetScreen { pane_id: pid });
                 } else {
+                    if let Some(scr) = self.screens.get(&pid) {
+                        self.daemon_host.sync_screen(pid, scr.clone());
+                    }
                     self.refresh_mission_control_if_open();
                 }
             }
@@ -1867,35 +1918,18 @@ impl WmuxApp {
                 self.show_guide = false;
                 self.bridge.send(ClientRequest::FocusPane { pane_id });
             }
-            DaemonUpdate::OpenEditor { path, line } => {
-                match CodeEditorState::open_file(Path::new(&path), line) {
-                    Ok(ed) => {
-                        self.show_guide = false;
-                        self.dialogs.close();
-                        self.ime_preedit = None;
-                        self.editor = Some(ed);
-                        self.reset_cursor_blink();
-                    }
-                    Err(err) => {
-                        tracing::warn!("failed to open editor for {path}: {err:#}");
-                    }
+            DaemonUpdate::OpenEditor { path, .. } => {
+                if win32_window::open_file_in_external_app(&path) {
+                    self.show_toast(format!("已在系统外部程序打开: {path}"), cx);
+                } else {
+                    self.show_toast(format!("无法打开文件: {path}"), cx);
                 }
             }
             DaemonUpdate::PaneCreated(pane) => {
-                if !self.ai_split_waiters.is_empty() {
-                    let tx = self.ai_split_waiters.remove(0);
-                    let _ = tx.send(pane);
-                }
+                self.daemon_host.on_pane_created(pane);
             }
             DaemonUpdate::CapturedPane { pane_id, text } => {
-                if let Some(pos) = self
-                    .ai_capture_waiters
-                    .iter()
-                    .position(|(pid, _)| *pid == pane_id)
-                {
-                    let (_, tx) = self.ai_capture_waiters.remove(pos);
-                    let _ = tx.send(text);
-                }
+                self.daemon_host.on_captured_pane(pane_id, text);
             }
             DaemonUpdate::SearchResults {
                 pane_id,
@@ -1909,20 +1943,270 @@ impl WmuxApp {
                 }
             }
             DaemonUpdate::PaneCommandFinished { pane_id, exit_code } => {
-                self.ai.busy_panes.remove(&pane_id);
-                if let Some(pos) = self
-                    .ai_cmd_finish_waiters
-                    .iter()
-                    .position(|(pid, _)| *pid == pane_id)
-                {
-                    let (_, tx) = self.ai_cmd_finish_waiters.remove(pos);
-                    let _ = tx.send(exit_code);
+                self.daemon_host.on_command_finished(pane_id, exit_code);
+            }
+            DaemonUpdate::PaneBlocks {
+                pane_id,
+                blocks,
+                active_block,
+            } => {
+                self.daemon_host
+                    .sync_pane_blocks(pane_id, blocks.clone(), active_block.clone());
+                if let Some(pane) = self.state.panes.iter_mut().find(|p| p.id == pane_id) {
+                    pane.active_block = active_block.clone();
                 }
+                let default_mode = self.default_pane_view_mode();
+                let entry = self
+                    .pane_blocks
+                    .entry(pane_id)
+                    .or_insert_with(|| PaneBlockUiState::new(default_mode));
+                entry.set_snapshot(blocks, active_block);
+            }
+            DaemonUpdate::BlockUpserted { pane_id, block } => {
+                let max_blocks = self.config.blocks.max_blocks_per_pane;
+                self.daemon_host
+                    .sync_block_upserted(pane_id, block.clone(), max_blocks);
+                if let Some(pane) = self.state.panes.iter_mut().find(|p| p.id == pane_id) {
+                    match block.summary.state {
+                        wmux_protocol::model::BlockState::Running => {
+                            pane.active_block = Some(block.summary.clone());
+                        }
+                        wmux_protocol::model::BlockState::Completed { .. }
+                        | wmux_protocol::model::BlockState::Cancelled => {
+                            if pane
+                                .active_block
+                                .as_ref()
+                                .is_some_and(|a| a.id == block.summary.id)
+                            {
+                                pane.active_block = None;
+                            }
+                        }
+                    }
+                }
+                let completed_err_block = match block.summary.state {
+                    wmux_protocol::model::BlockState::Completed {
+                        exit_code: Some(c),
+                    } if c != 0 => Some(block.clone()),
+                    _ => None,
+                };
+                let finished_block = matches!(
+                    block.summary.state,
+                    wmux_protocol::model::BlockState::Completed { .. }
+                );
+                let default_mode = self.default_pane_view_mode();
+                let max_lines = self.config.blocks.max_lines_per_pane;
+                let entry = self
+                    .pane_blocks
+                    .entry(pane_id)
+                    .or_insert_with(|| PaneBlockUiState::new(default_mode));
+                entry.upsert_block_with_limits(block, max_blocks, max_lines);
+                if finished_block {
+                    self.schedule_ghost_command_suggestion(pane_id, true, cx);
+                }
+                if let Some(err_blk) = completed_err_block {
+                    self.request_failed_block_quick_fix(pane_id, &err_blk, cx);
+                }
+                self.refresh_mission_control_if_open();
+            }
+            DaemonUpdate::BlockDeleted { pane_id, block_id } => {
+                self.daemon_host.sync_block_deleted(pane_id, block_id);
+                if let Some(entry) = self.pane_blocks.get_mut(&pane_id) {
+                    entry.delete_block(block_id);
+                }
+            }
+            DaemonUpdate::ProcessTelemetryUpdated {
+                pane_id,
+                block_id,
+                telemetry,
+            } => {
+                self.daemon_host
+                    .sync_telemetry(pane_id, block_id, telemetry.clone());
+                if let Some(entry) = self.pane_blocks.get_mut(&pane_id) {
+                    entry.update_telemetry(block_id, telemetry.clone());
+                }
+                if let Some(pane) = self.state.panes.iter_mut().find(|p| p.id == pane_id) {
+                    if let Some(active) = pane.active_block.as_mut()
+                        && active.id == block_id
+                    {
+                        active.process = telemetry;
+                    } else if let Some(entry_active) = self
+                        .pane_blocks
+                        .get(&pane_id)
+                        .and_then(|e| e.active_block.as_ref())
+                        .filter(|a| a.id == block_id)
+                    {
+                        pane.active_block = Some(entry_active.clone());
+                    }
+                }
+                self.refresh_mission_control_if_open();
             }
             DaemonUpdate::Disconnected(msg) => {
                 self.connection_error = Some(msg);
             }
         }
+        cx.notify();
+    }
+
+    pub(crate) fn default_pane_view_mode(&self) -> PaneViewMode {
+        if self.config.blocks.enabled_by_default {
+            PaneViewMode::Blocks
+        } else {
+            PaneViewMode::Classic
+        }
+    }
+
+    pub(crate) fn pane_view_mode(&self, pane_id: PaneId) -> PaneViewMode {
+        self.pane_blocks
+            .get(&pane_id)
+            .map(|b| b.view_mode)
+            .unwrap_or_else(|| self.default_pane_view_mode())
+    }
+
+    pub(crate) fn toggle_pane_view_mode(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let default_mode = self.default_pane_view_mode();
+        let entry = self
+            .pane_blocks
+            .entry(pane_id)
+            .or_insert_with(|| PaneBlockUiState::new(default_mode));
+        entry.view_mode = match entry.view_mode {
+            PaneViewMode::Blocks => PaneViewMode::Classic,
+            PaneViewMode::Classic => PaneViewMode::Blocks,
+        };
+        let label = match entry.view_mode {
+            PaneViewMode::Blocks => "已切换为 Warp Block 卡片视图",
+            PaneViewMode::Classic => "已切换为经典连续终端视图",
+        };
+        self.show_toast(label, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn ask_ai_about_block(
+        &mut self,
+        pane_id: PaneId,
+        block: &CommandBlock,
+        cx: &mut Context<Self>,
+    ) {
+        let exit_str = match block.summary.state {
+            wmux_protocol::model::BlockState::Completed { exit_code: Some(c) } => format!("{c}"),
+            wmux_protocol::model::BlockState::Completed { exit_code: None } => "未知".to_string(),
+            wmux_protocol::model::BlockState::Running => "运行中".to_string(),
+            wmux_protocol::model::BlockState::Cancelled => "已中断".to_string(),
+        };
+        let cwd_str = block.summary.cwd.as_deref().unwrap_or("(未知目录)");
+        let raw_output = block.plain_output();
+        let truncated_output: String = if raw_output.chars().count() > 4000 {
+            let tail: String = raw_output
+                .chars()
+                .rev()
+                .take(4000)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            format!("…（已截断前部输出）…\n{tail}")
+        } else {
+            raw_output
+        };
+        let exit_code = match block.summary.state {
+            wmux_protocol::model::BlockState::Completed { exit_code } => exit_code,
+            _ => None,
+        };
+        let is_err = exit_code.is_some_and(|c| c != 0);
+        let attachment = crate::ui::ai_session::ContextAttachment::Block {
+            block_id: block.summary.id,
+            command_preview: block.summary.command.clone(),
+            exit_code,
+        };
+        let in_blocks_mode = self
+            .pane_blocks
+            .get(&pane_id)
+            .is_some_and(|ui| ui.view_mode == PaneViewMode::Blocks);
+
+        if in_blocks_mode && !is_err && self.is_warp_input_active(pane_id) {
+            if let Some(ui) = self.pane_blocks.get_mut(&pane_id) {
+                ui.warp_input.add_attachment(attachment);
+                ui.warp_input.mode = crate::ui::warp_input::WarpInputMode::Agent;
+                ui.clear_selection();
+                ui.pinned_to_bottom = true;
+                ui.scroll_handle.scroll_to_bottom();
+            }
+            self.show_toast(
+                format!("📎 已挂载命令块 #{} 到底部 AI 输入台", block.summary.id),
+                cx,
+            );
+            return;
+        }
+
+        let prompt = if is_err {
+            format!(
+                "请帮我诊断这个失败的终端命令块：\n命令：`{}`\n目录：`{}`\n退出码：`{}`",
+                block.summary.command, cwd_str, exit_str
+            )
+        } else {
+            format!(
+                "请帮我分析这个终端命令块的输出：\n命令：`{}`\n目录：`{}`\n状态：`{}`",
+                block.summary.command, cwd_str, exit_str
+            )
+        };
+        let snippet = format!(
+            "[Pane {} | Block #{}] $ {}\n{}",
+            pane_id.short(),
+            block.summary.id,
+            block.summary.command,
+            truncated_output
+        );
+        if in_blocks_mode && !self.ai.sidebar_open {
+            self.submit_inline_ai_prompt(pane_id, prompt, vec![attachment], Some(snippet), cx);
+        } else {
+            self.ai.sidebar_open = true;
+            self.submit_ai_prompt_for_pane(Some(pane_id), prompt, Some(snippet), cx);
+        }
+    }
+
+    pub(crate) fn rerun_block_command(
+        &mut self,
+        pane_id: PaneId,
+        block_id: Option<BlockId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.bridge.send(ClientRequest::RestartPaneBlock {
+            pane_id,
+            block_id,
+        });
+        self.show_toast("已发送重跑/重启命令", cx);
+        cx.notify();
+    }
+
+    pub(crate) fn stop_pane_process(
+        &mut self,
+        pane_id: PaneId,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.bridge
+            .send(ClientRequest::StopPaneProcess { pane_id, force });
+        self.show_toast(
+            if force {
+                "已强杀子进程树（保留 Shell）"
+            } else {
+                "已发送停止信号 (Ctrl+C)"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn delete_pane_block(
+        &mut self,
+        pane_id: PaneId,
+        block_id: BlockId,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(entry) = self.pane_blocks.get_mut(&pane_id) {
+            entry.delete_block(block_id);
+        }
+        self.bridge
+            .send(ClientRequest::DeleteBlock { pane_id, block_id });
         cx.notify();
     }
 
@@ -1971,6 +2255,82 @@ impl WmuxApp {
             .map(|s| s.id.clone())
     }
 
+    pub(crate) fn finish_left_mouse_interaction(
+        &mut self,
+        release_pos: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ai.resizing_sidebar.take().is_some() {
+            self.config.ai.sidebar_width =
+                (self.ai.sidebar_width.round() as u16).clamp(280, 640);
+            if let Err(err) = AppConfig::save_ai_config(&self.config.ai) {
+                tracing::warn!("failed to persist [ai] sidebar_width: {err}");
+            } else {
+                self.refresh_config_stamp();
+            }
+        }
+        if let Some(drag) = self.reorder_drag.take()
+            && drag.dragging
+        {
+            if release_pos.is_some() {
+                self.suppress_next_reorder_click = true;
+            }
+            match drag.kind {
+                ReorderDragKind::TopTab { tab_id, origin_idx }
+                    if drag.hover_idx != origin_idx =>
+                {
+                    self.bridge.send(ClientRequest::ReorderTopTab {
+                        tab_id,
+                        target_index: drag.hover_idx,
+                    });
+                }
+                ReorderDragKind::Workspace {
+                    top_tab_id,
+                    workspace_id,
+                    origin_idx,
+                } if drag.hover_idx != origin_idx => {
+                    self.bridge.send(ClientRequest::ReorderWorkspace {
+                        top_tab_id,
+                        workspace_id,
+                        target_index: drag.hover_idx,
+                    });
+                }
+                _ => {}
+            }
+        }
+        for ui in self.pane_blocks.values_mut() {
+            if ui.selecting_block.take().is_some()
+                && ui.text_selection.is_some_and(|s| s.is_empty())
+            {
+                ui.text_selection = None;
+            }
+            if ui.warp_input.is_dragging() {
+                ui.warp_input.mouse_up();
+            }
+        }
+        self.active_drag = None;
+        let finished_pane = self.selecting_pane.take();
+        if let Some(sel) = self.selection
+            && sel.start == sel.end
+        {
+            self.selection = None;
+            // Single click (without dragging or clearing an existing selection) on a link opens the browser.
+            if let Some(pos) = release_pos
+                && !self.had_selection_before_click
+                && let Some(pid) = finished_pane
+                && let Some((col, row)) = self.point_to_cell(pid, pos)
+                && let Some(link) = self
+                    .screens
+                    .get(&pid)
+                    .and_then(|scr| find_url_at_cell(&scr.rows_data, col, row))
+                && win32_window::open_external_url(&link.url)
+            {
+                self.show_toast("✓ 已在浏览器中打开链接", cx);
+            }
+        }
+        self.had_selection_before_click = false;
+        cx.notify();
+    }
 }
 
 impl Render for WmuxApp {
@@ -2005,11 +2365,15 @@ impl Render for WmuxApp {
         let ai_sidebar_el: Option<AnyElement> = if self.ai.sidebar_open {
             let mono_font = self.resolved_font_family.to_string();
             let cursor_vis = self.cursor_blink.is_visible();
+            let locked_cwd = active_ws_id.and_then(|wid| {
+                self.effective_pane_cwd_string(wid, active_pane_snapshot.as_ref().map(|p| p.id))
+            });
             Some(
                 render_ai_sidebar(
                     active_ws_id,
                     active_ws_name.as_deref(),
                     active_pane_snapshot.as_ref(),
+                    locked_cwd.as_deref(),
                     &self.ai,
                     &self.config.ai,
                     &mono_font,
@@ -2025,11 +2389,25 @@ impl Render for WmuxApp {
         div()
             .id("wmux-root")
             .size_full()
-            .bg(Theme::bg_canvas())
+            .bg(Theme::bg_shell())
             .text_color(Theme::text_primary())
             .flex()
             .flex_col()
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                // Recover immediately if left mouse button was released outside the window or consumed by a modal/titlebar.
+                if ev.pressed_button != Some(MouseButton::Left)
+                    && (this.ai.resizing_sidebar.is_some()
+                        || this.reorder_drag.is_some()
+                        || this.active_drag.is_some()
+                        || this.selecting_pane.is_some()
+                        || this
+                            .pane_blocks
+                            .values()
+                            .any(|b| b.warp_input.is_dragging()))
+                {
+                    this.finish_left_mouse_interaction(None, cx);
+                }
+
                 if let Some((start_x, start_w)) = this.ai.resizing_sidebar {
                     let delta = start_x - f32::from(ev.position.x);
                     this.ai.sidebar_width = (start_w + delta).clamp(280.0, 640.0);
@@ -2069,88 +2447,38 @@ impl Render for WmuxApp {
                     && let Some(sel) = &mut this.selection
                     && sel.pane_id == pid
                 {
-                    sel.end = cell;
-                    cx.notify();
+                    if sel.end != cell {
+                        sel.end = cell;
+                        cx.notify();
+                    }
                 } else {
-                    let next_hover = this.find_pane_under_point(ev.position).and_then(
-                        |(pid, (col, row))| {
+                    let hit = this.find_pane_under_point(ev.position);
+                    let cell_key = hit.map(|(pid, (col, row))| (pid, col, row));
+                    if cell_key != this.last_hover_cell {
+                        this.last_hover_cell = cell_key;
+                        let next_hover = hit.and_then(|(pid, (col, row))| {
                             this.screens
                                 .get(&pid)
                                 .and_then(|scr| find_url_at_cell(&scr.rows_data, col, row))
                                 .map(|url| (pid, url))
-                        },
-                    );
-                    if this.hovered_link != next_hover {
-                        this.hovered_link = next_hover;
-                        cx.notify();
+                        });
+                        if this.hovered_link != next_hover {
+                            this.hovered_link = next_hover;
+                            cx.notify();
+                        }
                     }
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseUpEvent, _, cx| {
-                    if this.ai.resizing_sidebar.take().is_some() {
-                        this.config.ai.sidebar_width =
-                            (this.ai.sidebar_width.round() as u16).clamp(280, 640);
-                        if let Err(err) = AppConfig::save_ai_config(&this.config.ai) {
-                            tracing::warn!("failed to persist [ai] sidebar_width: {err}");
-                        } else {
-                            this.refresh_config_stamp();
-                        }
-                    }
-                    if let Some(drag) = this.reorder_drag.take()
-                        && drag.dragging
-                    {
-                        this.suppress_next_reorder_click = true;
-                        match drag.kind {
-                            ReorderDragKind::TopTab { tab_id, origin_idx }
-                                if drag.hover_idx != origin_idx =>
-                            {
-                                this.bridge.send(ClientRequest::ReorderTopTab {
-                                    tab_id,
-                                    target_index: drag.hover_idx,
-                                });
-                            }
-                            ReorderDragKind::Workspace {
-                                top_tab_id,
-                                workspace_id,
-                                origin_idx,
-                            } if drag.hover_idx != origin_idx => {
-                                this.bridge.send(ClientRequest::ReorderWorkspace {
-                                    top_tab_id,
-                                    workspace_id,
-                                    target_index: drag.hover_idx,
-                                });
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let Some(ed) = &mut this.editor
-                        && ed.is_dragging()
-                    {
-                        ed.end_drag();
-                    }
-                    this.active_drag = None;
-                    let finished_pane = this.selecting_pane.take();
-                    if let Some(sel) = this.selection
-                        && sel.start == sel.end
-                    {
-                        this.selection = None;
-                        // Single click (without dragging or clearing an existing selection) on a link opens the browser!
-                        if !this.had_selection_before_click
-                            && let Some(pid) = finished_pane
-                            && let Some((col, row)) = this.point_to_cell(pid, ev.position)
-                            && let Some(link) = this
-                                .screens
-                                .get(&pid)
-                                .and_then(|scr| find_url_at_cell(&scr.rows_data, col, row))
-                            && win32_window::open_external_url(&link.url)
-                        {
-                            this.show_toast("✓ 已在浏览器中打开链接", cx);
-                        }
-                    }
-                    this.had_selection_before_click = false;
-                    cx.notify();
+                    this.finish_left_mouse_interaction(Some(ev.position), cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    this.finish_left_mouse_interaction(None, cx);
                 }),
             )
             .child(self.render_titlebar(window, cx))
@@ -2166,28 +2494,31 @@ impl Render for WmuxApp {
                     .on_key_down(cx.listener(Self::on_key_down))
                     .flex_1()
                     .w_full()
+                    .px(px(8.0))
+                    .pb(px(8.0))
+                    .gap(px(8.0))
+                    .bg(Theme::bg_shell())
                     .flex()
                     .flex_row()
                     .overflow_hidden()
                     .when(self.sidebar_visible, |el| el.child(self.render_sidebar(cx)))
                     .child(
+                        // Arc-style floating rounded main workstation canvas
                         div()
                             .flex_1()
                             .min_w_0()
                             .h_full()
+                            .rounded(px(14.0))
+                            .bg(Theme::bg_canvas())
+                            .border_1()
+                            .border_color(Theme::border_subtle())
+                            .shadow(Theme::shadow_card())
                             .overflow_hidden()
                             .child(main_viewport),
                     )
                     .when_some(ai_sidebar_el, |el, sidebar| el.child(sidebar))
                     .when(self.show_guide, |el| {
-                        el.child(render_guide_modal(
-                            &self.config,
-                            self.user_path_installed,
-                            self.explorer_menu_installed,
-                            self.available_update.as_ref(),
-                            self.update_installing,
-                            cx,
-                        ))
+                        el.child(render_guide_modal(&self.config, &self.system, cx))
                     })
                     .when(self.dialogs.is_open(), |el| {
                         let first_cwd = self
@@ -2197,18 +2528,9 @@ impl Render for WmuxApp {
                             .or_else(|| self.state.workspaces.first().and_then(|w| w.cwd.clone()));
                         el.child(render_workspace_dialog(&self.dialogs, first_cwd, cx))
                     })
-                    .when_some(self.editor.as_ref(), |el, ed| {
-                        el.child(render_code_editor_modal(
-                            ed,
-                            &self.resolved_font_family,
-                            self.config.font_size,
-                            self.cursor_blink.is_visible(),
-                            cx,
-                        ))
-                    })
-                    .when_some(self.ai.settings_modal.clone(), |el, modal| {
+                    .when_some(self.ai.settings_modal.as_ref(), |el, modal| {
                         el.child(render_ai_settings_modal(
-                            &modal,
+                            modal,
                             &self.config.ai,
                             self.cursor_blink.is_visible(),
                             cx,
@@ -2222,7 +2544,11 @@ impl Render for WmuxApp {
                         ))
                     })
                     .when(self.mission_control.open, |el| {
-                        let attention = count_attention_panes(&self.state, &self.ai.sessions);
+                        let attention = count_attention_panes_with_inline(
+                            &self.state,
+                            &self.ai.sessions,
+                            &self.ai.pane_sessions,
+                        );
                         el.child(render_mission_control_modal(
                             &self.mission_control,
                             attention,
@@ -2231,63 +2557,48 @@ impl Render for WmuxApp {
                             cx,
                         ))
                     })
-                    .when_some(self.context_menu.clone(), |el, menu| {
-                        el.child(self.render_context_menu(&menu, window, cx))
+                    .when_some(self.context_menu.as_ref(), |el, menu| {
+                        el.child(self.render_context_menu(menu, window, cx))
                     })
-                    .when_some(self.config_error_banner.as_ref(), |el, msg| {
+                    .when_some(self.config_watch.error_banner.as_ref(), |el, msg| {
                         el.child(
-                            div()
-                                .id("config-error-banner")
-                                .absolute()
-                                .bottom(px(12.0))
-                                .right(px(16.0))
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded(px(6.0))
-                                .bg(Theme::bg_modal())
-                                .border_1()
-                                .border_color(Theme::status_error())
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .font_family("Microsoft YaHei UI")
-                                .text_xs()
-                                .text_color(Theme::status_error())
-                                .child(format!("⚠ {msg}"))
-                                .child(
-                                    div()
-                                        .id("btn-dismiss-config-err")
-                                        .cursor_pointer()
-                                        .text_color(Theme::text_muted())
-                                        .child("×")
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.config_error_banner = None;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                ),
+                            crate::ui::primitives::floating_banner(
+                                "config-error-banner",
+                                Theme::status_error(),
+                            )
+                            .absolute()
+                            .bottom(px(14.0))
+                            .right(px(16.0))
+                            .text_color(Theme::status_error())
+                            .child(format!("⚠ {msg}"))
+                            .child(
+                                div()
+                                    .id("btn-dismiss-config-err")
+                                    .cursor_pointer()
+                                    .text_color(Theme::text_muted())
+                                    .hover(|s| s.text_color(Theme::text_primary()))
+                                    .child("×")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.config_watch.error_banner = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            ),
                         )
                     })
                     .when_some(self.toast_banner.as_ref(), |el, (msg, _)| {
                         el.child(
-                            div()
-                                .id("toast-banner")
-                                .absolute()
-                                .top(px(12.0))
-                                .right(px(16.0))
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded(px(6.0))
-                                .bg(Theme::bg_modal())
-                                .border_1()
-                                .border_color(Theme::accent_blue())
-                                .font_family("Microsoft YaHei UI")
-                                .text_xs()
-                                .text_color(Theme::text_primary())
-                                .child(msg.clone()),
+                            crate::ui::primitives::floating_banner(
+                                "toast-banner",
+                                Theme::border_focus(),
+                            )
+                            .absolute()
+                            .top(px(12.0))
+                            .right(px(16.0))
+                            .text_color(Theme::text_primary())
+                            .child(msg.clone()),
                         )
                     }),
             )

@@ -7,7 +7,8 @@ use wmux_protocol::ipc::{
     ClientKind, ClientRequest, DaemonStateSnapshot, ServerEvent, ServerResponse,
 };
 use wmux_protocol::model::{
-    PaneId, PaneInfo, ShellProfile, TerminalScreen, TerminalScreenDelta, TerminalSearchMatch,
+    BlockId, CommandBlock, CommandBlockSummary, PaneId, PaneInfo, ProcessTelemetry, ShellProfile,
+    TerminalScreen, TerminalScreenDelta, TerminalSearchMatch,
 };
 
 static CONNECTED_DAEMON_PID: AtomicU32 = AtomicU32::new(0);
@@ -72,6 +73,7 @@ pub fn shutdown_background_daemon_once(enabled: bool) {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum DaemonUpdate {
     Connected {
         state: DaemonStateSnapshot,
@@ -100,9 +102,28 @@ pub enum DaemonUpdate {
         pane_id: PaneId,
         exit_code: Option<i32>,
     },
+    PaneBlocks {
+        pane_id: PaneId,
+        blocks: Vec<CommandBlock>,
+        active_block: Option<CommandBlockSummary>,
+    },
+    BlockUpserted {
+        pane_id: PaneId,
+        block: CommandBlock,
+    },
+    BlockDeleted {
+        pane_id: PaneId,
+        block_id: BlockId,
+    },
+    ProcessTelemetryUpdated {
+        pane_id: PaneId,
+        block_id: BlockId,
+        telemetry: Option<ProcessTelemetry>,
+    },
     Disconnected(String),
 }
 
+#[derive(Clone)]
 pub struct DaemonBridge {
     req_tx: mpsc::UnboundedSender<ClientRequest>,
 }
@@ -200,13 +221,27 @@ impl DaemonBridge {
                         shells,
                     });
 
-                    // Request initial screen snapshots for all active panes.
+                    // Request initial screen snapshots and block history for all active panes.
                     for pane in &state.panes {
                         if let Ok(ServerResponse::Screen(screen)) = client
                             .request(ClientRequest::GetScreen { pane_id: pane.id })
                             .await
                         {
                             let _ = ui_tx.send(DaemonUpdate::ScreenUpdated(screen));
+                        }
+                        if let Ok(ServerResponse::PaneBlocks {
+                            pane_id,
+                            blocks,
+                            active_block,
+                        }) = client
+                            .request(ClientRequest::GetPaneBlocks { pane_id: pane.id })
+                            .await
+                        {
+                            let _ = ui_tx.send(DaemonUpdate::PaneBlocks {
+                                pane_id,
+                                blocks,
+                                active_block,
+                            });
                         }
                     }
 
@@ -237,6 +272,27 @@ impl DaemonBridge {
                                             DaemonUpdate::PaneCommandFinished {
                                                 pane_id,
                                                 exit_code,
+                                            },
+                                        );
+                                    }
+                                    ServerEvent::BlockUpserted { pane_id, block } => {
+                                        let _ = ui_tx_events
+                                            .send(DaemonUpdate::BlockUpserted { pane_id, block });
+                                    }
+                                    ServerEvent::BlockDeleted { pane_id, block_id } => {
+                                        let _ = ui_tx_events
+                                            .send(DaemonUpdate::BlockDeleted { pane_id, block_id });
+                                    }
+                                    ServerEvent::ProcessTelemetryUpdated {
+                                        pane_id,
+                                        block_id,
+                                        telemetry,
+                                    } => {
+                                        let _ = ui_tx_events.send(
+                                            DaemonUpdate::ProcessTelemetryUpdated {
+                                                pane_id,
+                                                block_id,
+                                                telemetry,
                                             },
                                         );
                                     }
@@ -278,6 +334,17 @@ impl DaemonBridge {
                                     matches,
                                     truncated,
                                     error,
+                                });
+                            }
+                            Ok(ServerResponse::PaneBlocks {
+                                pane_id,
+                                blocks,
+                                active_block,
+                            }) => {
+                                let _ = ui_tx.send(DaemonUpdate::PaneBlocks {
+                                    pane_id,
+                                    blocks,
+                                    active_block,
                                 });
                             }
                             Ok(ServerResponse::WorkspaceCreated { pane, .. })

@@ -1,11 +1,13 @@
 use wmux_protocol::ipc::{
-    ClientRequest, CodecError, FrameDecoder, ServerEvent, ServerMessage, ServerResponse,
-    encode_frame, encode_server_message,
+    ClientRequest, CodecError, DEFAULT_MAX_FRAME_SIZE, FrameDecoder, ServerEvent, ServerMessage,
+    ServerResponse, encode_frame, encode_server_message, fit_block_upserted_event_to_budget,
+    fit_pane_blocks_response_to_budget,
 };
 use wmux_protocol::layout::{SplitAxis, SplitTree};
 use wmux_protocol::model::{
-    AgentStatus, CellFlags, CursorSnapshot, DirtyRow, PaneId, Rgb, ShellProfile, TabId,
-    TerminalCell, TerminalScreen, TerminalScreenDelta, WorkspaceId,
+    AgentStatus, BlockId, BlockLine, BlockSpan, BlockState, CellFlags, CommandBlock,
+    CommandBlockSummary, CursorSnapshot, DirtyRow, PaneId, ProcessTelemetry, Rgb, ShellProfile,
+    TabId, TerminalCell, TerminalScreen, TerminalScreenDelta, WorkspaceId,
 };
 use wmux_protocol::snapshot::{
     PaneSnapshot, SNAPSHOT_SCHEMA_VERSION, SnapshotError, TabSnapshot, TopTabSnapshot,
@@ -168,6 +170,8 @@ fn binary_screen_delta_codec_round_trips_chunked_and_compresses_runs() {
         },
         title: "pwsh".to_string(),
         bracketed_paste: true,
+        alt_screen: true,
+        active_start_row: Some(12),
         dirty_rows: vec![DirtyRow {
             row: 0,
             cells: row0,
@@ -245,6 +249,8 @@ fn terminal_screen_apply_delta_updates_rows_and_detects_sequence_gaps() {
         rows_data: vec![blank_row(10), blank_row(10), blank_row(10)],
         title: "init".to_string(),
         bracketed_paste: false,
+        alt_screen: false,
+        active_start_row: None,
     };
 
     let mut modified_row1 = blank_row(10);
@@ -266,6 +272,8 @@ fn terminal_screen_apply_delta_updates_rows_and_detects_sequence_gaps() {
         },
         title: "run".to_string(),
         bracketed_paste: true,
+        alt_screen: false,
+        active_start_row: Some(1),
         dirty_rows: vec![DirtyRow {
             row: 1,
             cells: modified_row1.clone(),
@@ -302,6 +310,8 @@ fn terminal_screen_apply_delta_updates_rows_and_detects_sequence_gaps() {
         },
         title: "resized".to_string(),
         bracketed_paste: false,
+        alt_screen: true,
+        active_start_row: None,
         dirty_rows: vec![
             DirtyRow {
                 row: 0,
@@ -317,4 +327,293 @@ fn terminal_screen_apply_delta_updates_rows_and_detects_sequence_gaps() {
     assert_eq!(screen.seq, 10);
     assert_eq!(screen.rows, 2);
     assert_eq!(screen.rows_data.len(), 2);
+    assert!(screen.alt_screen);
+    assert_eq!(screen.active_start_row, None);
+}
+
+#[test]
+fn block_models_and_v6_ipc_round_trip() {
+    let pane_id = PaneId::new();
+    let default_bg = Rgb::new(15, 18, 25);
+    let mut row = blank_row(12);
+    row[0].ch = 'O';
+    row[0].flags.bold = true;
+    row[1].ch = 'K';
+    row[1].flags.bold = true;
+    row[2].ch = '!';
+    let line = BlockLine::from_cells(&row, default_bg);
+    assert_eq!(line.plain_text(), "OK!");
+    assert_eq!(line.spans.len(), 2);
+
+    let block = CommandBlock {
+        summary: CommandBlockSummary {
+            id: BlockId(3),
+            pane_id,
+            command: "npm run dev".to_string(),
+            cwd: Some("E:\\repo".to_string()),
+            git_branch: Some("main".to_string()),
+            state: BlockState::Running,
+            started_at_ms: 1_700_000_000_000,
+            finished_at_ms: None,
+            total_lines: 1,
+            truncated_head_lines: 0,
+            alt_screen_used: false,
+            process: Some(ProcessTelemetry {
+                pid: 4242,
+                name: "node.exe".to_string(),
+                memory_bytes: 128 * 1024 * 1024,
+                listening_ports: vec![3000, 5173],
+                child_count: 2,
+            }),
+        },
+        lines: vec![line],
+    };
+    assert_eq!(block.plain_output(), "OK!");
+
+    let events = vec![
+        ServerMessage::Event(ServerEvent::BlockUpserted {
+            pane_id,
+            block: block.clone(),
+        }),
+        ServerMessage::Event(ServerEvent::ProcessTelemetryUpdated {
+            pane_id,
+            block_id: BlockId(3),
+            telemetry: block.summary.process.clone(),
+        }),
+        ServerMessage::Event(ServerEvent::BlockDeleted {
+            pane_id,
+            block_id: BlockId(3),
+        }),
+        ServerMessage::Response {
+            request_id: 99,
+            response: ServerResponse::PaneBlocks {
+                pane_id,
+                blocks: vec![block.clone()],
+                active_block: Some(block.summary.clone()),
+            },
+        },
+    ];
+
+    let mut decoder = FrameDecoder::new();
+    for ev in &events {
+        decoder.push(&encode_server_message(ev).unwrap());
+    }
+    let mut decoded = Vec::new();
+    while let Some(m) = decoder.try_decode_server_message().unwrap() {
+        decoded.push(m);
+    }
+    assert_eq!(decoded, events);
+
+    let reqs = vec![
+        ClientRequest::GetPaneBlocks { pane_id },
+        ClientRequest::DeleteBlock {
+            pane_id,
+            block_id: BlockId(3),
+        },
+        ClientRequest::StopPaneProcess {
+            pane_id,
+            force: true,
+        },
+        ClientRequest::RestartPaneBlock {
+            pane_id,
+            block_id: Some(BlockId(3)),
+        },
+    ];
+    for req in &reqs {
+        let wire = encode_frame(req).unwrap();
+        decoder.push(&wire);
+        let parsed: ClientRequest = decoder.try_decode().unwrap().unwrap();
+        assert_eq!(&parsed, req);
+    }
+}
+
+fn make_colorful_block(
+    pane_id: PaneId,
+    block_id: u64,
+    line_count: usize,
+    spans_per_line: usize,
+) -> CommandBlock {
+    let lines = (0..line_count)
+        .map(|line_idx| {
+            let spans = (0..spans_per_line)
+                .map(|col| BlockSpan {
+                    text: format!("L{line_idx:04}C{col:03}"),
+                    fg: Rgb::new((col % 251) as u8, ((line_idx * 7) % 251) as u8, 200),
+                    bg: Rgb::new(15, 18, 25),
+                    flags: CellFlags {
+                        bold: col % 2 == 0,
+                        ..CellFlags::default()
+                    },
+                })
+                .collect();
+            BlockLine { spans }
+        })
+        .collect();
+    CommandBlock {
+        summary: CommandBlockSummary {
+            id: BlockId(block_id),
+            pane_id,
+            command: format!("cmd-{block_id}"),
+            cwd: Some("E:\\repo".to_string()),
+            git_branch: Some("main".to_string()),
+            state: BlockState::Completed { exit_code: Some(0) },
+            started_at_ms: 1_700_000_000_000 + block_id,
+            finished_at_ms: Some(1_700_000_000_500 + block_id),
+            total_lines: line_count,
+            truncated_head_lines: 0,
+            alt_screen_used: false,
+            process: None,
+        },
+        lines,
+    }
+}
+
+#[test]
+fn pane_blocks_budget_guard_drops_oldest_blocks_and_trims_single_huge_block() {
+    let pane_id = PaneId::new();
+    let b1 = make_colorful_block(pane_id, 1, 6, 4);
+    let b2 = make_colorful_block(pane_id, 2, 6, 4);
+    let b3 = make_colorful_block(pane_id, 3, 6, 4);
+
+    // 1. Generous budget keeps all blocks untouched.
+    let full_resp = fit_pane_blocks_response_to_budget(
+        pane_id,
+        vec![b1.clone(), b2.clone(), b3.clone()],
+        None,
+        DEFAULT_MAX_FRAME_SIZE,
+    );
+    match full_resp {
+        ServerResponse::PaneBlocks { blocks, .. } => {
+            assert_eq!(blocks.len(), 3);
+            assert_eq!(blocks[0].summary.id, BlockId(1));
+            assert_eq!(blocks[2].summary.id, BlockId(3));
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // 2. Tight budget fits ~2 blocks -> drops oldest block (b1), keeps chronological [b2, b3].
+    let two_blocks_size = encode_server_message(&ServerMessage::Response {
+        request_id: u64::MAX,
+        response: ServerResponse::PaneBlocks {
+            pane_id,
+            blocks: vec![b2.clone(), b3.clone()],
+            active_block: None,
+        },
+    })
+    .unwrap()
+    .len()
+        - 4;
+    let trimmed_multi = fit_pane_blocks_response_to_budget(
+        pane_id,
+        vec![b1.clone(), b2.clone(), b3.clone()],
+        None,
+        two_blocks_size,
+    );
+    match &trimmed_multi {
+        ServerResponse::PaneBlocks { blocks, .. } => {
+            assert_eq!(blocks.len(), 2);
+            assert_eq!(blocks[0].summary.id, BlockId(2));
+            assert_eq!(blocks[1].summary.id, BlockId(3));
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    let wire = encode_server_message(&ServerMessage::Response {
+        request_id: 77,
+        response: trimmed_multi,
+    })
+    .unwrap();
+    assert!(wire.len() - 4 <= two_blocks_size);
+
+    // 3. Single oversized block trims oldest lines while preserving newest lines & truncated count.
+    let huge_single = make_colorful_block(pane_id, 9, 40, 6);
+    let single_budget = 6_000;
+    let trimmed_single = fit_pane_blocks_response_to_budget(
+        pane_id,
+        vec![huge_single.clone()],
+        None,
+        single_budget,
+    );
+    match &trimmed_single {
+        ServerResponse::PaneBlocks { blocks, .. } => {
+            assert_eq!(blocks.len(), 1);
+            let b = &blocks[0];
+            assert!(!b.lines.is_empty());
+            assert!(b.lines.len() < 40);
+            assert_eq!(b.summary.truncated_head_lines, 40 - b.lines.len());
+            assert!(
+                b.lines.last().unwrap().plain_text().contains("L0039"),
+                "newest line must be preserved when trimming oldest lines"
+            );
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    let single_wire = encode_server_message(&ServerMessage::Response {
+        request_id: 88,
+        response: trimmed_single.clone(),
+    })
+    .unwrap();
+    assert!(single_wire.len() - 4 <= single_budget);
+
+    let mut decoder = FrameDecoder::with_max_frame_size(single_budget);
+    decoder.push(&single_wire);
+    let decoded = decoder.try_decode_server_message().unwrap().unwrap();
+    assert_eq!(
+        decoded,
+        ServerMessage::Response {
+            request_id: 88,
+            response: trimmed_single,
+        }
+    );
+
+    // 4. BlockUpserted event guard also trims single oversized block within budget.
+    let upserted = fit_block_upserted_event_to_budget(pane_id, huge_single, single_budget);
+    let ev_wire = encode_server_message(&ServerMessage::Event(upserted.clone())).unwrap();
+    assert!(ev_wire.len() - 4 <= single_budget);
+    match upserted {
+        ServerEvent::BlockUpserted { block, .. } => {
+            assert!(block.lines.len() < 40);
+            assert_eq!(block.summary.truncated_head_lines, 40 - block.lines.len());
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[test]
+fn pane_blocks_budget_guard_prevents_default_16mib_frame_too_large() {
+    let pane_id = PaneId::new();
+    // 600 wide colorful lines (~200 spans/line) easily exceeds DEFAULT_MAX_FRAME_SIZE (16 MiB).
+    let huge_blocks: Vec<CommandBlock> = (1..=4)
+        .map(|i| make_colorful_block(pane_id, i, 150, 200))
+        .collect();
+
+    let raw_msg = ServerMessage::Response {
+        request_id: 1,
+        response: ServerResponse::PaneBlocks {
+            pane_id,
+            blocks: huge_blocks.clone(),
+            active_block: None,
+        },
+    };
+    assert!(
+        matches!(encode_server_message(&raw_msg), Err(CodecError::FrameTooLarge { .. })),
+        "untrimmed colorful payload must exceed 16 MiB to validate the guard"
+    );
+
+    let guarded = fit_pane_blocks_response_to_budget(
+        pane_id,
+        huge_blocks,
+        None,
+        DEFAULT_MAX_FRAME_SIZE,
+    );
+    let guarded_msg = ServerMessage::Response {
+        request_id: 1,
+        response: guarded,
+    };
+    let wire = encode_server_message(&guarded_msg).unwrap();
+    assert!(wire.len() - 4 <= DEFAULT_MAX_FRAME_SIZE);
+
+    let mut decoder = FrameDecoder::new();
+    decoder.push(&wire);
+    let decoded = decoder.try_decode_server_message().unwrap().unwrap();
+    assert_eq!(decoded, guarded_msg);
 }

@@ -1,8 +1,12 @@
 use crate::ai::detect_terminal_error;
 use crate::ui::ai_panel::render_pane_error_banner;
-use crate::ui::app_view::{ActiveSplitDrag, PaneContextMenu, WmuxApp};
+use crate::ui::app_view::{ActiveSplitDrag, ContextMenuTarget, PaneContextMenu, WmuxApp};
+use crate::ui::icons::{UiIcon, ui_icon};
 use crate::ui::search_bar::render_pane_search_bar;
-use crate::ui::terminal_element::{GridSelection, TerminalCanvas, TerminalMetrics};
+use crate::ui::terminal_element::{
+    BoundsObserverElement, GridSelection, PANE_CANVAS_OUTER_INSET_X_PX, TerminalCanvas,
+    TerminalMetrics, select_line_bounds_in_row, select_word_bounds_in_row,
+};
 use crate::ui::terminal_links::{extract_first_url_from_text, find_url_at_cell};
 use crate::ui::theme::Theme;
 use crate::ui::win32_window;
@@ -55,16 +59,20 @@ impl WmuxApp {
                 let divider = match axis_copy {
                     SplitAxis::Horizontal => div()
                         .id(SharedString::from(format!("div-{tab_id}-{:?}", path)))
-                        .w(px(4.0))
+                        .w(px(5.0))
                         .h_full()
-                        .bg(Theme::border_subtle())
-                        .hover(|s| s.bg(Theme::accent_blue()))
+                        .bg(Theme::bg_canvas())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(Theme::accent_tint()))
                         .cursor(CursorStyle::ResizeLeftRight)
+                        .child(div().w(px(1.0)).h_full().bg(Theme::border_subtle()))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, ev: &MouseDownEvent, window, _| {
                                 let span = f32::from(window.viewport_size().width)
-                                    - if this.sidebar_visible { 248.0 } else { 0.0 };
+                                    - if this.sidebar_visible { 244.0 } else { 0.0 };
                                 this.active_drag = Some(ActiveSplitDrag {
                                     tab_id,
                                     path: divider_path.clone(),
@@ -77,15 +85,19 @@ impl WmuxApp {
                         ),
                     SplitAxis::Vertical => div()
                         .id(SharedString::from(format!("div-{tab_id}-{:?}", path)))
-                        .h(px(4.0))
+                        .h(px(5.0))
                         .w_full()
-                        .bg(Theme::border_subtle())
-                        .hover(|s| s.bg(Theme::accent_blue()))
+                        .bg(Theme::bg_canvas())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(Theme::accent_tint()))
                         .cursor(CursorStyle::ResizeUpDown)
+                        .child(div().h(px(1.0)).w_full().bg(Theme::border_subtle()))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, ev: &MouseDownEvent, window, _| {
-                                let span = f32::from(window.viewport_size().height) - 38.0;
+                                let span = f32::from(window.viewport_size().height) - 42.0;
                                 this.active_drag = Some(ActiveSplitDrag {
                                     tab_id,
                                     path: divider_path.clone(),
@@ -162,7 +174,12 @@ impl WmuxApp {
         });
         let screen = self.screens.get(&pane_id).cloned();
         let agent_status = info.map(|p| p.agent_status).unwrap_or_default();
-        let pane_cwd = info.and_then(|p| p.cwd.clone());
+        let pane_cwd = info
+            .and_then(|p| self.effective_pane_cwd_string(p.workspace_id, Some(pane_id)))
+            .or_else(|| info.and_then(|p| p.cwd.clone()));
+        let compact_pane_cwd = pane_cwd
+            .as_deref()
+            .map(|c| crate::ui::sidebar::format_compact_cwd(Some(c)));
         let hovered_for_pane = self
             .hovered_link
             .as_ref()
@@ -233,28 +250,53 @@ impl WmuxApp {
             })
             .unwrap_or_default();
 
-        let canvas = TerminalCanvas::new(
-            pane_id,
-            screen,
-            self.resolved_font_family.clone(),
-            px(self.config.font_size),
-            self.config.line_height,
-            is_active,
-            self.cursor_blink.is_visible() && !ai_has_keyboard && !search_has_keyboard,
-            self.selection,
-            hovered_for_pane.clone(),
-            if show_terminal_ime {
-                self.ime_preedit.clone()
-            } else {
-                None
-            },
-            self.focus_handle.clone(),
-            cx.entity(),
-            on_metrics,
-        )
-        .with_search_highlights(search_highlights);
-
+        let is_alt_screen = screen.as_ref().is_some_and(|s| s.alt_screen);
+        let view_mode = self.pane_view_mode(pane_id);
+        let running_fullscreen = self
+            .pane_blocks
+            .get(&pane_id)
+            .is_some_and(|b| b.running_fullscreen);
         let show_search_bar = self.search.open && self.search.pane_id == Some(pane_id);
+        let use_block_view = view_mode == wmux_protocol::model::PaneViewMode::Blocks
+            && !is_alt_screen
+            && !running_fullscreen
+            && !show_search_bar;
+
+        let font_family_for_canvas = self.resolved_font_family.clone();
+        let font_size_px = px(self.config.font_size);
+        let line_height_mult = self.config.line_height;
+        let cursor_blink_visible =
+            self.cursor_blink.is_visible() && !ai_has_keyboard && !search_has_keyboard;
+        let selection_opt = self.selection;
+        let hovered_for_canvas = hovered_for_pane.clone();
+        let ime_for_canvas = if show_terminal_ime {
+            self.ime_preedit.clone()
+        } else {
+            None
+        };
+        let focus_handle_clone = self.focus_handle.clone();
+        let app_entity = cx.entity();
+        let screen_for_block = screen.clone();
+        let on_metrics_for_block = Rc::clone(&on_metrics);
+        let make_canvas = move || {
+            TerminalCanvas::new(
+                pane_id,
+                screen,
+                font_family_for_canvas,
+                font_size_px,
+                line_height_mult,
+                is_active,
+                cursor_blink_visible,
+                selection_opt,
+                hovered_for_canvas,
+                ime_for_canvas,
+                focus_handle_clone,
+                app_entity,
+                on_metrics,
+            )
+            .with_search_highlights(search_highlights)
+        };
+
         let search_bar_el = show_search_bar.then(|| {
             render_pane_search_bar(&self.search, self.cursor_blink.is_visible(), cx)
                 .into_any_element()
@@ -263,6 +305,19 @@ impl WmuxApp {
         let err_banner_el = render_pane_error_banner(pane_id, &self.ai, detected_err.as_ref(), cx);
         let active_broadcast = self.active_tab_broadcast_panes();
         let is_broadcasting = active_broadcast.len() >= 2 && active_broadcast.contains(&pane_id);
+        let is_single_pane = self
+            .active_workspace()
+            .and_then(|ws| ws.tabs.iter().find(|t| t.id == tab_id))
+            .is_some_and(|t| {
+                t.layout.zoomed_pane.is_some() || matches!(t.layout.root, SplitNode::Leaf { .. })
+            });
+        // Arc Zen rule: hide the redundant 30px pane header bar when a single pane is in
+        // Blocks mode (its CWD/branch/PTY controls already live in the floating composer).
+        let show_pane_header = !is_single_pane
+            || !use_block_view
+            || is_broadcasting
+            || lifecycle_tag.is_some()
+            || running_fullscreen;
 
         div()
             .id(SharedString::from(format!("pane-{pane_id}")))
@@ -271,127 +326,276 @@ impl WmuxApp {
             .flex()
             .flex_col()
             .bg(Theme::bg_canvas())
-            .border_1()
-            .border_color(if is_broadcasting {
-                Theme::broadcast_border()
-            } else if is_active {
-                Theme::border_focus()
-            } else {
-                Theme::border_subtle()
+            .when(is_broadcasting, |el| {
+                el.border_1().border_color(Theme::broadcast_border())
             })
-            .child(
-                div()
-                    .h(px(26.0))
-                    .w_full()
-                    .px(px(8.0))
-                    .bg(Theme::bg_sidebar())
-                    .border_b_1()
-                    .border_color(Theme::border_subtle())
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
-                                    .rounded(px(3.0))
-                                    .bg(if is_active {
-                                        Theme::accent_blue()
-                                    } else {
-                                        Theme::text_muted()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .whitespace_nowrap()
-                                    .text_color(if is_active {
-                                        Theme::text_primary()
-                                    } else {
-                                        Theme::text_muted()
-                                    })
-                                    .child(title),
-                            )
-                            .when_some(lifecycle_tag, |el, tag| {
-                                el.child(
+            // Crisp 2px top focus indicator bar only when split or broadcasting.
+            .when(!is_single_pane || is_broadcasting, |el| {
+                el.child(
+                    div()
+                        .h(px(2.0))
+                        .w_full()
+                        .flex_shrink_0()
+                        .bg(if is_broadcasting {
+                            Theme::broadcast_border()
+                        } else if is_active {
+                            Theme::accent_blue()
+                        } else {
+                            gpui::hsla(0.0, 0.0, 0.0, 0.0)
+                        }),
+                )
+            })
+            .when(show_pane_header, |el| {
+                el.child(
+                    div()
+                        .h(px(28.0))
+                        .w_full()
+                        .px(px(12.0))
+                        .bg(Theme::bg_canvas())
+                        .border_b_1()
+                        .border_color(Theme::border_subtle())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_color(Theme::status_waiting())
-                                        .child(format!("[{tag}]")),
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded(px(3.0))
+                                        .bg(if is_active {
+                                            Theme::status_completed()
+                                        } else {
+                                            Theme::text_muted()
+                                        }),
                                 )
-                            })
-                            .when(is_broadcasting, |el| {
-                                el.child(
+                                .child(
                                     div()
-                                        .id(SharedString::from(format!("pane-bcast-{pane_id}")))
-                                        .flex_shrink_0()
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
+                                        .whitespace_nowrap()
+                                        .font_weight(if is_active {
+                                            gpui::FontWeight::MEDIUM
+                                        } else {
+                                            gpui::FontWeight::NORMAL
+                                        })
+                                        .text_color(if is_active {
+                                            Theme::text_primary()
+                                        } else {
+                                            Theme::text_muted()
+                                        })
+                                        .child(title),
+                                )
+                                .when_some(compact_pane_cwd, |el, dir| {
+                                    el.child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .px(px(7.0))
+                                            .py(px(1.5))
+                                            .rounded(px(5.0))
+                                            .bg(Theme::bg_card())
+                                            .text_color(if is_active {
+                                                Theme::text_secondary()
+                                            } else {
+                                                Theme::text_muted()
+                                            })
+                                            .child(dir),
+                                    )
+                                })
+                                .when_some(lifecycle_tag, |el, tag| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(Theme::status_waiting())
+                                            .child(format!("[{tag}]")),
+                                    )
+                                })
+                                .when(is_broadcasting, |el| {
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(format!("pane-bcast-{pane_id}")))
+                                            .flex_shrink_0()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .bg(Theme::broadcast_border())
+                                            .text_color(Theme::bg_canvas())
+                                            .font_family(Theme::UI_FONT_FAMILY)
+                                            .text_xs()
+                                            .child("📡 广播中")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_pane_in_broadcast(pane_id, cx);
+                                            })),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .when(
+                                    view_mode == wmux_protocol::model::PaneViewMode::Blocks
+                                        && is_alt_screen,
+                                    |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(Theme::bg_card())
+                                                .text_color(Theme::text_secondary())
+                                                .font_family(Theme::UI_FONT_FAMILY)
+                                                .text_xs()
+                                                .child("TUI 全屏"),
+                                        )
+                                    },
+                                )
+                                .when(running_fullscreen, |el| {
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "pane-exit-full-{pane_id}"
+                                            )))
+                                            .flex_shrink_0()
+                                            .cursor_pointer()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(Theme::accent_blue())
+                                            .text_color(Theme::bg_canvas())
+                                            .font_family(Theme::UI_FONT_FAMILY)
+                                            .text_xs()
+                                            .child("回到卡片流")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(entry) =
+                                                    this.pane_blocks.get_mut(&pane_id)
+                                                {
+                                                    entry.running_fullscreen = false;
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("pane-mode-{pane_id}")))
                                         .cursor_pointer()
-                                        .bg(Theme::broadcast_border())
-                                        .text_color(Theme::bg_canvas())
-                                        .font_family("Microsoft YaHei UI")
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(if view_mode == wmux_protocol::model::PaneViewMode::Blocks {
+                                            Theme::accent_tint()
+                                        } else {
+                                            Theme::bg_card()
+                                        })
+                                        .text_color(
+                                            if view_mode == wmux_protocol::model::PaneViewMode::Blocks {
+                                                Theme::accent_blue()
+                                            } else {
+                                                Theme::text_secondary()
+                                            },
+                                        )
+                                        .hover(|s| {
+                                            s.bg(Theme::bg_card_hover())
+                                                .text_color(Theme::text_primary())
+                                        })
+                                        .font_family(Theme::UI_FONT_FAMILY)
                                         .text_xs()
-                                        .child("📡 广播中")
+                                        .child(
+                                            if view_mode == wmux_protocol::model::PaneViewMode::Blocks {
+                                                "Blocks"
+                                            } else {
+                                                "经典 PTY"
+                                            },
+                                        )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.toggle_pane_in_broadcast(pane_id, cx);
+                                            this.toggle_pane_view_mode(pane_id, cx);
                                         })),
                                 )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("pane-zoom-{pane_id}")))
-                                    .cursor_pointer()
-                                    .px(px(2.0))
-                                    .text_color(Theme::text_muted())
-                                    .hover(|s| s.text_color(Theme::text_primary()))
-                                    .child("⤢")
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        this.bridge
-                                            .send(ClientRequest::ToggleZoom { tab_id, pane_id });
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("pane-close-{pane_id}")))
-                                    .cursor_pointer()
-                                    .px(px(2.0))
-                                    .text_color(Theme::text_muted())
-                                    .hover(|s| s.text_color(Theme::status_error()))
-                                    .child("×")
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        this.bridge.send(ClientRequest::ClosePane { pane_id });
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("pane-zoom-{pane_id}")))
+                                        .cursor_pointer()
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .rounded(px(5.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .hover(|s| s.bg(Theme::bg_card_hover()))
+                                        .child(ui_icon(UiIcon::Maximize, 11.5, Theme::text_muted()))
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            this.bridge
+                                                .send(ClientRequest::ToggleZoom { tab_id, pane_id });
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("pane-close-{pane_id}")))
+                                        .cursor_pointer()
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .rounded(px(5.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .hover(|s| s.bg(Theme::status_error_tint()))
+                                        .child(ui_icon(UiIcon::Close, 12.0, Theme::text_muted()))
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            this.bridge.send(ClientRequest::ClosePane { pane_id });
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            .child(if use_block_view {
+                let vp_for_observer = Rc::clone(&self.pane_viewport_sizes);
+                let vp_for_slice = Rc::clone(&self.pane_viewport_sizes);
+                let block_body = self.render_block_pane_body(
+                    pane_id,
+                    screen_for_block,
+                    is_active,
+                    on_metrics_for_block,
+                    |start_row, bg| {
+                        make_canvas().with_live_slice(start_row, bg, Rc::clone(&vp_for_slice))
+                    },
+                    cx,
+                );
                 div()
-                    .id(SharedString::from(format!("pane-body-{pane_id}")))
-                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .overflow_hidden()
+                    .child(BoundsObserverElement::fill(block_body, move |b| {
+                        vp_for_observer.borrow_mut().insert(pane_id, b.size);
+                    }))
+                    .into_any_element()
+            } else {
+                let vp_for_observer = Rc::clone(&self.pane_viewport_sizes);
+                let canvas = make_canvas();
+                let classic_body = div()
+                    .id(SharedString::from(format!("pane-body-{pane_id}")))
+                    .relative()
+                    .size_full()
+                    .px(px(PANE_CANVAS_OUTER_INSET_X_PX))
                     .overflow_hidden()
                     .cursor(if hovered_for_pane.is_some() {
                         CursorStyle::PointingHand
@@ -404,19 +608,53 @@ impl WmuxApp {
                             window.focus(&this.focus_handle);
                             this.ai.unfocus_input();
                             this.search.input_focused = false;
+                            this.reorder_drag = None;
+                            this.active_drag = None;
+                            this.ai.resizing_sidebar = None;
                             this.reset_cursor_blink();
                             this.context_menu = None;
                             this.had_selection_before_click =
                                 this.selection.is_some_and(|s| s.start != s.end);
-                            this.bridge.send(ClientRequest::FocusPane { pane_id });
-                            if let Some(cell) = this.point_to_cell(pane_id, ev.position) {
-                                this.selecting_pane = Some(pane_id);
-                                this.selection = Some(GridSelection {
-                                    pane_id,
-                                    start: cell,
-                                    end: cell,
-                                });
+                            if !is_active {
+                                this.bridge.send(ClientRequest::FocusPane { pane_id });
+                            }
+                            if let Some((col, row)) = this.point_to_cell(pane_id, ev.position) {
+                                if ev.click_count >= 3 {
+                                    this.selecting_pane = None;
+                                    this.selection = this
+                                        .screens
+                                        .get(&pane_id)
+                                        .and_then(|scr| scr.rows_data.get(row))
+                                        .and_then(|row_cells| select_line_bounds_in_row(row_cells))
+                                        .map(|(sc, ec)| GridSelection {
+                                            pane_id,
+                                            start: (sc, row),
+                                            end: (ec, row),
+                                        });
+                                } else if ev.click_count == 2 {
+                                    this.selecting_pane = None;
+                                    this.selection = this
+                                        .screens
+                                        .get(&pane_id)
+                                        .and_then(|scr| scr.rows_data.get(row))
+                                        .and_then(|row_cells| {
+                                            select_word_bounds_in_row(row_cells, col)
+                                        })
+                                        .map(|(sc, ec)| GridSelection {
+                                            pane_id,
+                                            start: (sc, row),
+                                            end: (ec, row),
+                                        });
+                                } else {
+                                    this.selecting_pane = Some(pane_id);
+                                    this.selection = Some(GridSelection {
+                                        pane_id,
+                                        start: (col, row),
+                                        end: (col, row),
+                                    });
+                                }
                             } else {
+                                this.selecting_pane = None;
                                 this.selection = None;
                             }
                             cx.notify();
@@ -426,8 +664,14 @@ impl WmuxApp {
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                             window.focus(&this.focus_handle);
+                            this.reorder_drag = None;
+                            this.active_drag = None;
+                            this.ai.resizing_sidebar = None;
+                            this.selecting_pane = None;
                             this.reset_cursor_blink();
-                            this.bridge.send(ClientRequest::FocusPane { pane_id });
+                            if !is_active {
+                                this.bridge.send(ClientRequest::FocusPane { pane_id });
+                            }
                             let clicked_url = this
                                 .point_to_cell(pane_id, ev.position)
                                 .and_then(|(c, r)| {
@@ -440,11 +684,11 @@ impl WmuxApp {
                                     this.extract_selected_text()
                                         .and_then(|t| extract_first_url_from_text(&t))
                                 });
-                            this.context_menu = Some(PaneContextMenu {
+                            this.context_menu = Some(ContextMenuTarget::Pane(PaneContextMenu {
                                 pane_id,
                                 position: ev.position,
                                 url: clicked_url,
-                            });
+                            }));
                             cx.notify();
                         }),
                     )
@@ -496,7 +740,7 @@ impl WmuxApp {
                                             .rounded(px(4.0))
                                             .cursor_pointer()
                                             .bg(Theme::accent_blue())
-                                            .font_family("Microsoft YaHei UI")
+                                            .font_family(Theme::UI_FONT_FAMILY)
                                             .text_xs()
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(Theme::bg_canvas())
@@ -520,7 +764,7 @@ impl WmuxApp {
                                                 .cursor_pointer()
                                                 .bg(Theme::bg_card_active())
                                                 .hover(|s| s.bg(Theme::bg_card_hover()))
-                                                .font_family("Microsoft YaHei UI")
+                                                .font_family(Theme::UI_FONT_FAMILY)
                                                 .text_xs()
                                                 .text_color(Theme::accent_blue())
                                                 .child("打开链接")
@@ -547,7 +791,7 @@ impl WmuxApp {
                                             .cursor_pointer()
                                             .bg(Theme::bg_card_active())
                                             .hover(|s| s.bg(Theme::bg_card_hover()))
-                                            .font_family("Microsoft YaHei UI")
+                                            .font_family(Theme::UI_FONT_FAMILY)
                                             .text_xs()
                                             .text_color(Theme::text_primary())
                                             .child("✦ 问 AI")
@@ -576,14 +820,23 @@ impl WmuxApp {
                                 .bg(Theme::bg_modal())
                                 .border_1()
                                 .border_color(Theme::border_kbd())
-                                .font_family("Microsoft YaHei UI")
+                                .font_family(Theme::UI_FONT_FAMILY)
                                 .text_xs()
                                 .text_color(Theme::accent_blue())
                                 .child(format!("单击跳转浏览器: {preview}")),
                         )
                     })
-                    .when_some(search_bar_el, |body_el, bar| body_el.child(bar)),
-            )
+                    .when_some(search_bar_el, |body_el, bar| body_el.child(bar));
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(BoundsObserverElement::fill(classic_body, move |b| {
+                        vp_for_observer.borrow_mut().insert(pane_id, b.size);
+                    }))
+                    .into_any_element()
+            })
             .when_some(err_banner_el, |el, banner| el.child(banner))
             .when_some(pane_cwd, |el, _| el)
     }

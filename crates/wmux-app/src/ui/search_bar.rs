@@ -339,7 +339,7 @@ pub fn render_pane_search_bar(
                 .flex_row()
                 .items_center()
                 .overflow_hidden()
-                .font_family("Microsoft YaHei UI")
+                .font_family(Theme::UI_FONT_FAMILY)
                 .text_xs()
                 .text_color(if search.query.is_empty() {
                     Theme::text_muted()
@@ -376,7 +376,7 @@ pub fn render_pane_search_bar(
         )
         .child(
             div()
-                .font_family("Microsoft YaHei UI")
+                .font_family(Theme::UI_FONT_FAMILY)
                 .text_xs()
                 .text_color(if has_err {
                     Theme::status_error()

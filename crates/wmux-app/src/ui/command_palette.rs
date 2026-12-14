@@ -1,6 +1,7 @@
 use crate::config::AppAction;
 use crate::ui::ai_session::char_to_byte;
 use crate::ui::app_view::WmuxApp;
+use crate::ui::icons::{UiIcon, ui_icon};
 use crate::ui::theme::{Theme, ThemeId};
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -329,10 +330,11 @@ pub fn render_command_palette_modal(
             div()
                 .id("command-palette-card")
                 .w(px(580.0))
-                .rounded(px(10.0))
+                .rounded(px(14.0))
                 .bg(Theme::bg_modal())
                 .border_1()
-                .border_color(Theme::border_focus())
+                .border_color(Theme::border_strong())
+                .shadow(Theme::shadow_modal())
                 .overflow_hidden()
                 .flex()
                 .flex_col()
@@ -343,20 +345,14 @@ pub fn render_command_palette_modal(
                     div()
                         .w_full()
                         .px(px(14.0))
-                        .py(px(10.0))
+                        .py(px(11.0))
                         .border_b_1()
                         .border_color(Theme::border_subtle())
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(Theme::accent_blue())
-                                .child(">"),
-                        )
+                        .gap(px(10.0))
+                        .child(ui_icon(UiIcon::Search, 15.0, Theme::accent_blue()))
                         .child(
                             div()
                                 .flex_1()
@@ -371,7 +367,7 @@ pub fn render_command_palette_modal(
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .font_family("Microsoft YaHei UI")
+                                .font_family(Theme::UI_FONT_FAMILY)
                                 .text_sm()
                                 .text_color(if palette.query.is_empty() {
                                     Theme::text_muted()
@@ -403,7 +399,7 @@ pub fn render_command_palette_modal(
                         )
                         .child(
                             div()
-                                .font_family("Microsoft YaHei UI")
+                                .font_family(Theme::UI_FONT_FAMILY)
                                 .text_xs()
                                 .text_color(Theme::text_muted())
                                 .child("↑↓ 选择 · Enter 执行 · Esc 关闭"),
@@ -424,7 +420,7 @@ pub fn render_command_palette_modal(
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .font_family("Microsoft YaHei UI")
+                                    .font_family(Theme::UI_FONT_FAMILY)
                                     .text_xs()
                                     .text_color(Theme::text_muted())
                                     .child("无匹配命令或工作区"),
@@ -482,7 +478,7 @@ pub fn render_command_palette_modal(
                                                 )
                                                 .child(
                                                     div()
-                                                        .font_family("Microsoft YaHei UI")
+                                                        .font_family(Theme::UI_FONT_FAMILY)
                                                         .text_xs()
                                                         .font_weight(if is_sel {
                                                             FontWeight::SEMIBOLD
@@ -496,7 +492,7 @@ pub fn render_command_palette_modal(
                                                 .when(!entry.subtitle.is_empty(), |el| {
                                                     el.child(
                                                         div()
-                                                            .font_family("Microsoft YaHei UI")
+                                                            .font_family(Theme::UI_FONT_FAMILY)
                                                             .text_xs()
                                                             .text_color(Theme::text_muted())
                                                             .whitespace_nowrap()

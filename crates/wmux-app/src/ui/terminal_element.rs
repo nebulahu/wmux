@@ -3,13 +3,22 @@ use crate::ui::search_bar::VisibleSearchHighlight;
 use crate::ui::terminal_links::DetectedUrl;
 use crate::ui::theme::Theme;
 use gpui::{
-    App, Bounds, Element, ElementId, ElementInputHandler, Entity, FocusHandle, Font, FontStyle,
-    FontWeight, GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Point,
-    SharedString, Size, Style, TextRun, UnderlineStyle, Window, fill, outline, px,
+    AnyElement, App, Bounds, Display, Element, ElementId, ElementInputHandler, Entity, FlexDirection,
+    FocusHandle, Font, FontStyle, FontWeight, GlobalElementId, InspectorElementId, IntoElement,
+    LayoutId, Pixels, Point, SharedString, Size, Style, TextRun, UnderlineStyle, Window, fill,
+    outline, px,
 };
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use wmux_protocol::model::{PaneId, Rgb, TerminalCell, TerminalScreen};
+
+/// Shared horizontal outer inset (each side, in logical px) around `TerminalCanvas`
+/// across Prompt Dock (`8px` margin + `1px` border), Running Card (`8px` list padding + `1px` border),
+/// and Alt-Screen/Classic pane body (`9px` horizontal padding), ensuring identical PTY `cols`
+/// across idle -> running -> alt-screen transitions with zero resize thrashing.
+pub const PANE_CANVAS_OUTER_INSET_X_PX: f32 = 9.0;
 
 const MONOSPACE_FONT_FALLBACKS: &[&str] = &[
     "Cascadia Mono",
@@ -143,6 +152,296 @@ pub fn compute_terminal_metrics_scaled(
     }
 }
 
+pub type PaneViewportMap = Rc<RefCell<HashMap<PaneId, Size<Pixels>>>>;
+
+/// Measures `'M'` and `'0'` glyph advances for the resolved monospace font in GPUI.
+pub fn measure_terminal_font_advances(
+    font_family: SharedString,
+    font_size: Pixels,
+    window: &mut Window,
+) -> (Option<f32>, Option<f32>) {
+    let base_font = make_font(font_family, false, false);
+    let font_id = window.text_system().resolve_font(&base_font);
+    let measured_m = window
+        .text_system()
+        .advance(font_id, font_size, 'M')
+        .ok()
+        .map(|s| f32::from(s.width));
+    let measured_zero = window
+        .text_system()
+        .advance(font_id, font_size, '0')
+        .ok()
+        .map(|s| f32::from(s.width));
+    (measured_m, measured_zero)
+}
+
+/// Computes the pane's true PTY `(cols, rows)` from the full pane body viewport dimensions
+/// (subtracting `PANE_CANVAS_OUTER_INSET_X_PX` on both sides) so Blocks mode (Prompt Dock /
+/// Running Card) and Alt-Screen / Classic mode always compute identical PTY grid sizes.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_pty_grid_from_viewport(
+    viewport_width: f32,
+    viewport_height: f32,
+    font_size: f32,
+    line_height_mult: f32,
+    measured_m_advance: Option<f32>,
+    measured_zero_advance: Option<f32>,
+    scale_factor: f32,
+) -> (u16, u16) {
+    let canvas_width = (viewport_width - PANE_CANVAS_OUTER_INSET_X_PX * 2.0).max(16.0);
+    let m = compute_terminal_metrics_scaled(
+        0.0,
+        0.0,
+        canvas_width,
+        viewport_height,
+        font_size,
+        line_height_mult,
+        measured_m_advance,
+        measured_zero_advance,
+        scale_factor,
+    );
+    (m.cols, m.rows)
+}
+
+/// Lightweight wrapper element that reports its laid-out `Bounds<Pixels>` during `prepaint`
+/// *before* prepainting its child, used both to measure the full pane viewport for PTY sizing
+/// and to measure actual rendered heights of virtualized Block cards.
+pub struct BoundsObserverElement {
+    child: AnyElement,
+    fill_height: bool,
+    on_bounds: Box<dyn FnMut(Bounds<Pixels>)>,
+}
+
+impl BoundsObserverElement {
+    pub fn fill(
+        child: impl IntoElement,
+        on_bounds: impl FnMut(Bounds<Pixels>) + 'static,
+    ) -> Self {
+        Self {
+            child: child.into_any_element(),
+            fill_height: true,
+            on_bounds: Box::new(on_bounds),
+        }
+    }
+
+    pub fn auto_height(
+        child: impl IntoElement,
+        on_bounds: impl FnMut(Bounds<Pixels>) + 'static,
+    ) -> Self {
+        Self {
+            child: child.into_any_element(),
+            fill_height: false,
+            on_bounds: Box::new(on_bounds),
+        }
+    }
+}
+
+impl IntoElement for BoundsObserverElement {
+    type Element = Self;
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for BoundsObserverElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let child_layout = self.child.request_layout(window, cx);
+        let mut style = Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            flex_shrink: if self.fill_height { 1.0 } else { 0.0 },
+            ..Style::default()
+        };
+        style.size.width = gpui::relative(1.0).into();
+        if self.fill_height {
+            style.size.height = gpui::relative(1.0).into();
+        }
+        (window.request_layout(style, [child_layout], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        (self.on_bounds)(bounds);
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+/// Hosts the Warp Command Input Editor dock in GPUI when no live `TerminalCanvas` is mounted:
+/// 1. Registers `ElementInputHandler` during `paint` (when `is_active`) so printable keys and
+///    Win32 CJK IME compositions deliver into `WmuxApp::replace_text_in_range` / `bounds_for_range`.
+/// 2. Computes true PTY `(cols, rows)` from `pty_viewport_sizes` during `prepaint` and reports
+///    `on_metrics` so resizing the window while idle in Warp Editor mode keeps ConPTY sized
+///    identically to Running Card and Alt-Screen views without resize thrashing.
+pub struct WarpInputHostElement {
+    child: AnyElement,
+    pane_id: PaneId,
+    font_family: SharedString,
+    font_size: Pixels,
+    line_height_mult: f32,
+    is_active: bool,
+    focus_handle: FocusHandle,
+    app_entity: Entity<WmuxApp>,
+    pty_viewport_sizes: PaneViewportMap,
+    on_metrics: Rc<dyn Fn(PaneId, TerminalMetrics)>,
+}
+
+impl WarpInputHostElement {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        child: impl IntoElement,
+        pane_id: PaneId,
+        font_family: SharedString,
+        font_size: Pixels,
+        line_height_mult: f32,
+        is_active: bool,
+        focus_handle: FocusHandle,
+        app_entity: Entity<WmuxApp>,
+        pty_viewport_sizes: PaneViewportMap,
+        on_metrics: Rc<dyn Fn(PaneId, TerminalMetrics)>,
+    ) -> Self {
+        Self {
+            child: child.into_any_element(),
+            pane_id,
+            font_family,
+            font_size,
+            line_height_mult,
+            is_active,
+            focus_handle,
+            app_entity,
+            pty_viewport_sizes,
+            on_metrics,
+        }
+    }
+}
+
+impl IntoElement for WarpInputHostElement {
+    type Element = Self;
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for WarpInputHostElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let child_layout = self.child.request_layout(window, cx);
+        let mut style = Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            flex_shrink: 0.0,
+            ..Style::default()
+        };
+        style.size.width = gpui::relative(1.0).into();
+        (window.request_layout(style, [child_layout], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        if let Some(vp_size) = self.pty_viewport_sizes.borrow().get(&self.pane_id).copied()
+            && f32::from(vp_size.width) > 1.0
+            && f32::from(vp_size.height) > 1.0
+        {
+            let (measured_m, measured_zero) =
+                measure_terminal_font_advances(self.font_family.clone(), self.font_size, window);
+            let canvas_width =
+                (f32::from(vp_size.width) - PANE_CANVAS_OUTER_INSET_X_PX * 2.0).max(16.0);
+            let metrics = compute_terminal_metrics_scaled(
+                f32::from(bounds.origin.x),
+                f32::from(bounds.origin.y),
+                canvas_width,
+                f32::from(vp_size.height),
+                f32::from(self.font_size),
+                self.line_height_mult,
+                measured_m,
+                measured_zero,
+                window.scale_factor(),
+            );
+            (self.on_metrics)(self.pane_id, metrics);
+        }
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.is_active {
+            window.handle_input(
+                &self.focus_handle,
+                ElementInputHandler::new(bounds, self.app_entity.clone()),
+                cx,
+            );
+        }
+        self.child.paint(window, cx);
+    }
+}
+
 /// Stroke weights (`0` = none, `1` = light, `2` = heavy) along the four arms of a box-drawing cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoxStrokes {
@@ -219,9 +518,30 @@ pub fn box_drawing_strokes(ch: char) -> Option<BoxStrokes> {
     })
 }
 
+/// Sanitizes control characters, BiDi/zero-width formatters, and self-painted box-drawing glyphs
+/// so DirectWrite never hits control-char newlines or non-monotonic cluster panics in `gpui`.
+fn sanitize_terminal_cell_char(ch: char) -> char {
+    if ch == '\0'
+        || ch.is_control()
+        || matches!(
+            ch,
+            '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+        )
+        || box_drawing_strokes(ch).is_some()
+    {
+        ' '
+    } else {
+        ch
+    }
+}
+
 /// Splits a terminal row into cell-anchored narrow and wide segments so every
-/// narrow glyph aligns to `origin.x + col * cell_width` and CJK wide glyphs
-/// never shift subsequent columns or the cursor.
+/// narrow glyph aligns to `origin.x + col * cell_width` and CJK/non-ASCII glyphs
+/// never shift subsequent columns or trigger multi-char DirectWrite cluster panics.
 pub fn build_row_segments(row: &[TerminalCell]) -> Vec<RowSegment> {
     let mut segments: Vec<RowSegment> = Vec::new();
     let mut current: Option<RowSegment> = None;
@@ -230,20 +550,16 @@ pub fn build_row_segments(row: &[TerminalCell]) -> Vec<RowSegment> {
         if cell.flags.wide_spacer {
             continue;
         }
-        let ch = if cell.ch == '\0' || box_drawing_strokes(cell.ch).is_some() {
-            ' '
-        } else {
-            cell.ch
-        };
+        let ch = sanitize_terminal_cell_char(cell.ch);
         let ch_len = ch.len_utf8();
 
-        if cell.flags.wide {
+        if cell.flags.wide || !ch.is_ascii() {
             if let Some(seg) = current.take() {
                 segments.push(seg);
             }
             segments.push(RowSegment {
                 start_col: col,
-                wide: true,
+                wide: cell.flags.wide,
                 text: ch.to_string(),
                 runs: vec![RowStyleRun {
                     byte_len: ch_len,
@@ -374,6 +690,91 @@ impl GridSelection {
     }
 }
 
+fn is_terminal_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '/' | '.' | ':' | '\\' | '@' | '~')
+}
+
+/// Computes inclusive `(start_col, end_col)` bounds of the token under `col` for double-click selection
+/// (supports Git branch names like `codex/fix-azyv-1489-supergroup`, paths, and identifiers).
+pub fn select_word_bounds_in_row(row: &[TerminalCell], col: usize) -> Option<(usize, usize)> {
+    if row.is_empty() {
+        return None;
+    }
+    let mut idx = col.min(row.len() - 1);
+    if row[idx].flags.wide_spacer && idx > 0 {
+        idx -= 1;
+    }
+    let ch = row[idx].ch;
+    if ch == '\0' || ch.is_whitespace() {
+        return None;
+    }
+    let match_word = is_terminal_word_char(ch);
+    let matches_kind = |c: char| -> bool {
+        if c == '\0' || c.is_whitespace() {
+            false
+        } else if match_word {
+            is_terminal_word_char(c)
+        } else {
+            !is_terminal_word_char(c)
+        }
+    };
+
+    let mut start = idx;
+    while start > 0 {
+        let prev = start - 1;
+        if row[prev].flags.wide_spacer {
+            if prev > 0 && matches_kind(row[prev - 1].ch) {
+                start = prev - 1;
+                continue;
+            }
+            break;
+        }
+        if matches_kind(row[prev].ch) {
+            start = prev;
+        } else {
+            break;
+        }
+    }
+
+    let mut end = idx;
+    if row[end].flags.wide && end + 1 < row.len() && row[end + 1].flags.wide_spacer {
+        end += 1;
+    }
+    while end + 1 < row.len() {
+        let next = end + 1;
+        if row[next].flags.wide_spacer {
+            end = next;
+            continue;
+        }
+        if matches_kind(row[next].ch) {
+            end = next;
+            if row[end].flags.wide && end + 1 < row.len() && row[end + 1].flags.wide_spacer {
+                end += 1;
+            }
+        } else {
+            break;
+        }
+    }
+
+    Some((start, end))
+}
+
+/// Computes inclusive `(start_col, end_col)` bounds of non-whitespace content in `row` for triple-click selection.
+pub fn select_line_bounds_in_row(row: &[TerminalCell]) -> Option<(usize, usize)> {
+    let first = row
+        .iter()
+        .position(|c| !c.flags.wide_spacer && c.ch != '\0' && !c.ch.is_whitespace())?;
+    let last = row
+        .iter()
+        .rposition(|c| !c.flags.wide_spacer && c.ch != '\0' && !c.ch.is_whitespace())?;
+    let end = if row[last].flags.wide && last + 1 < row.len() && row[last + 1].flags.wide_spacer {
+        last + 1
+    } else {
+        last
+    };
+    Some((first, end))
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct TerminalMetrics {
     pub origin: Point<Pixels>,
@@ -398,6 +799,9 @@ pub struct TerminalCanvas {
     focus_handle: FocusHandle,
     app_entity: Entity<WmuxApp>,
     on_metrics: Rc<dyn Fn(PaneId, TerminalMetrics)>,
+    row_slice_start: Option<usize>,
+    pty_viewport_sizes: Option<PaneViewportMap>,
+    canvas_bg: Option<gpui::Hsla>,
 }
 
 impl TerminalCanvas {
@@ -432,11 +836,29 @@ impl TerminalCanvas {
             focus_handle,
             app_entity,
             on_metrics,
+            row_slice_start: None,
+            pty_viewport_sizes: None,
+            canvas_bg: None,
         }
     }
 
     pub fn with_search_highlights(mut self, highlights: Vec<VisibleSearchHighlight>) -> Self {
         self.search_highlights = highlights;
+        self
+    }
+
+    /// Renders only the live slice starting at `start_row` (used for Warp Block Running Body
+    /// and Bottom Native PTY Prompt Dock) while deriving true PTY `cols`/`rows` from the
+    /// pane's full viewport dimensions in `pty_viewport_sizes`.
+    pub fn with_live_slice(
+        mut self,
+        start_row: usize,
+        canvas_bg: gpui::Hsla,
+        pty_viewport_sizes: PaneViewportMap,
+    ) -> Self {
+        self.row_slice_start = Some(start_row);
+        self.canvas_bg = Some(canvas_bg);
+        self.pty_viewport_sizes = Some(pty_viewport_sizes);
         self
     }
 }
@@ -482,20 +904,10 @@ impl Element for TerminalCanvas {
         window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
-        let base_font = make_font(self.font_family.clone(), false, false);
-        let font_id = window.text_system().resolve_font(&base_font);
-        let measured_m = window
-            .text_system()
-            .advance(font_id, self.font_size, 'M')
-            .ok()
-            .map(|s| f32::from(s.width));
-        let measured_zero = window
-            .text_system()
-            .advance(font_id, self.font_size, '0')
-            .ok()
-            .map(|s| f32::from(s.width));
+        let (measured_m, measured_zero) =
+            measure_terminal_font_advances(self.font_family.clone(), self.font_size, window);
 
-        let metrics = compute_terminal_metrics_scaled(
+        let mut metrics = compute_terminal_metrics_scaled(
             f32::from(bounds.origin.x),
             f32::from(bounds.origin.y),
             f32::from(bounds.size.width),
@@ -506,6 +918,23 @@ impl Element for TerminalCanvas {
             measured_zero,
             window.scale_factor(),
         );
+        if let Some(vp_map) = &self.pty_viewport_sizes
+            && let Some(vp_size) = vp_map.borrow().get(&self.pane_id).copied()
+            && f32::from(vp_size.width) > 1.0
+            && f32::from(vp_size.height) > 1.0
+        {
+            let (pty_cols, pty_rows) = compute_pty_grid_from_viewport(
+                f32::from(vp_size.width),
+                f32::from(vp_size.height),
+                f32::from(self.font_size),
+                self.line_height_mult,
+                measured_m,
+                measured_zero,
+                window.scale_factor(),
+            );
+            metrics.cols = pty_cols;
+            metrics.rows = pty_rows;
+        }
         (self.on_metrics)(self.pane_id, metrics);
         Some(metrics)
     }
@@ -521,7 +950,10 @@ impl Element for TerminalCanvas {
         cx: &mut App,
     ) {
         // Paint terminal background canvas.
-        window.paint_quad(fill(bounds, Theme::bg_canvas()));
+        window.paint_quad(fill(
+            bounds,
+            self.canvas_bg.unwrap_or_else(Theme::bg_canvas),
+        ));
 
         if self.is_active {
             window.handle_input(
@@ -542,10 +974,15 @@ impl Element for TerminalCanvas {
         let cell_w = metrics.cell_width;
         let line_h = metrics.line_height;
         let origin = metrics.origin;
+        let start_row = self
+            .row_slice_start
+            .unwrap_or(0)
+            .min(screen.rows_data.len());
 
         // 1. Paint non-default cell backgrounds and active selection highlights.
-        for (row_idx, row) in screen.rows_data.iter().enumerate() {
-            let y = origin.y + line_h * row_idx as f32;
+        for (vis_idx, row) in screen.rows_data[start_row..].iter().enumerate() {
+            let row_idx = start_row + vis_idx;
+            let y = origin.y + line_h * vis_idx as f32;
             if y + line_h > bounds.bottom() + px(2.0) {
                 break;
             }
@@ -587,7 +1024,11 @@ impl Element for TerminalCanvas {
 
         // 1b. Paint visible search match highlights across matched cells.
         for hl in &self.search_highlights {
-            let y = origin.y + line_h * hl.row as f32;
+            if (hl.row as usize) < start_row {
+                continue;
+            }
+            let vis_row = hl.row as usize - start_row;
+            let y = origin.y + line_h * vis_row as f32;
             if y + line_h > bounds.bottom() + px(2.0) || hl.end_col <= hl.start_col {
                 continue;
             }
@@ -604,8 +1045,9 @@ impl Element for TerminalCanvas {
         }
 
         // 2. Paint text lines with cell-anchored DirectWrite shaping & CJK fallback.
-        for (row_idx, row) in screen.rows_data.iter().enumerate() {
-            let y = origin.y + line_h * row_idx as f32;
+        for (vis_idx, row) in screen.rows_data[start_row..].iter().enumerate() {
+            let row_idx = start_row + vis_idx;
+            let y = origin.y + line_h * vis_idx as f32;
             if y + line_h > bounds.bottom() + px(2.0) {
                 break;
             }
@@ -747,39 +1189,56 @@ impl Element for TerminalCanvas {
         }
 
         // 3. Paint cursor.
-        if screen.cursor.visible && screen.display_offset == 0 {
+        if screen.cursor.visible
+            && screen.display_offset == 0
+            && (screen.cursor.row as usize) >= start_row
+        {
             let max_col = screen.cols.saturating_sub(1);
+            let max_row = screen.rows.saturating_sub(1);
             let cursor_col = screen.cursor.col.min(max_col);
+            let cursor_row = screen.cursor.row.min(max_row).saturating_sub(start_row as u16);
             let cx_px = origin.x + cell_w * cursor_col as f32;
-            let cy_px = origin.y + line_h * screen.cursor.row as f32;
-            if self.is_active {
-                if self.cursor_blink_visible {
+            let cy_px = origin.y + line_h * cursor_row as f32;
+            if cy_px + line_h <= bounds.bottom() + px(2.0) {
+                if self.is_active {
+                    if self.cursor_blink_visible {
+                        let cursor_bounds = Bounds::new(
+                            Point::new(cx_px, cy_px + px(1.0)),
+                            Size::new(px(2.5), line_h - px(2.0)),
+                        );
+                        window.paint_quad(fill(cursor_bounds, Theme::accent_blue()));
+                    }
+                } else {
                     let cursor_bounds = Bounds::new(
                         Point::new(cx_px, cy_px + px(1.0)),
-                        Size::new(px(2.5), line_h - px(2.0)),
+                        Size::new(cell_w, line_h - px(2.0)),
                     );
-                    window.paint_quad(fill(cursor_bounds, Theme::accent_blue()));
+                    window.paint_quad(outline(
+                        cursor_bounds,
+                        Theme::text_muted(),
+                        gpui::BorderStyle::Solid,
+                    ));
                 }
-            } else {
-                let cursor_bounds = Bounds::new(
-                    Point::new(cx_px, cy_px + px(1.0)),
-                    Size::new(cell_w, line_h - px(2.0)),
-                );
-                window.paint_quad(outline(
-                    cursor_bounds,
-                    Theme::text_muted(),
-                    gpui::BorderStyle::Solid,
-                ));
             }
         }
 
         // 4. Paint active IME composition overlay right at cursor position.
         if self.is_active
-            && let Some(preedit) = &self.ime_preedit
-            && !preedit.is_empty()
+            && (screen.cursor.row as usize) >= start_row
+            && let Some(raw_preedit) = &self.ime_preedit
         {
-            let cx_px = origin.x + cell_w * screen.cursor.col as f32;
-            let cy_px = origin.y + line_h * screen.cursor.row as f32;
+            let preedit: String = raw_preedit
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            if preedit.is_empty() {
+                return;
+            }
+            let max_col = screen.cols.saturating_sub(1);
+            let max_row = screen.rows.saturating_sub(1);
+            let vis_cursor_row = screen.cursor.row.min(max_row).saturating_sub(start_row as u16);
+            let cx_px = origin.x + cell_w * screen.cursor.col.min(max_col) as f32;
+            let cy_px = origin.y + line_h * vis_cursor_row as f32;
             let run = TextRun {
                 len: preedit.len(),
                 font: make_font(self.font_family.clone(), false, false),
@@ -793,7 +1252,7 @@ impl Element for TerminalCanvas {
                 strikethrough: None,
             };
             let shaped = window.text_system().shape_line(
-                SharedString::from(preedit.clone()),
+                SharedString::from(preedit),
                 self.font_size,
                 &[run],
                 None,
@@ -808,14 +1267,14 @@ impl Element for TerminalCanvas {
     }
 }
 
-fn make_font(family: SharedString, bold: bool, italic: bool) -> Font {
+pub(crate) fn make_font(family: SharedString, bold: bool, italic: bool) -> Font {
     Font {
         family,
-        features: Default::default(),
+        features: gpui::FontFeatures::disable_ligatures(),
         fallbacks: Some(gpui::FontFallbacks::from_fonts(vec![
             "Cascadia Mono".to_string(),
             "Consolas".to_string(),
-            "Microsoft YaHei UI".to_string(),
+            Theme::UI_FONT_FAMILY.to_string(),
             "Segoe UI Emoji".to_string(),
         ])),
         weight: if bold {

@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.7.3"
+    [string]$Version = "0.8.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -49,6 +49,7 @@ $allowedSystemDlls = @(
     "gdi32.dll",
     "icuuc.dll",
     "imm32.dll",
+    "iphlpapi.dll",
     "kernel32.dll",
     "ntdll.dll",
     "ole32.dll",

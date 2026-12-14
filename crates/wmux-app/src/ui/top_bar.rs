@@ -1,7 +1,8 @@
 use crate::config::AppAction;
 use crate::ui::app_view::{ActiveReorderDrag, ReorderDragKind, WmuxApp};
 use crate::ui::bridge::shutdown_background_daemon_once;
-use crate::ui::mission_control::count_attention_panes;
+use crate::ui::icons::{UiIcon, ui_icon};
+use crate::ui::mission_control::count_attention_panes_with_inline;
 use crate::ui::theme::Theme;
 use crate::ui::win32_window;
 use gpui::prelude::FluentBuilder;
@@ -44,49 +45,144 @@ impl WmuxApp {
             .collect();
 
         let prefix_armed = self.keymap.is_prefix_armed();
-        let attention_count = count_attention_panes(&self.state, &self.ai.sessions);
+        let attention_count = count_attention_panes_with_inline(
+            &self.state,
+            &self.ai.sessions,
+            &self.ai.pane_sessions,
+        );
 
         div()
             .id("titlebar")
-            .h(px(38.0))
+            .h(px(40.0))
             .w_full()
-            .bg(Theme::bg_titlebar())
-            .border_b_1()
-            .border_color(Theme::border_subtle())
+            .bg(Theme::bg_shell())
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .pl(px(10.0))
+            .pl(px(12.0))
+            .pr(px(4.0))
             .child(
                 div()
+                    .h_full()
                     .min_w_0()
                     .overflow_hidden()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(
                         div()
                             .id("btn-toggle-sidebar")
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px(px(7.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.0))
+                            .px(px(8.0))
+                            .py(px(4.5))
+                            .rounded(px(8.0))
                             .cursor_pointer()
                             .bg(if self.sidebar_visible {
-                                Theme::bg_card_active()
+                                gpui::hsla(0.0, 0.0, 0.0, 0.0)
                             } else {
-                                Theme::bg_card()
+                                Theme::accent_tint()
                             })
-                            .text_color(Theme::accent_blue())
+                            .hover(|s| s.bg(Theme::bg_card_hover()))
+                            .text_color(Theme::text_primary())
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(
+                                // Miniature geometric `wmux` split-pane logo matching `wmux.ico`.
+                                div()
+                                    .w(px(15.0))
+                                    .h(px(15.0))
+                                    .p(px(2.0))
+                                    .rounded(px(3.5))
+                                    .bg(gpui::rgb(0x0B1220))
+                                    .border_1()
+                                    .border_color(gpui::rgba(0x38BDF888))
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(1.5))
+                                    .child(
+                                        div()
+                                            .w(px(5.0))
+                                            .h_full()
+                                            .rounded(px(1.0))
+                                            .bg(gpui::rgb(0x1E3A5F))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                div()
+                                                    .w(px(2.5))
+                                                    .h(px(2.5))
+                                                    .rounded(px(0.5))
+                                                    .bg(gpui::rgb(0xE0F2FE)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .h_full()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.5))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .w_full()
+                                                    .rounded(px(1.0))
+                                                    .bg(gpui::rgb(0x38BDF8)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .w_full()
+                                                    .rounded(px(1.0))
+                                                    .bg(gpui::rgb(0x34D399)),
+                                            ),
+                                    ),
+                            )
                             .child("wmux")
+                            .child(ui_icon(
+                                UiIcon::Sidebar,
+                                13.0,
+                                if self.sidebar_visible {
+                                    Theme::accent_blue()
+                                } else {
+                                    Theme::text_muted()
+                                },
+                            ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.perform_action(AppAction::ToggleSidebar, cx);
                             })),
+                    )
+                    .child(
+                        div()
+                            .id("btn-titlebar-palette")
+                            .flex_shrink_0()
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .rounded(px(7.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(Theme::bg_card_hover()))
+                            .child(ui_icon(UiIcon::Search, 13.5, Theme::text_muted()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.perform_action(AppAction::CommandPalette, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .w(px(1.0))
+                            .h(px(14.0))
+                            .mx(px(2.0))
+                            .bg(Theme::border_subtle()),
                     )
                     .children(tabs.into_iter().enumerate().map(
                         |(tab_idx, (tab_id, tab_active_ws, title, is_active, has_unread))| {
@@ -97,26 +193,28 @@ impl WmuxApp {
                                     && matches!(d.kind, ReorderDragKind::TopTab { .. })
                                     && d.hover_idx == tab_idx
                             });
+                            let tab_group = SharedString::from(format!("top-tab-grp-{tab_id}"));
                             div()
                                 .id(SharedString::from(format!("tab-{tab_id}")))
+                                .group(tab_group.clone())
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(6.0))
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .rounded(px(6.0))
+                                .px(px(11.0))
+                                .py(px(5.0))
+                                .rounded(px(8.0))
                                 .cursor_pointer()
                                 .bg(if is_active {
-                                    Theme::bg_card_active()
+                                    Theme::bg_card()
                                 } else {
-                                    Theme::bg_titlebar()
+                                    gpui::hsla(0.0, 0.0, 0.0, 0.0)
                                 })
                                 .hover(|s| {
                                     if is_active {
-                                        s.bg(Theme::bg_card_active())
+                                        s.bg(Theme::bg_card())
                                     } else {
                                         s.bg(Theme::bg_card_hover())
                                     }
@@ -125,16 +223,16 @@ impl WmuxApp {
                                 .border_color(if is_drag_target {
                                     Theme::accent_blue()
                                 } else if is_active {
-                                    Theme::border_focus()
+                                    Theme::border_subtle()
                                 } else {
-                                    Theme::bg_titlebar()
+                                    gpui::hsla(0.0, 0.0, 0.0, 0.0)
                                 })
                                 .text_xs()
-                                .when(is_active, |el| el.font_weight(gpui::FontWeight::MEDIUM))
+                                .when(is_active, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
                                 .text_color(if is_active {
                                     Theme::text_primary()
                                 } else {
-                                    Theme::text_secondary()
+                                    Theme::text_muted()
                                 })
                                 .when(!is_active && has_unread, |el| {
                                     el.child(
@@ -193,10 +291,19 @@ impl WmuxApp {
                                     el.child(
                                         div()
                                             .id(SharedString::from(format!("tab-rename-{tab_id}")))
-                                            .px(px(2.0))
-                                            .text_color(Theme::text_muted())
-                                            .hover(|s| s.text_color(Theme::accent_blue()))
-                                            .child("✎")
+                                            .w(px(16.0))
+                                            .h(px(16.0))
+                                            .rounded(px(4.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .opacity(0.0)
+                                            .group_hover(tab_group.clone(), |s| s.opacity(1.0))
+                                            .hover(|s| s.bg(Theme::bg_card_hover()))
+                                            .child(ui_icon(UiIcon::Edit, 11.0, Theme::text_muted()))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.open_rename_tab(
@@ -210,10 +317,19 @@ impl WmuxApp {
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("tab-close-{tab_id}")))
-                                        .px(px(3.0))
-                                        .text_color(Theme::text_muted())
-                                        .hover(|s| s.text_color(Theme::status_error()))
-                                        .child("×")
+                                        .w(px(16.0))
+                                        .h(px(16.0))
+                                        .rounded(px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .opacity(if is_active { 0.65 } else { 0.0 })
+                                        .group_hover(tab_group, |s| s.opacity(1.0))
+                                        .hover(|s| s.bg(Theme::status_error_tint()))
+                                        .child(ui_icon(UiIcon::Close, 11.0, Theme::text_muted()))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.bridge.send(ClientRequest::CloseTab { tab_id });
@@ -225,15 +341,15 @@ impl WmuxApp {
                         div()
                             .id("btn-new-tab")
                             .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px(px(7.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .rounded(px(7.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .cursor_pointer()
-                            .text_xs()
-                            .text_color(Theme::text_secondary())
-                            .hover(|s| s.bg(Theme::bg_card_hover()).text_color(Theme::text_primary()))
-                            .child("+ Tab")
+                            .hover(|s| s.bg(Theme::bg_card_hover()))
+                            .child(ui_icon(UiIcon::Plus, 13.5, Theme::text_muted()))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.perform_action(AppAction::NewTab, cx);
                                 window.focus(&this.focus_handle);
@@ -243,13 +359,15 @@ impl WmuxApp {
                         el.child(
                             div()
                                 .id("badge-zoom")
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(Theme::accent_blue())
-                                .text_color(Theme::bg_canvas())
+                                .px(px(8.0))
+                                .py(px(2.5))
+                                .rounded(px(6.0))
+                                .bg(Theme::accent_tint())
+                                .border_1()
+                                .border_color(Theme::accent_blue())
+                                .text_color(Theme::accent_blue())
                                 .text_xs()
-                                .font_weight(gpui::FontWeight::BOLD)
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .cursor_pointer()
                                 .child("ZOOM")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -262,14 +380,16 @@ impl WmuxApp {
                         el.child(
                             div()
                                 .id("badge-broadcast")
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(Theme::broadcast_border())
-                                .text_color(Theme::bg_canvas())
-                                .font_family("Microsoft YaHei UI")
+                                .px(px(8.0))
+                                .py(px(2.5))
+                                .rounded(px(6.0))
+                                .bg(Theme::status_waiting_tint())
+                                .border_1()
+                                .border_color(Theme::broadcast_border())
+                                .text_color(Theme::broadcast_border())
+                                .font_family(Theme::UI_FONT_FAMILY)
                                 .text_xs()
-                                .font_weight(gpui::FontWeight::BOLD)
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .cursor_pointer()
                                 .child(format!("📡 广播({b_count})"))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -280,60 +400,16 @@ impl WmuxApp {
                     .when(prefix_armed, |el| {
                         el.child(
                             div()
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
+                                .px(px(8.0))
+                                .py(px(2.5))
+                                .rounded(px(6.0))
                                 .bg(Theme::status_waiting())
                                 .text_color(Theme::bg_canvas())
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .child("PREFIX"),
                         )
-                    })
-                    .child(
-                        div()
-                            .id("btn-mission-control")
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px(px(7.0))
-                            .py(px(2.5))
-                            .rounded(px(5.0))
-                            .cursor_pointer()
-                            .bg(if attention_count > 0 {
-                                Theme::status_waiting()
-                            } else if self.mission_control.open {
-                                Theme::bg_card_active()
-                            } else {
-                                Theme::bg_card()
-                            })
-                            .hover(|s| {
-                                if attention_count > 0 {
-                                    s.bg(Theme::status_waiting())
-                                } else {
-                                    s.bg(Theme::bg_card_hover())
-                                }
-                            })
-                            .font_family("Microsoft YaHei UI")
-                            .text_xs()
-                            .font_weight(if attention_count > 0 {
-                                gpui::FontWeight::BOLD
-                            } else {
-                                gpui::FontWeight::MEDIUM
-                            })
-                            .text_color(if attention_count > 0 {
-                                Theme::bg_canvas()
-                            } else {
-                                Theme::text_secondary()
-                            })
-                            .child(if attention_count > 0 {
-                                format!("🔔 待关注 ({attention_count})")
-                            } else {
-                                "◎ 态势".to_string()
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_mission_control(cx);
-                            })),
-                    ),
+                    }),
             )
             .child(
                 // Draggable titlebar spacer: uses native GPUI `WindowControlArea::Drag` so
@@ -371,49 +447,129 @@ impl WmuxApp {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(6.0))
+                    // Grouped split-pane SVG icon pill capsule
                     .child(
                         div()
-                            .id("btn-split-h")
-                            .px(px(7.0))
-                            .py(px(3.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(Theme::text_secondary())
-                            .hover(|s| s.bg(Theme::bg_card_hover()).text_color(Theme::text_primary()))
-                            .child("Split →")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.perform_action(AppAction::SplitRight, cx);
-                            })),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .p(px(2.0))
+                            .rounded(px(8.0))
+                            .bg(Theme::bg_card())
+                            .border_1()
+                            .border_color(Theme::border_subtle())
+                            .child(
+                                div()
+                                    .id("btn-split-h")
+                                    .w(px(26.0))
+                                    .h(px(22.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(Theme::bg_card_hover()))
+                                    .child(ui_icon(UiIcon::SplitH, 13.5, Theme::text_secondary()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.perform_action(AppAction::SplitRight, cx);
+                                    })),
+                            )
+                            .child(div().w(px(1.0)).h(px(12.0)).bg(Theme::border_subtle()))
+                            .child(
+                                div()
+                                    .id("btn-split-v")
+                                    .w(px(26.0))
+                                    .h(px(22.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(Theme::bg_card_hover()))
+                                    .child(ui_icon(UiIcon::SplitV, 13.5, Theme::text_secondary()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.perform_action(AppAction::SplitDown, cx);
+                                    })),
+                            ),
                     )
                     .child(
                         div()
-                            .id("btn-split-v")
-                            .px(px(7.0))
-                            .py(px(3.0))
-                            .rounded(px(4.0))
+                            .id("btn-mission-control")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(8.0))
+                            .py(px(4.5))
+                            .rounded(px(8.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
                             .cursor_pointer()
+                            .bg(if attention_count > 0 {
+                                Theme::status_waiting_tint()
+                            } else if self.mission_control.open {
+                                Theme::accent_tint()
+                            } else {
+                                gpui::hsla(0.0, 0.0, 0.0, 0.0)
+                            })
+                            .border_1()
+                            .border_color(if attention_count > 0 {
+                                Theme::status_waiting()
+                            } else if self.mission_control.open {
+                                Theme::accent_blue()
+                            } else {
+                                gpui::hsla(0.0, 0.0, 0.0, 0.0)
+                            })
+                            .hover(|s| s.bg(Theme::bg_card_hover()))
+                            .font_family(Theme::UI_FONT_FAMILY)
                             .text_xs()
-                            .text_color(Theme::text_secondary())
-                            .hover(|s| s.bg(Theme::bg_card_hover()).text_color(Theme::text_primary()))
-                            .child("Split ↓")
+                            .font_weight(if attention_count > 0 || self.mission_control.open {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::MEDIUM
+                            })
+                            .text_color(if attention_count > 0 {
+                                Theme::status_waiting()
+                            } else if self.mission_control.open {
+                                Theme::accent_blue()
+                            } else {
+                                Theme::text_secondary()
+                            })
+                            .child(ui_icon(
+                                UiIcon::Radar,
+                                13.5,
+                                if attention_count > 0 {
+                                    Theme::status_waiting()
+                                } else if self.mission_control.open {
+                                    Theme::accent_blue()
+                                } else {
+                                    Theme::text_secondary()
+                                },
+                            ))
+                            .when(attention_count > 0, |el| {
+                                el.child(format!("待关注 ({attention_count})"))
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.perform_action(AppAction::SplitDown, cx);
+                                this.toggle_mission_control(cx);
                             })),
                     )
                     .child(
                         div()
                             .id("btn-titlebar-ai")
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(4.0))
+                            .px(px(10.0))
+                            .py(px(4.5))
+                            .rounded(px(8.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
                             .cursor_pointer()
-                            .font_family("Microsoft YaHei UI")
+                            .font_family(Theme::UI_FONT_FAMILY)
                             .bg(if self.ai.sidebar_open {
-                                Theme::bg_card_active()
+                                Theme::accent_tint()
                             } else {
-                                Theme::bg_titlebar()
+                                Theme::bg_card()
                             })
                             .border_1()
                             .border_color(if self.ai.sidebar_open {
@@ -422,13 +578,27 @@ impl WmuxApp {
                                 Theme::border_subtle()
                             })
                             .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(if self.ai.sidebar_open {
                                 Theme::accent_blue()
                             } else {
-                                Theme::text_secondary()
+                                Theme::text_primary()
                             })
-                            .hover(|s| s.bg(Theme::bg_card_hover()).text_color(Theme::accent_blue()))
-                            .child("✦ AI")
+                            .hover(|s| {
+                                s.bg(Theme::accent_tint())
+                                    .border_color(Theme::accent_blue())
+                                    .text_color(Theme::accent_blue())
+                            })
+                            .child(ui_icon(
+                                UiIcon::Sparkles,
+                                13.0,
+                                if self.ai.sidebar_open {
+                                    Theme::accent_blue()
+                                } else {
+                                    Theme::text_primary()
+                                },
+                            ))
+                            .child("AI")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.ai.toggle_sidebar();
                                 this.reset_cursor_blink();
@@ -437,17 +607,17 @@ impl WmuxApp {
                                 cx.notify();
                             })),
                     )
-                    .when_some(self.available_update.as_ref(), |el, upd| {
-                        let installing = self.update_installing;
+                    .when_some(self.system.available_update.as_ref(), |el, upd| {
+                        let installing = self.system.update_installing;
                         el.child(
                             div()
                                 .id("btn-titlebar-update")
-                                .px(px(7.0))
-                                .py(px(2.5))
-                                .rounded(px(4.0))
+                                .px(px(8.0))
+                                .py(px(3.5))
+                                .rounded(px(7.0))
                                 .cursor_pointer()
-                                .font_family("Microsoft YaHei UI")
-                                .bg(Theme::bg_card_active())
+                                .font_family(Theme::UI_FONT_FAMILY)
+                                .bg(Theme::status_waiting_tint())
                                 .border_1()
                                 .border_color(if installing {
                                     Theme::accent_blue()
@@ -480,24 +650,28 @@ impl WmuxApp {
                         div()
                             .id("btn-help-guide")
                             .mr(px(4.0))
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(4.0))
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .rounded(px(7.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .cursor_pointer()
-                            .font_family("Microsoft YaHei UI")
                             .bg(if self.show_guide {
-                                Theme::bg_card_active()
+                                Theme::accent_tint()
                             } else {
-                                Theme::bg_titlebar()
+                                gpui::hsla(0.0, 0.0, 0.0, 0.0)
                             })
-                            .text_xs()
-                            .text_color(if self.show_guide {
-                                Theme::accent_blue()
-                            } else {
-                                Theme::text_secondary()
-                            })
-                            .hover(|s| s.bg(Theme::bg_card_hover()).text_color(Theme::text_primary()))
-                            .child("? 说明")
+                            .hover(|s| s.bg(Theme::bg_card_hover()))
+                            .child(ui_icon(
+                                UiIcon::Help,
+                                14.0,
+                                if self.show_guide {
+                                    Theme::accent_blue()
+                                } else {
+                                    Theme::text_muted()
+                                },
+                            ))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_guide(window, cx);
                                 cx.stop_propagation();
@@ -509,22 +683,20 @@ impl WmuxApp {
                             .flex()
                             .flex_row()
                             .items_center()
+                            .gap(px(2.0))
                             .child(
                                 div()
                                     .id("win-min")
-                                    .w(px(42.0))
-                                    .h_full()
+                                    .w(px(34.0))
+                                    .h(px(28.0))
+                                    .rounded(px(6.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
                                     .window_control_area(WindowControlArea::Min)
-                                    .text_color(Theme::text_secondary())
-                                    .hover(|s| {
-                                        s.bg(Theme::bg_card_hover())
-                                            .text_color(Theme::text_primary())
-                                    })
-                                    .child("─")
+                                    .hover(|s| s.bg(Theme::bg_card_hover()))
+                                    .child(ui_icon(UiIcon::Minimize, 13.0, Theme::text_secondary()))
                                     .on_click(|_, window, cx| {
                                         win32_window::minimize_window(window);
                                         cx.stop_propagation();
@@ -533,19 +705,24 @@ impl WmuxApp {
                             .child(
                                 div()
                                     .id("win-max")
-                                    .w(px(42.0))
-                                    .h_full()
+                                    .w(px(34.0))
+                                    .h(px(28.0))
+                                    .rounded(px(6.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
                                     .window_control_area(WindowControlArea::Max)
-                                    .text_color(Theme::text_secondary())
-                                    .hover(|s| {
-                                        s.bg(Theme::bg_card_hover())
-                                            .text_color(Theme::text_primary())
-                                    })
-                                    .child(if window.is_maximized() { "❐" } else { "□" })
+                                    .hover(|s| s.bg(Theme::bg_card_hover()))
+                                    .child(ui_icon(
+                                        if window.is_maximized() {
+                                            UiIcon::Restore
+                                        } else {
+                                            UiIcon::Maximize
+                                        },
+                                        12.5,
+                                        Theme::text_secondary(),
+                                    ))
                                     .on_click(cx.listener(|_, _, window, cx| {
                                         win32_window::toggle_maximize_window(window);
                                         cx.stop_propagation();
@@ -555,19 +732,16 @@ impl WmuxApp {
                             .child(
                                 div()
                                     .id("win-close")
-                                    .w(px(42.0))
-                                    .h_full()
+                                    .w(px(34.0))
+                                    .h(px(28.0))
+                                    .rounded(px(6.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
                                     .window_control_area(WindowControlArea::Close)
-                                    .text_color(Theme::text_secondary())
-                                    .hover(|s| {
-                                        s.bg(Theme::status_error())
-                                            .text_color(Theme::bg_canvas())
-                                    })
-                                    .child("×")
+                                    .hover(|s| s.bg(Theme::status_error()))
+                                    .child(ui_icon(UiIcon::Close, 13.5, Theme::text_secondary()))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let close_all = !this.config.keep_daemon_on_close;
                                         if !win32_window::close_window(window) {

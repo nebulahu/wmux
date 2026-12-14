@@ -1,15 +1,22 @@
+use crate::blocks::{
+    BlockStore, DEFAULT_MAX_BLOCKS_PER_PANE, DEFAULT_MAX_LINES_PER_BLOCK,
+    DEFAULT_MAX_TOTAL_LINES_PER_PANE, now_epoch_ms,
+};
 use crate::git::probe_git_info;
 use crate::notify::Notifier;
+use crate::process_probe::{kill_child_processes_only, probe_pane_processes};
 use crate::pty::{PtyBackend, PtyEvent, PtyHandle, PtySpawnRequest};
 use crate::terminal::{TerminalEngine, TerminalSignal};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{Mutex, mpsc};
 use wmux_protocol::ipc::{
-    ClientKind, ClientRequest, DaemonStateSnapshot, DaemonStatusInfo, PROTOCOL_VERSION, ServerEvent,
-    ServerResponse,
+    ClientKind, ClientRequest, DEFAULT_MAX_FRAME_SIZE, DaemonStateSnapshot, DaemonStatusInfo,
+    PROTOCOL_VERSION, ServerEvent, ServerResponse, fit_block_upserted_event_to_budget,
+    fit_pane_blocks_response_to_budget,
 };
 use wmux_protocol::layout::{SplitAxis, SplitTree};
 use wmux_protocol::model::{
@@ -26,6 +33,32 @@ pub struct DaemonConfig {
     pub pipe_name: String,
     pub snapshot_path: PathBuf,
     pub shells: Vec<ShellProfile>,
+}
+
+/// Centralized per-pane BlockStore retention limits, process-probe timing, and IPC frame budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaemonBlockSettings {
+    pub max_blocks_per_pane: usize,
+    pub max_lines_per_pane: usize,
+    pub max_lines_per_block: usize,
+    pub process_probe_delay_ms: u64,
+    pub process_probe_interval_ms: u64,
+    pub restart_graceful_timeout_ms: u64,
+    pub max_ipc_frame_bytes: usize,
+}
+
+impl Default for DaemonBlockSettings {
+    fn default() -> Self {
+        Self {
+            max_blocks_per_pane: DEFAULT_MAX_BLOCKS_PER_PANE,
+            max_lines_per_pane: DEFAULT_MAX_TOTAL_LINES_PER_PANE,
+            max_lines_per_block: DEFAULT_MAX_LINES_PER_BLOCK,
+            process_probe_delay_ms: 2_000,
+            process_probe_interval_ms: 2_500,
+            restart_graceful_timeout_ms: 1_500,
+            max_ipc_frame_bytes: DEFAULT_MAX_FRAME_SIZE,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -49,6 +82,7 @@ struct LivePane {
     unread: bool,
     coalesce_scheduled: bool,
     terminal: TerminalEngine,
+    blocks: BlockStore,
     pty: Option<Box<dyn PtyHandle>>,
 }
 
@@ -72,6 +106,7 @@ impl LivePane {
             unread: self.unread,
             cols: self.terminal.cols(),
             rows: self.terminal.rows(),
+            active_block: self.blocks.active_summary(),
         }
     }
 }
@@ -131,6 +166,7 @@ struct InnerState {
     workspace_order: Vec<WorkspaceId>,
     active_workspace: Option<WorkspaceId>,
     workspaces: HashMap<WorkspaceId, LiveWorkspace>,
+    git_probe_gen: HashMap<WorkspaceId, u64>,
     tabs: HashMap<TabId, LiveTab>,
     panes: HashMap<PaneId, LivePane>,
     clients: HashMap<ClientId, ConnectedClient>,
@@ -148,6 +184,7 @@ impl InnerState {
             workspace_order: Vec::new(),
             active_workspace: None,
             workspaces: HashMap::new(),
+            git_probe_gen: HashMap::new(),
             tabs: HashMap::new(),
             panes: HashMap::new(),
             clients: HashMap::new(),
@@ -513,9 +550,12 @@ fn status_priority(status: AgentStatus) -> u8 {
 #[derive(Clone)]
 pub struct DaemonService {
     config: Arc<DaemonConfig>,
+    block_settings: DaemonBlockSettings,
     pty_backend: Arc<dyn PtyBackend>,
     notifier: Arc<dyn Notifier>,
     inner: Arc<Mutex<InnerState>>,
+    snapshot_lock: Arc<Mutex<()>>,
+    snapshot_seq: Arc<AtomicU64>,
     shutdown_notify: Arc<tokio::sync::Notify>,
 }
 
@@ -525,13 +565,117 @@ impl DaemonService {
         pty_backend: Arc<dyn PtyBackend>,
         notifier: Arc<dyn Notifier>,
     ) -> Self {
-        Self {
+        Self::new_with_block_settings(
+            config,
+            DaemonBlockSettings::default(),
+            pty_backend,
+            notifier,
+        )
+    }
+
+    pub fn new_with_block_settings(
+        config: DaemonConfig,
+        block_settings: DaemonBlockSettings,
+        pty_backend: Arc<dyn PtyBackend>,
+        notifier: Arc<dyn Notifier>,
+    ) -> Self {
+        let svc = Self {
             config: Arc::new(config),
+            block_settings,
             pty_backend,
             notifier,
             inner: Arc::new(Mutex::new(InnerState::new())),
+            snapshot_lock: Arc::new(Mutex::new(())),
+            snapshot_seq: Arc::new(AtomicU64::new(0)),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
-        }
+        };
+        svc.spawn_process_probe_loop();
+        svc
+    }
+
+    fn new_block_store(&self, pane_id: PaneId, shell_id: &str) -> BlockStore {
+        BlockStore::with_limits(
+            pane_id,
+            shell_id,
+            self.block_settings.max_blocks_per_pane,
+            self.block_settings.max_lines_per_pane,
+            self.block_settings.max_lines_per_block,
+        )
+    }
+
+    fn spawn_process_probe_loop(&self) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let weak_inner = Arc::downgrade(&self.inner);
+        let shutdown = Arc::clone(&self.shutdown_notify);
+        let probe_interval_ms = self.block_settings.process_probe_interval_ms.max(10);
+        let probe_delay_ms = self.block_settings.process_probe_delay_ms;
+        handle.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.notified() => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(probe_interval_ms)) => {}
+                }
+                let Some(inner) = weak_inner.upgrade() else {
+                    break;
+                };
+                let now_ms = now_epoch_ms();
+                let targets: Vec<(PaneId, u32)> = {
+                    let guard = inner.lock().await;
+                    if guard.shutdown_requested {
+                        break;
+                    }
+                    guard
+                        .panes
+                        .values()
+                        .filter_map(|pane| {
+                            if pane.lifecycle != PaneLifecycle::Running {
+                                return None;
+                            }
+                            let started_at = pane.blocks.active_started_at_ms()?;
+                            if now_ms.saturating_sub(started_at) < probe_delay_ms {
+                                return None;
+                            }
+                            let shell_pid = pane.pty.as_ref()?.shell_pid()?;
+                            Some((pane.id, shell_pid))
+                        })
+                        .collect()
+                };
+                if targets.is_empty() {
+                    continue;
+                }
+                let pids: Vec<u32> = targets.iter().map(|(_, pid)| *pid).collect();
+                let probed = match tokio::task::spawn_blocking(move || probe_pane_processes(&pids))
+                    .await
+                {
+                    Ok(map) => map,
+                    Err(err) => {
+                        tracing::warn!("process probe blocking task failed: {err}");
+                        continue;
+                    }
+                };
+
+                let mut guard = inner.lock().await;
+                for (pane_id, shell_pid) in targets {
+                    let telemetry = probed.get(&shell_pid).cloned();
+                    let update = guard
+                        .panes
+                        .get_mut(&pane_id)
+                        .and_then(|pane| pane.blocks.update_active_telemetry(telemetry));
+                    if let Some((block_id, new_telemetry)) = update {
+                        // `pane.blocks.update_active_telemetry` keeps `LivePane::info().active_block`
+                        // up to date in place; broadcast only the lightweight telemetry delta event
+                        // instead of a redundant full `StateChanged` snapshot.
+                        guard.broadcast(ServerEvent::ProcessTelemetryUpdated {
+                            pane_id,
+                            block_id,
+                            telemetry: new_telemetry,
+                        });
+                    }
+                }
+            }
+        });
     }
 
     pub fn shutdown_signal(&self) -> Arc<tokio::sync::Notify> {
@@ -578,6 +722,7 @@ impl DaemonService {
     }
 
     pub async fn save_snapshot(&self) -> Result<()> {
+        let _io_guard = self.snapshot_lock.lock().await;
         let snapshot = {
             let guard = self.inner.lock().await;
             guard.build_persist_snapshot()
@@ -586,13 +731,18 @@ impl DaemonService {
         if let Some(parent) = self.config.snapshot_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let tmp = self.config.snapshot_path.with_extension("json.tmp");
+        let seq = self.snapshot_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .config
+            .snapshot_path
+            .with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
         tokio::fs::write(&tmp, json)
             .await
             .context("failed to write temp snapshot")?;
-        tokio::fs::rename(&tmp, &self.config.snapshot_path)
-            .await
-            .context("failed to atomically replace snapshot")?;
+        if let Err(err) = tokio::fs::rename(&tmp, &self.config.snapshot_path).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(err).context("failed to atomically replace snapshot");
+        }
         Ok(())
     }
 
@@ -620,6 +770,17 @@ impl DaemonService {
                 for pane_snap in tab_snap.panes {
                     let mut term = TerminalEngine::new(pane_snap.id, 120, 36);
                     term.set_initial_cwd(pane_snap.cwd.clone());
+                    // Refresh built-in shell profiles from the current daemon's detected shells so
+                    // upgrading wmux seamlessly upgrades persisted panes' shell integration hooks
+                    // (e.g. OSC 133;A/B/C/D & ZDOTDIR) instead of staying stuck on old snapshot args.
+                    let shell = self
+                        .config
+                        .shells
+                        .iter()
+                        .find(|s| s.id == pane_snap.shell.id)
+                        .cloned()
+                        .unwrap_or(pane_snap.shell);
+                    let blocks = self.new_block_store(pane_snap.id, &shell.id);
                     guard.panes.insert(
                         pane_snap.id,
                         LivePane {
@@ -627,13 +788,14 @@ impl DaemonService {
                             tab_id: tab_snap.id,
                             workspace_id: ws_snap.id,
                             title: pane_snap.title,
-                            shell: pane_snap.shell,
+                            shell,
                             lifecycle: PaneLifecycle::Dormant,
                             agent_status: AgentStatus::Idle,
                             status_message: None,
                             unread: false,
                             coalesce_scheduled: false,
                             terminal: term,
+                            blocks,
                             pty: None,
                         },
                     );
@@ -866,8 +1028,30 @@ impl DaemonService {
     fn spawn_git_probe(&self, workspace_id: WorkspaceId, cwd: String) {
         let service = self.clone();
         tokio::spawn(async move {
+            let (my_gen, should_debounce) = {
+                let mut guard = service.inner.lock().await;
+                let has_prev = guard
+                    .workspaces
+                    .get(&workspace_id)
+                    .is_some_and(|w| w.git.is_some());
+                let entry = guard.git_probe_gen.entry(workspace_id).or_insert(0);
+                *entry = entry.wrapping_add(1);
+                (*entry, has_prev)
+            };
+            // Coalesce bursts of OSC 7 / CommandFinished signals (e.g. rapid commands or git checkout)
+            // so we never spawn overlapping git subprocesses against the same repository.
+            if should_debounce {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                let guard = service.inner.lock().await;
+                if guard.git_probe_gen.get(&workspace_id).copied() != Some(my_gen) {
+                    return;
+                }
+            }
             let git = probe_git_info(&cwd).await;
             let mut guard = service.inner.lock().await;
+            if guard.git_probe_gen.get(&workspace_id).copied() != Some(my_gen) {
+                return;
+            }
             if let Some(ws) = guard.workspaces.get_mut(&workspace_id)
                 && ws.git != git
             {
@@ -880,38 +1064,72 @@ impl DaemonService {
 
     async fn handle_pty_output(&self, pane_id: PaneId, bytes: &[u8]) {
         let mut git_probe_target: Option<(WorkspaceId, String)> = None;
+        let mut cwd_actually_changed = false;
         let mut toast_to_send: Option<NotificationRecord> = None;
         let mut schedule_coalesce = false;
 
         {
             let mut guard = self.inner.lock().await;
             let actively_viewed = guard.is_pane_actively_viewed(pane_id);
-            let (ws_id, tab_id, signals) = {
+            let (ws_id, tab_id, prev_cwd, signals, block_mutations) = {
+                let Some(ws_id) = guard.panes.get(&pane_id).map(|p| p.workspace_id) else {
+                    return;
+                };
+                let git_branch = guard
+                    .workspaces
+                    .get(&ws_id)
+                    .and_then(|w| w.git.as_ref().map(|g| g.branch.clone()));
                 let Some(pane) = guard.panes.get_mut(&pane_id) else {
                     return;
                 };
-                let signals = pane.terminal.feed(bytes);
-                (pane.workspace_id, pane.tab_id, signals)
+                let prev_cwd = pane.terminal.cwd().map(|s| s.to_string());
+                let mut block_mutations = Vec::new();
+                let blocks = &mut pane.blocks;
+                let signals = pane.terminal.feed_with_hook(bytes, |term, sig| {
+                    block_mutations.extend(blocks.on_signal(term, sig, git_branch.as_deref()));
+                });
+                blocks.observe_alt_screen(&pane.terminal);
+                let active_row = blocks.compute_active_start_row(&pane.terminal);
+                pane.terminal.set_active_start_row(active_row);
+                (
+                    pane.workspace_id,
+                    pane.tab_id,
+                    prev_cwd,
+                    signals,
+                    block_mutations,
+                )
             };
 
-            let mut state_dirty = false;
+            let mut state_dirty = !block_mutations.is_empty();
+            for block in block_mutations {
+                let ev = fit_block_upserted_event_to_budget(
+                    pane_id,
+                    block,
+                    self.block_settings.max_ipc_frame_bytes,
+                );
+                guard.broadcast(ev);
+            }
             for signal in signals {
                 match signal {
                     TerminalSignal::TitleChanged(_) => {
                         state_dirty = true;
                     }
                     TerminalSignal::CwdChanged(cwd) => {
-                        state_dirty = true;
+                        if prev_cwd.as_deref() != Some(cwd.as_str()) {
+                            cwd_actually_changed = true;
+                            state_dirty = true;
+                        }
                         git_probe_target = Some((ws_id, cwd));
                     }
-                    TerminalSignal::CommandStarted => {
+                    TerminalSignal::PromptStarted | TerminalSignal::CommandInputStarted => {}
+                    TerminalSignal::CommandStarted { .. } => {
                         if let Some(pane) = guard.panes.get_mut(&pane_id) {
                             pane.agent_status = AgentStatus::Running;
                             state_dirty = true;
                         }
                     }
                     TerminalSignal::CommandFinished { exit_code } => {
-                        if let Some(pane) = guard.panes.get_mut(&pane_id) {
+                        let pane_cwd = if let Some(pane) = guard.panes.get_mut(&pane_id) {
                             pane.agent_status = match exit_code {
                                 Some(0) | None => AgentStatus::Completed,
                                 Some(_) => AgentStatus::Error,
@@ -920,6 +1138,14 @@ impl DaemonService {
                                 pane.unread = true;
                             }
                             state_dirty = true;
+                            pane.terminal.cwd().map(|s| s.to_string())
+                        } else {
+                            None
+                        };
+                        if git_probe_target.is_none()
+                            && let Some(cwd) = pane_cwd
+                        {
+                            git_probe_target = Some((ws_id, cwd));
                         }
                         guard.broadcast(ServerEvent::PaneCommandFinished { pane_id, exit_code });
                     }
@@ -960,8 +1186,11 @@ impl DaemonService {
                     TerminalSignal::PtyWrite(reply) => {
                         if let Some(pane) = guard.panes.get(&pane_id)
                             && let Some(pty) = &pane.pty
+                            && let Err(err) = pty.write(reply.as_bytes())
                         {
-                            let _ = pty.write(reply.as_bytes());
+                            tracing::warn!(
+                                "failed to write terminal reply to PTY for pane {pane_id}: {err:#}"
+                            );
                         }
                     }
                 }
@@ -992,6 +1221,8 @@ impl DaemonService {
 
         if let Some((ws_id, cwd)) = git_probe_target {
             self.spawn_git_probe(ws_id, cwd);
+        }
+        if cwd_actually_changed {
             let _ = self.save_snapshot().await;
         }
         if let Some(record) = toast_to_send {
@@ -1120,6 +1351,7 @@ impl DaemonService {
                 let (init_cols, init_rows) = guard.default_pane_size;
                 let mut term = TerminalEngine::new(pane_id, init_cols, init_rows);
                 term.set_initial_cwd(resolved_cwd.clone());
+                let blocks = self.new_block_store(pane_id, &shell.id);
                 let mut pane = LivePane {
                     id: pane_id,
                     tab_id,
@@ -1132,6 +1364,7 @@ impl DaemonService {
                     unread: false,
                     coalesce_scheduled: false,
                     terminal: term,
+                    blocks,
                     pty: None,
                 };
                 if let Err(err) = self.spawn_pty_into_pane(&mut pane) {
@@ -1254,6 +1487,7 @@ impl DaemonService {
                     let Some(ws) = guard.workspaces.remove(&workspace_id) else {
                         return err_not_found("workspace");
                     };
+                    guard.git_probe_gen.remove(&workspace_id);
                     guard.workspace_order.retain(|id| *id != workspace_id);
                     for tid in ws.tab_order {
                         if let Some(tab) = guard.tabs.remove(&tid) {
@@ -1408,6 +1642,7 @@ impl DaemonService {
                 let (init_cols, init_rows) = guard.default_pane_size;
                 let mut term = TerminalEngine::new(pane_id, init_cols, init_rows);
                 term.set_initial_cwd(resolved_cwd.clone());
+                let blocks = self.new_block_store(pane_id, &shell.id);
                 let mut pane = LivePane {
                     id: pane_id,
                     tab_id: inner_tab_id,
@@ -1420,6 +1655,7 @@ impl DaemonService {
                     unread: false,
                     coalesce_scheduled: false,
                     terminal: term,
+                    blocks,
                     pty: None,
                 };
                 if let Err(err) = self.spawn_pty_into_pane(&mut pane) {
@@ -1679,6 +1915,7 @@ impl DaemonService {
                 let new_pane_id = PaneId::new();
                 let mut term = TerminalEngine::new(new_pane_id, split_cols, split_rows);
                 term.set_initial_cwd(cwd.or(inherited_cwd));
+                let blocks = self.new_block_store(new_pane_id, &shell.id);
                 let mut new_pane = LivePane {
                     id: new_pane_id,
                     tab_id,
@@ -1691,6 +1928,7 @@ impl DaemonService {
                     unread: false,
                     coalesce_scheduled: false,
                     terminal: term,
+                    blocks,
                     pty: None,
                 };
                 if let Err(err) = self.spawn_pty_into_pane(&mut new_pane) {
@@ -1904,10 +2142,26 @@ impl DaemonService {
                 self.ensure_pane_awake(pane_id).await;
                 let mut guard = self.inner.lock().await;
                 let mut snapped_delta = None;
+                let input_mutations;
                 {
+                    let Some(ws_id) = guard.panes.get(&pane_id).map(|p| p.workspace_id) else {
+                        return err_not_found("pane");
+                    };
+                    let git_branch = guard
+                        .workspaces
+                        .get(&ws_id)
+                        .and_then(|w| w.git.as_ref().map(|g| g.branch.clone()));
                     let Some(pane) = guard.panes.get_mut(&pane_id) else {
                         return err_not_found("pane");
                     };
+                    input_mutations =
+                        pane.blocks
+                            .on_user_input(&pane.terminal, &data, git_branch.as_deref());
+                    if !input_mutations.is_empty() {
+                        pane.agent_status = AgentStatus::Running;
+                        let active_row = pane.blocks.compute_active_start_row(&pane.terminal);
+                        pane.terminal.set_active_start_row(active_row);
+                    }
                     if pane.terminal.display_offset() > 0 {
                         pane.terminal.scroll_to_bottom();
                         snapped_delta = pane.terminal.take_screen_delta(false);
@@ -1920,6 +2174,18 @@ impl DaemonService {
                             message: format!("{err:#}"),
                         };
                     }
+                }
+                if !input_mutations.is_empty() {
+                    for block in input_mutations {
+                        let ev = fit_block_upserted_event_to_budget(
+                            pane_id,
+                            block,
+                            self.block_settings.max_ipc_frame_bytes,
+                        );
+                        guard.broadcast(ev);
+                    }
+                    let state = guard.state_snapshot();
+                    guard.broadcast(ServerEvent::StateChanged(state));
                 }
                 if let Some(delta) = snapped_delta {
                     guard.broadcast(ServerEvent::ScreenDelta(delta));
@@ -2158,6 +2424,7 @@ impl DaemonService {
                 let (init_cols, init_rows) = guard.default_pane_size;
                 let mut term = TerminalEngine::new(pane_id, init_cols, init_rows);
                 term.set_initial_cwd(Some(resolved_cwd.clone()));
+                let blocks = self.new_block_store(pane_id, &shell.id);
                 let mut pane = LivePane {
                     id: pane_id,
                     tab_id: inner_tab_id,
@@ -2170,6 +2437,7 @@ impl DaemonService {
                     unread: false,
                     coalesce_scheduled: false,
                     terminal: term,
+                    blocks,
                     pty: None,
                 };
                 if let Err(err) = self.spawn_pty_into_pane(&mut pane) {
@@ -2237,6 +2505,222 @@ impl DaemonService {
                     pane: pane_info,
                     gui_already_open,
                 }
+            }
+            ClientRequest::GetPaneBlocks { pane_id } => {
+                let guard = self.inner.lock().await;
+                let Some(pane) = guard.panes.get(&pane_id) else {
+                    return err_not_found("pane");
+                };
+                fit_pane_blocks_response_to_budget(
+                    pane_id,
+                    pane.blocks.all_blocks(),
+                    pane.blocks.active_summary(),
+                    self.block_settings.max_ipc_frame_bytes,
+                )
+            }
+            ClientRequest::DeleteBlock { pane_id, block_id } => {
+                let mut guard = self.inner.lock().await;
+                let Some(pane) = guard.panes.get_mut(&pane_id) else {
+                    return err_not_found("pane");
+                };
+                if pane.blocks.delete_block(block_id) {
+                    guard.broadcast(ServerEvent::BlockDeleted { pane_id, block_id });
+                    ServerResponse::Ack
+                } else {
+                    err_not_found("block")
+                }
+            }
+            ClientRequest::StopPaneProcess { pane_id, force } => {
+                let shell_pid = {
+                    let guard = self.inner.lock().await;
+                    let Some(pane) = guard.panes.get(&pane_id) else {
+                        return err_not_found("pane");
+                    };
+                    let Some(pty) = &pane.pty else {
+                        return ServerResponse::Error {
+                            code: "pane_not_running".to_string(),
+                            message: "pane has no active PTY".to_string(),
+                        };
+                    };
+                    if !force {
+                        if let Err(err) = pty.write(&[0x03]) {
+                            return ServerResponse::Error {
+                                code: "pty_write_failed".to_string(),
+                                message: format!("{err:#}"),
+                            };
+                        }
+                        return ServerResponse::Ack;
+                    }
+                    pty.shell_pid()
+                };
+
+                let killed = if let Some(pid) = shell_pid {
+                    match tokio::task::spawn_blocking(move || kill_child_processes_only(pid)).await
+                    {
+                        Ok(n) => n,
+                        Err(err) => {
+                            tracing::error!(
+                                "force-stop blocking task failed for pane {pane_id}: {err}"
+                            );
+                            return ServerResponse::Error {
+                                code: "stop_failed".to_string(),
+                                message: format!("failed to terminate child processes: {err}"),
+                            };
+                        }
+                    }
+                } else {
+                    0
+                };
+
+                let mut guard = self.inner.lock().await;
+                let cancelled = {
+                    let Some(pane) = guard.panes.get_mut(&pane_id) else {
+                        return err_not_found("pane");
+                    };
+                    if killed == 0 {
+                        let Some(pty) = &pane.pty else {
+                            return ServerResponse::Error {
+                                code: "pane_not_running".to_string(),
+                                message: "pane has no active PTY".to_string(),
+                            };
+                        };
+                        if let Err(err) = pty.write(&[0x03]) {
+                            return ServerResponse::Error {
+                                code: "pty_write_failed".to_string(),
+                                message: format!("{err:#}"),
+                            };
+                        }
+                    }
+                    let cancelled = pane.blocks.mark_active_cancelled(&pane.terminal);
+                    if cancelled.is_some() {
+                        pane.agent_status = AgentStatus::Idle;
+                        let active_row = pane.blocks.compute_active_start_row(&pane.terminal);
+                        pane.terminal.set_active_start_row(active_row);
+                    }
+                    cancelled
+                };
+                if let Some(block) = cancelled {
+                    let ev = fit_block_upserted_event_to_budget(
+                        pane_id,
+                        block,
+                        self.block_settings.max_ipc_frame_bytes,
+                    );
+                    guard.broadcast(ev);
+                    let state = guard.state_snapshot();
+                    guard.broadcast(ServerEvent::StateChanged(state));
+                }
+                ServerResponse::Ack
+            }
+            ClientRequest::RestartPaneBlock { pane_id, block_id } => {
+                self.ensure_pane_awake(pane_id).await;
+                let (cmd, was_running, shell_pid) = {
+                    let guard = self.inner.lock().await;
+                    let Some(pane) = guard.panes.get(&pane_id) else {
+                        return err_not_found("pane");
+                    };
+                    let Some(cmd) = pane.blocks.command_for_restart(block_id) else {
+                        return err_not_found("block");
+                    };
+                    let Some(pty) = &pane.pty else {
+                        return ServerResponse::Error {
+                            code: "pane_not_running".to_string(),
+                            message: "pane has no active PTY".to_string(),
+                        };
+                    };
+                    let is_running = pane.blocks.active_summary().is_some();
+                    let shell_pid = pty.shell_pid();
+                    if is_running && let Err(err) = pty.write(&[0x03]) {
+                        return ServerResponse::Error {
+                            code: "pty_write_failed".to_string(),
+                            message: format!("{err:#}"),
+                        };
+                    }
+                    (cmd, is_running, shell_pid)
+                };
+                if was_running {
+                    let graceful_timeout = std::time::Duration::from_millis(
+                        self.block_settings.restart_graceful_timeout_ms,
+                    );
+                    let deadline = tokio::time::Instant::now() + graceful_timeout;
+                    let mut stopped = false;
+                    loop {
+                        let now = tokio::time::Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let step = std::time::Duration::from_millis(50).min(deadline - now);
+                        tokio::time::sleep(step).await;
+                        let guard = self.inner.lock().await;
+                        let Some(pane) = guard.panes.get(&pane_id) else {
+                            return err_not_found("pane");
+                        };
+                        if pane.blocks.active_summary().is_none() {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    if !stopped {
+                        if let Some(pid) = shell_pid {
+                            if let Err(err) =
+                                tokio::task::spawn_blocking(move || kill_child_processes_only(pid))
+                                    .await
+                            {
+                                tracing::error!(
+                                    "restart force-kill blocking task failed for pane {pane_id}: {err}"
+                                );
+                                return ServerResponse::Error {
+                                    code: "stop_failed".to_string(),
+                                    message: format!(
+                                        "failed to force-kill running process before restart: {err}"
+                                    ),
+                                };
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        }
+                        let mut guard = self.inner.lock().await;
+                        let cancelled = {
+                            let Some(pane) = guard.panes.get_mut(&pane_id) else {
+                                return err_not_found("pane");
+                            };
+                            let cancelled = pane.blocks.mark_active_cancelled(&pane.terminal);
+                            if cancelled.is_some() {
+                                pane.agent_status = AgentStatus::Idle;
+                                let active_row =
+                                    pane.blocks.compute_active_start_row(&pane.terminal);
+                                pane.terminal.set_active_start_row(active_row);
+                            }
+                            cancelled
+                        };
+                        if let Some(block) = cancelled {
+                            let ev = fit_block_upserted_event_to_budget(
+                                pane_id,
+                                block,
+                                self.block_settings.max_ipc_frame_bytes,
+                            );
+                            guard.broadcast(ev);
+                            let state = guard.state_snapshot();
+                            guard.broadcast(ServerEvent::StateChanged(state));
+                        }
+                    }
+                }
+                let guard = self.inner.lock().await;
+                let Some(pane) = guard.panes.get(&pane_id) else {
+                    return err_not_found("pane");
+                };
+                let Some(pty) = &pane.pty else {
+                    return ServerResponse::Error {
+                        code: "pane_not_running".to_string(),
+                        message: "pane has no active PTY".to_string(),
+                    };
+                };
+                let payload = format!("{cmd}\r");
+                if let Err(err) = pty.write(payload.as_bytes()) {
+                    return ServerResponse::Error {
+                        code: "pty_write_failed".to_string(),
+                        message: format!("{err:#}"),
+                    };
+                }
+                ServerResponse::Ack
             }
             ClientRequest::DaemonStatus => {
                 let guard = self.inner.lock().await;

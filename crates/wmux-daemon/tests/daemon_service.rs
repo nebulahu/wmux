@@ -4,19 +4,28 @@ use tempfile::TempDir;
 use tokio::sync::mpsc;
 use wmux_daemon::notify::Notifier;
 use wmux_daemon::pty::{PtyBackend, PtyEvent, PtyHandle, PtySpawnRequest};
-use wmux_daemon::state::{DaemonConfig, DaemonService};
-use wmux_protocol::ipc::{ClientKind, ClientRequest, ServerResponse};
+use wmux_daemon::state::{DaemonBlockSettings, DaemonConfig, DaemonService};
+use wmux_protocol::ipc::{
+    ClientKind, ClientRequest, ServerEvent, ServerMessage, ServerResponse, encode_server_message,
+};
 use wmux_protocol::layout::{Direction, SplitAxis};
-use wmux_protocol::model::{AgentStatus, NotificationRecord, PaneId, PaneLifecycle, ShellProfile};
+use wmux_protocol::model::{
+    AgentStatus, BlockId, BlockState, NotificationRecord, PaneId, PaneLifecycle, ShellProfile,
+};
 
 struct FakePtyHandle {
     written: Arc<Mutex<Vec<u8>>>,
     resized: Arc<Mutex<Vec<(u16, u16)>>>,
     killed: Arc<Mutex<bool>>,
+    fail_writes: Arc<Mutex<bool>>,
+    shell_pid: Option<u32>,
 }
 
 impl PtyHandle for FakePtyHandle {
     fn write(&self, data: &[u8]) -> anyhow::Result<()> {
+        if *self.fail_writes.lock().unwrap() {
+            anyhow::bail!("simulated pty write failure");
+        }
         self.written.lock().unwrap().extend_from_slice(data);
         Ok(())
     }
@@ -30,18 +39,56 @@ impl PtyHandle for FakePtyHandle {
         *self.killed.lock().unwrap() = true;
         Ok(())
     }
+
+    fn shell_pid(&self) -> Option<u32> {
+        self.shell_pid
+    }
 }
+
+type SharedBuf = Arc<Mutex<Vec<u8>>>;
+type SharedFlag = Arc<Mutex<bool>>;
 
 #[derive(Clone, Default)]
 struct FakePtyBackend {
     senders: Arc<Mutex<HashMap<PaneId, mpsc::UnboundedSender<PtyEvent>>>>,
     spawned: Arc<Mutex<Vec<PtySpawnRequest>>>,
+    written: Arc<Mutex<HashMap<PaneId, SharedBuf>>>,
+    fail_writes: Arc<Mutex<HashMap<PaneId, SharedFlag>>>,
+    shell_pid: Option<u32>,
 }
 
 impl FakePtyBackend {
+    fn with_shell_pid(pid: u32) -> Self {
+        Self {
+            shell_pid: Some(pid),
+            ..Self::default()
+        }
+    }
+
     fn emit_output(&self, pane_id: PaneId, bytes: &[u8]) {
         let tx = self.senders.lock().unwrap().get(&pane_id).cloned().unwrap();
         tx.send(PtyEvent::Output(bytes.to_vec())).unwrap();
+    }
+
+    fn written_bytes(&self, pane_id: PaneId) -> Vec<u8> {
+        self.written
+            .lock()
+            .unwrap()
+            .get(&pane_id)
+            .map(|buf| buf.lock().unwrap().clone())
+            .unwrap_or_default()
+    }
+
+    fn clear_written(&self, pane_id: PaneId) {
+        if let Some(buf) = self.written.lock().unwrap().get(&pane_id) {
+            buf.lock().unwrap().clear();
+        }
+    }
+
+    fn set_fail_writes(&self, pane_id: PaneId, fail: bool) {
+        if let Some(flag) = self.fail_writes.lock().unwrap().get(&pane_id) {
+            *flag.lock().unwrap() = fail;
+        }
     }
 
     fn spawn_count(&self) -> usize {
@@ -55,12 +102,25 @@ impl PtyBackend for FakePtyBackend {
         req: PtySpawnRequest,
     ) -> anyhow::Result<(Box<dyn PtyHandle>, mpsc::UnboundedReceiver<PtyEvent>)> {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.senders.lock().unwrap().insert(req.pane_id, tx);
+        let pane_id = req.pane_id;
+        self.senders.lock().unwrap().insert(pane_id, tx);
         self.spawned.lock().unwrap().push(req);
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let fail_writes = Arc::new(Mutex::new(false));
+        self.written
+            .lock()
+            .unwrap()
+            .insert(pane_id, Arc::clone(&written));
+        self.fail_writes
+            .lock()
+            .unwrap()
+            .insert(pane_id, Arc::clone(&fail_writes));
         let handle = FakePtyHandle {
-            written: Arc::new(Mutex::new(Vec::new())),
+            written,
             resized: Arc::new(Mutex::new(Vec::new())),
             killed: Arc::new(Mutex::new(false)),
+            fail_writes,
+            shell_pid: self.shell_pid,
         };
         Ok((Box::new(handle), rx))
     }
@@ -1188,4 +1248,597 @@ async fn reorders_top_tabs_and_workspaces_and_persists_across_snapshot_restore()
     assert_eq!(restored_top_ids, vec![t3, t1, t2]);
     let restored_t1 = restored.top_tabs.iter().find(|t| t.id == t1).unwrap();
     assert_eq!(restored_t1.workspace_ids[0], ws_c);
+}
+
+#[tokio::test]
+async fn restore_snapshot_refreshes_legacy_builtin_shell_profile_hooks() {
+    use wmux_protocol::layout::SplitTree;
+    use wmux_protocol::model::{TabId, WorkspaceId};
+    use wmux_protocol::snapshot::{
+        PaneSnapshot, SNAPSHOT_SCHEMA_VERSION, TabSnapshot, TopTabSnapshot,
+        WorkspaceRecordSnapshot, WorkspaceSnapshot,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let snapshot_path = dir.path().join("snapshot.json");
+    let top_tab_id = TabId::new();
+    let ws_id = WorkspaceId::new();
+    let inner_tab_id = TabId::new();
+    let pane_id = PaneId::new();
+
+    // Simulate a legacy v0.7.3 snapshot whose serialized `powershell` profile lacks OSC 133;A/B/C.
+    let legacy_shell = ShellProfile {
+        id: "powershell".to_string(),
+        name: "Windows PowerShell".to_string(),
+        program: "powershell.exe".to_string(),
+        args: vec!["-NoLogo".to_string(), "-NoExit".to_string(), "-Command".to_string(), "legacy_only_133D".to_string()],
+        env: Vec::new(),
+    };
+    let snap = WorkspaceSnapshot {
+        schema_version: SNAPSHOT_SCHEMA_VERSION,
+        active_top_tab: Some(top_tab_id),
+        top_tabs: vec![TopTabSnapshot {
+            id: top_tab_id,
+            title: "main".to_string(),
+            active_workspace: Some(ws_id),
+            workspace_ids: vec![ws_id],
+        }],
+        active_workspace: Some(ws_id),
+        workspaces: vec![WorkspaceRecordSnapshot {
+            id: ws_id,
+            name: "legacy".to_string(),
+            active_tab: inner_tab_id,
+            tabs: vec![TabSnapshot {
+                id: inner_tab_id,
+                title: "main".to_string(),
+                active_pane: pane_id,
+                layout: SplitTree::single(pane_id),
+                panes: vec![PaneSnapshot {
+                    id: pane_id,
+                    title: "Windows PowerShell".to_string(),
+                    cwd: Some("D:\\".to_string()),
+                    shell: legacy_shell,
+                }],
+            }],
+        }],
+    };
+    std::fs::write(&snapshot_path, snap.to_json_pretty().unwrap()).unwrap();
+
+    let upgraded_shell = ShellProfile {
+        id: "powershell".to_string(),
+        name: "Windows PowerShell".to_string(),
+        program: "powershell.exe".to_string(),
+        args: vec![
+            "-NoLogo".to_string(),
+            "-NoExit".to_string(),
+            "-Command".to_string(),
+            "133;A 133;B 133;C 133;D".to_string(),
+        ],
+        env: Vec::new(),
+    };
+    let svc = DaemonService::new(
+        DaemonConfig {
+            pipe_name: r"\\.\pipe\wmux-test-upgrade".to_string(),
+            snapshot_path,
+            shells: vec![upgraded_shell.clone()],
+        },
+        Arc::new(FakePtyBackend::default()),
+        Arc::new(RecordingNotifier::default()),
+    );
+
+    assert!(svc.restore_snapshot_if_present().await.unwrap());
+    let (gui, _) = svc.register_client(ClientKind::Gui, true).await;
+    let state = match svc.handle_request(gui, ClientRequest::GetState).await {
+        ServerResponse::State(s) => s,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let restored_pane = state.panes.iter().find(|p| p.id == pane_id).unwrap();
+    assert_eq!(
+        restored_pane.shell.args, upgraded_shell.args,
+        "restoring a legacy snapshot must refresh built-in shell hooks to the current version"
+    );
+}
+
+fn make_service_with_blocks(
+    dir: &TempDir,
+    pty: FakePtyBackend,
+    notifier: RecordingNotifier,
+    block_settings: DaemonBlockSettings,
+) -> DaemonService {
+    let config = DaemonConfig {
+        pipe_name: r"\\.\pipe\wmux-test".to_string(),
+        snapshot_path: dir.path().join("snapshot.json"),
+        shells: vec![ShellProfile::default_windows()],
+    };
+    DaemonService::new_with_block_settings(
+        config,
+        block_settings,
+        Arc::new(pty),
+        Arc::new(notifier),
+    )
+}
+
+#[tokio::test]
+async fn stop_and_delete_block_handle_not_found_write_errors_and_force_cancel() {
+    let dir = TempDir::new().unwrap();
+    let pty = FakePtyBackend::default();
+    let daemon = make_service(&dir, pty.clone(), RecordingNotifier::default());
+    let (gui, mut gui_events) = daemon.register_client(ClientKind::Gui, true).await;
+    let rx = gui_events.as_mut().unwrap();
+
+    // 1. Non-existent pane returns explicit not_found errors for Stop / Restart / Delete / GetPaneBlocks.
+    let missing_pane = PaneId::new();
+    for req in [
+        ClientRequest::StopPaneProcess {
+            pane_id: missing_pane,
+            force: false,
+        },
+        ClientRequest::StopPaneProcess {
+            pane_id: missing_pane,
+            force: true,
+        },
+        ClientRequest::RestartPaneBlock {
+            pane_id: missing_pane,
+            block_id: None,
+        },
+        ClientRequest::DeleteBlock {
+            pane_id: missing_pane,
+            block_id: BlockId(1),
+        },
+        ClientRequest::GetPaneBlocks {
+            pane_id: missing_pane,
+        },
+    ] {
+        match daemon.handle_request(gui, req).await {
+            ServerResponse::Error { code, .. } => assert_eq!(code, "not_found"),
+            other => panic!("expected not_found error, got {other:?}"),
+        }
+    }
+
+    let pane_id = match daemon
+        .handle_request(
+            gui,
+            ClientRequest::CreateWorkspace {
+                name: Some("blocks".to_string()),
+                cwd: Some("E:\\repo".to_string()),
+                shell_profile_id: None,
+            },
+        )
+        .await
+    {
+        ServerResponse::WorkspaceCreated { pane, .. } => pane.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    // 2. Deleting a non-existent block on an existing pane returns not_found.
+    match daemon
+        .handle_request(
+            gui,
+            ClientRequest::DeleteBlock {
+                pane_id,
+                block_id: BlockId(999),
+            },
+        )
+        .await
+    {
+        ServerResponse::Error { code, .. } => assert_eq!(code, "not_found"),
+        other => panic!("expected block not_found, got {other:?}"),
+    }
+
+    // 3. Start a running block via OSC 133;C.
+    pty.emit_output(
+        pane_id,
+        b"\x1b]133;A\x07PS> \x1b]133;B\x07sleep 60\x1b]133;C;cmdline=sleep%2060\x07\r\nworking...\r\n",
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    while rx.try_recv().is_ok() {}
+
+    // 4. Graceful stop propagates PTY write errors instead of swallowing them.
+    pty.set_fail_writes(pane_id, true);
+    match daemon
+        .handle_request(
+            gui,
+            ClientRequest::StopPaneProcess {
+                pane_id,
+                force: false,
+            },
+        )
+        .await
+    {
+        ServerResponse::Error { code, message } => {
+            assert_eq!(code, "pty_write_failed");
+            assert!(
+                message.contains("simulated pty write failure"),
+                "original error cause must be preserved: {message}"
+            );
+        }
+        other => panic!("expected pty_write_failed, got {other:?}"),
+    }
+
+    // 5. Graceful stop with healthy PTY writes Ctrl+C (`0x03`).
+    pty.set_fail_writes(pane_id, false);
+    pty.clear_written(pane_id);
+    assert_eq!(
+        daemon
+            .handle_request(
+                gui,
+                ClientRequest::StopPaneProcess {
+                    pane_id,
+                    force: false,
+                },
+            )
+            .await,
+        ServerResponse::Ack
+    );
+    assert_eq!(pty.written_bytes(pane_id), vec![0x03]);
+
+    // 6. Force stop marks the active running block as Cancelled and broadcasts BlockUpserted.
+    assert_eq!(
+        daemon
+            .handle_request(
+                gui,
+                ClientRequest::StopPaneProcess {
+                    pane_id,
+                    force: true,
+                },
+            )
+            .await,
+        ServerResponse::Ack
+    );
+    let mut saw_cancelled_event = false;
+    let mut cancelled_id = None;
+    while let Ok(ev) = rx.try_recv() {
+        if let ServerEvent::BlockUpserted {
+            pane_id: pid,
+            block,
+        } = ev
+            && pid == pane_id
+            && block.summary.state == BlockState::Cancelled
+        {
+            saw_cancelled_event = true;
+            cancelled_id = Some(block.summary.id);
+        }
+    }
+    assert!(
+        saw_cancelled_event,
+        "force stop must mark active block Cancelled and broadcast BlockUpserted"
+    );
+
+    let blocks_resp = daemon
+        .handle_request(gui, ClientRequest::GetPaneBlocks { pane_id })
+        .await;
+    match blocks_resp {
+        ServerResponse::PaneBlocks {
+            blocks,
+            active_block,
+            ..
+        } => {
+            assert!(active_block.is_none());
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0].summary.state, BlockState::Cancelled);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // 7. Deleting the cancelled block succeeds and emits BlockDeleted.
+    let bid = cancelled_id.unwrap();
+    assert_eq!(
+        daemon
+            .handle_request(
+                gui,
+                ClientRequest::DeleteBlock {
+                    pane_id,
+                    block_id: bid,
+                },
+            )
+            .await,
+        ServerResponse::Ack
+    );
+    let mut saw_deleted = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(
+            ev,
+            ServerEvent::BlockDeleted {
+                pane_id: pid,
+                block_id
+            } if pid == pane_id && block_id == bid
+        ) {
+            saw_deleted = true;
+        }
+    }
+    assert!(saw_deleted);
+}
+
+#[tokio::test]
+async fn restart_pane_block_supports_graceful_stop_and_timeout_fallback() {
+    assert_eq!(
+        DaemonBlockSettings::default().restart_graceful_timeout_ms,
+        1_500,
+        "spec requires 1.5s graceful stop timeout before force-kill fallback"
+    );
+
+    let dir = TempDir::new().unwrap();
+    let pty = FakePtyBackend::default();
+    let settings = DaemonBlockSettings {
+        restart_graceful_timeout_ms: 140,
+        ..DaemonBlockSettings::default()
+    };
+    let daemon = make_service_with_blocks(&dir, pty.clone(), RecordingNotifier::default(), settings);
+    let (gui, mut gui_events) = daemon.register_client(ClientKind::Gui, true).await;
+    let rx = gui_events.as_mut().unwrap();
+
+    let pane_id = match daemon
+        .handle_request(
+            gui,
+            ClientRequest::CreateWorkspace {
+                name: Some("restart".to_string()),
+                cwd: None,
+                shell_profile_id: None,
+            },
+        )
+        .await
+    {
+        ServerResponse::WorkspaceCreated { pane, .. } => pane.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    // No blocks yet -> RestartPaneBlock returns not_found.
+    match daemon
+        .handle_request(
+            gui,
+            ClientRequest::RestartPaneBlock {
+                pane_id,
+                block_id: None,
+            },
+        )
+        .await
+    {
+        ServerResponse::Error { code, .. } => assert_eq!(code, "not_found"),
+        other => panic!("expected not_found, got {other:?}"),
+    }
+
+    // Case A: Running block that stops gracefully upon Ctrl+C.
+    pty.emit_output(
+        pane_id,
+        b"\x1b]133;A\x07PS> \x1b]133;B\x07npm run dev\x1b]133;C;cmdline=npm%20run%20dev\x07\r\nready\r\n",
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    pty.clear_written(pane_id);
+
+    let pty_for_graceful = pty.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+        pty_for_graceful.emit_output(pane_id, b"\x1b]133;D;0\x07\x1b]133;A\x07PS> ");
+    });
+
+    assert_eq!(
+        daemon
+            .handle_request(
+                gui,
+                ClientRequest::RestartPaneBlock {
+                    pane_id,
+                    block_id: None,
+                },
+            )
+            .await,
+        ServerResponse::Ack
+    );
+    let written = pty.written_bytes(pane_id);
+    assert!(
+        written.starts_with(&[0x03]),
+        "restart must send Ctrl+C first, got {written:?}"
+    );
+    assert!(
+        written.ends_with(b"npm run dev\r"),
+        "restart must re-deliver command cleanly, got {:?}",
+        String::from_utf8_lossy(&written)
+    );
+
+    // Case B: Running block that ignores Ctrl+C -> hits graceful timeout, marks Cancelled, then re-delivers.
+    pty.emit_output(
+        pane_id,
+        b"\x1b]133;C;cmdline=cargo%20watch\x07\r\nwatching...\r\n",
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    while rx.try_recv().is_ok() {}
+    pty.clear_written(pane_id);
+
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        daemon
+            .handle_request(
+                gui,
+                ClientRequest::RestartPaneBlock {
+                    pane_id,
+                    block_id: None,
+                },
+            )
+            .await,
+        ServerResponse::Ack
+    );
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(120),
+        "must wait the full graceful timeout before fallback cancellation"
+    );
+    let written_fallback = pty.written_bytes(pane_id);
+    assert_eq!(written_fallback, b"\x03cargo watch\r");
+
+    let mut saw_cancelled = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let ServerEvent::BlockUpserted { block, .. } = ev
+            && block.summary.command == "cargo watch"
+            && block.summary.state == BlockState::Cancelled
+        {
+            saw_cancelled = true;
+        }
+    }
+    assert!(
+        saw_cancelled,
+        "timed-out running block must be finalized as Cancelled before re-delivery"
+    );
+}
+
+#[tokio::test]
+async fn get_pane_blocks_guards_against_ipc_frame_size_limit() {
+    let dir = TempDir::new().unwrap();
+    let pty = FakePtyBackend::default();
+    let frame_budget = 6_000usize;
+    let settings = DaemonBlockSettings {
+        max_blocks_per_pane: 50,
+        max_lines_per_pane: 10_000,
+        max_ipc_frame_bytes: frame_budget,
+        ..DaemonBlockSettings::default()
+    };
+    let daemon = make_service_with_blocks(&dir, pty.clone(), RecordingNotifier::default(), settings);
+    let (gui, _) = daemon.register_client(ClientKind::Gui, false).await;
+
+    let pane_id = match daemon
+        .handle_request(
+            gui,
+            ClientRequest::CreateWorkspace {
+                name: Some("huge-blocks".to_string()),
+                cwd: None,
+                shell_profile_id: None,
+            },
+        )
+        .await
+    {
+        ServerResponse::WorkspaceCreated { pane, .. } => pane.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    // Produce 12 colorful completed blocks whose combined JSON exceeds `frame_budget`.
+    for idx in 1..=12 {
+        let mut out = format!("\x1b]133;A\x07PS> \x1b]133;B\x07cmd-{idx}\x1b]133;C;cmdline=cmd-{idx}\x07\r\n");
+        for line in 0..4 {
+            out.push_str(&format!(
+                "\x1b[31mR{idx}-{line}\x1b[32mG{idx}-{line}\x1b[34mB{idx}-{line}\x1b[33mY{idx}-{line}\x1b[0m\r\n"
+            ));
+        }
+        out.push_str("\x1b]133;D;0\x07");
+        pty.emit_output(pane_id, out.as_bytes());
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let resp = daemon
+        .handle_request(gui, ClientRequest::GetPaneBlocks { pane_id })
+        .await;
+    let msg = ServerMessage::Response {
+        request_id: 42,
+        response: resp.clone(),
+    };
+    let wire = encode_server_message(&msg).expect("guarded PaneBlocks must encode without FrameTooLarge");
+    assert!(
+        wire.len() - 4 <= frame_budget,
+        "encoded payload {} must fit within budget {frame_budget}",
+        wire.len() - 4
+    );
+    match resp {
+        ServerResponse::PaneBlocks { blocks, .. } => {
+            assert!(!blocks.is_empty(), "must retain at least newest block");
+            assert!(
+                blocks.len() < 12,
+                "oldest blocks should be dropped to stay within budget"
+            );
+            assert_eq!(
+                blocks.last().unwrap().summary.command,
+                "cmd-12",
+                "newest block must be preserved"
+            );
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn process_probe_emits_telemetry_without_redundant_state_changed_broadcasts() {
+    let dir = TempDir::new().unwrap();
+    let my_pid = std::process::id();
+    let pty = FakePtyBackend::with_shell_pid(my_pid);
+    let settings = DaemonBlockSettings {
+        process_probe_delay_ms: 20,
+        process_probe_interval_ms: 40,
+        ..DaemonBlockSettings::default()
+    };
+    let daemon = make_service_with_blocks(&dir, pty.clone(), RecordingNotifier::default(), settings);
+    let (gui, mut gui_events) = daemon.register_client(ClientKind::Gui, true).await;
+    let rx = gui_events.as_mut().unwrap();
+
+    let pane_id = match daemon
+        .handle_request(
+            gui,
+            ClientRequest::CreateWorkspace {
+                name: Some("probe".to_string()),
+                cwd: None,
+                shell_profile_id: None,
+            },
+        )
+        .await
+    {
+        ServerResponse::WorkspaceCreated { pane, .. } => pane.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    pty.emit_output(
+        pane_id,
+        b"\x1b]133;A\x07PS> \x1b]133;B\x07long-task\x1b]133;C;cmdline=long-task\x07\r\n",
+    );
+    // Wait until the CommandStarted block event & initial StateChanged are flushed, then clear queue.
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    while rx.try_recv().is_ok() {}
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut telemetry_event = None;
+    let mut state_changed_count = 0usize;
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_millis(120), rx.recv()).await {
+            Ok(Some(ServerEvent::ProcessTelemetryUpdated {
+                pane_id: pid,
+                block_id,
+                telemetry,
+            })) if pid == pane_id => {
+                telemetry_event = Some((block_id, telemetry));
+                // Drain any immediately queued events to catch any piggybacked StateChanged.
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                while let Ok(ev) = rx.try_recv() {
+                    if matches!(ev, ServerEvent::StateChanged(_)) {
+                        state_changed_count += 1;
+                    }
+                }
+                break;
+            }
+            Ok(Some(ServerEvent::StateChanged(_))) => {
+                state_changed_count += 1;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => {}
+        }
+    }
+
+    let (block_id, telemetry) = telemetry_event.expect("expected ProcessTelemetryUpdated event");
+    let telemetry = telemetry.expect("expected non-empty telemetry for current Windows process");
+    assert!(telemetry.pid > 0);
+    assert!(!telemetry.name.is_empty());
+    assert!(
+        telemetry.pid == my_pid || telemetry.child_count > 0,
+        "telemetry must describe either our process or one of its child processes: {telemetry:?}"
+    );
+    assert_eq!(
+        state_changed_count, 0,
+        "process probe loop must NOT broadcast redundant full StateChanged snapshots"
+    );
+
+    // Fresh GetState snapshot must still include the updated telemetry on PaneInfo.active_block.
+    let state = match daemon.handle_request(gui, ClientRequest::GetState).await {
+        ServerResponse::State(s) => s,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let pane = state.panes.iter().find(|p| p.id == pane_id).unwrap();
+    let active = pane.active_block.as_ref().expect("active_block present");
+    assert_eq!(active.id, block_id);
+    assert!(
+        active.process.as_ref().is_some_and(|p| p.pid > 0),
+        "GetState must expose updated ProcessTelemetry on PaneInfo.active_block"
+    );
 }

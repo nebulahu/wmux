@@ -40,6 +40,145 @@ define_id!(WorkspaceId);
 define_id!(TabId);
 define_id!(PaneId);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BlockId(pub u64);
+
+impl fmt::Display for BlockId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BlockState {
+    Running,
+    Completed { exit_code: Option<i32> },
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessTelemetry {
+    pub pid: u32,
+    pub name: String,
+    pub memory_bytes: u64,
+    #[serde(default)]
+    pub listening_ports: Vec<u16>,
+    #[serde(default)]
+    pub child_count: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockSpan {
+    pub text: String,
+    pub fg: Rgb,
+    pub bg: Rgb,
+    pub flags: CellFlags,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BlockLine {
+    pub spans: Vec<BlockSpan>,
+}
+
+impl BlockLine {
+    pub fn plain_text(&self) -> String {
+        let mut out = String::new();
+        for span in &self.spans {
+            out.push_str(&span.text);
+        }
+        out
+    }
+
+    /// Converts a grid row of `TerminalCell`s into compact run-length styled spans,
+    /// stripping wide-char spacers and trailing default-background spaces.
+    pub fn from_cells(cells: &[TerminalCell], default_bg: Rgb) -> Self {
+        let mut last_meaningful = 0usize;
+        for (idx, cell) in cells.iter().enumerate() {
+            if cell.flags.wide_spacer {
+                continue;
+            }
+            let has_visible_bg = cell.bg != default_bg || cell.flags.inverse;
+            if cell.ch != ' ' || has_visible_bg || cell.flags.underline {
+                last_meaningful = idx + 1;
+            }
+        }
+        let mut spans: Vec<BlockSpan> = Vec::new();
+        for cell in &cells[..last_meaningful] {
+            if cell.flags.wide_spacer {
+                continue;
+            }
+            if let Some(last) = spans.last_mut()
+                && last.fg == cell.fg
+                && last.bg == cell.bg
+                && last.flags == cell.flags
+            {
+                last.text.push(cell.ch);
+            } else {
+                spans.push(BlockSpan {
+                    text: cell.ch.to_string(),
+                    fg: cell.fg,
+                    bg: cell.bg,
+                    flags: cell.flags,
+                });
+            }
+        }
+        Self { spans }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandBlockSummary {
+    pub id: BlockId,
+    pub pane_id: PaneId,
+    pub command: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub git_branch: Option<String>,
+    pub state: BlockState,
+    pub started_at_ms: u64,
+    #[serde(default)]
+    pub finished_at_ms: Option<u64>,
+    #[serde(default)]
+    pub total_lines: usize,
+    #[serde(default)]
+    pub truncated_head_lines: usize,
+    #[serde(default)]
+    pub alt_screen_used: bool,
+    #[serde(default)]
+    pub process: Option<ProcessTelemetry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandBlock {
+    pub summary: CommandBlockSummary,
+    #[serde(default)]
+    pub lines: Vec<BlockLine>,
+}
+
+impl CommandBlock {
+    pub fn plain_output(&self) -> String {
+        let mut out = String::new();
+        for (i, line) in self.lines.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(&line.plain_text());
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneViewMode {
+    #[default]
+    Blocks,
+    Classic,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentStatus {
@@ -103,6 +242,8 @@ pub struct PaneInfo {
     pub unread: bool,
     pub cols: u16,
     pub rows: u16,
+    #[serde(default)]
+    pub active_block: Option<CommandBlockSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +393,10 @@ pub struct TerminalScreenDelta {
     pub cursor: CursorSnapshot,
     pub title: String,
     pub bracketed_paste: bool,
+    #[serde(default)]
+    pub alt_screen: bool,
+    #[serde(default)]
+    pub active_start_row: Option<u16>,
     pub dirty_rows: Vec<DirtyRow>,
 }
 
@@ -268,6 +413,10 @@ pub struct TerminalScreen {
     pub rows_data: Vec<Vec<TerminalCell>>,
     pub title: String,
     pub bracketed_paste: bool,
+    #[serde(default)]
+    pub alt_screen: bool,
+    #[serde(default)]
+    pub active_start_row: Option<u16>,
 }
 
 impl TerminalScreen {
@@ -297,6 +446,8 @@ impl TerminalScreen {
             rows_data,
             title: delta.title.clone(),
             bracketed_paste: delta.bracketed_paste,
+            alt_screen: delta.alt_screen,
+            active_start_row: delta.active_start_row,
         })
     }
 
@@ -341,6 +492,8 @@ impl TerminalScreen {
         self.cursor = delta.cursor;
         self.title = delta.title.clone();
         self.bracketed_paste = delta.bracketed_paste;
+        self.alt_screen = delta.alt_screen;
+        self.active_start_row = delta.active_start_row;
         true
     }
 }

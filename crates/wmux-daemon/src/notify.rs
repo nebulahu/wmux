@@ -37,7 +37,9 @@ impl WindowsToastNotifier {
 
 #[cfg(windows)]
 fn register_hkcu_aumid() -> Option<String> {
-    use std::process::Command;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let aumid = "wmux.Desktop.App";
     let status = Command::new("reg")
         .args([
@@ -51,6 +53,8 @@ fn register_hkcu_aumid() -> Option<String> {
             "wmux",
             "/f",
         ])
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()?;
     if status.status.success() {

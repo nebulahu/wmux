@@ -1,9 +1,12 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use gpui::{
     App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
 use wmux_app::config::AppConfig;
 use wmux_app::ui::app_view::WmuxApp;
 use wmux_app::ui::bridge::shutdown_background_daemon_once;
+use wmux_app::ui::icons::WmuxAssets;
 use wmux_app::ui::win32_window;
 use wmux_cli::client::DaemonClient;
 use wmux_cli::commands::resolve_open_directory_arg;
@@ -11,6 +14,7 @@ use wmux_protocol::ipc::{ClientKind, ClientRequest, ServerResponse};
 use wmux_protocol::model::PaneId;
 
 fn main() {
+    install_crash_log_panic_hook();
     let args: Vec<String> = std::env::args().collect();
 
     // Single-binary internal daemon mode (`wmux __daemon`): hosts ConPTY sessions,
@@ -50,6 +54,7 @@ fn main() {
     };
 
     if !is_gui_launch {
+        attach_parent_console_for_cli();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -123,7 +128,7 @@ fn main() {
 
     let close_all_on_exit = !config.keep_daemon_on_close;
 
-    Application::new().run(move |cx: &mut App| {
+    Application::new().with_assets(WmuxAssets).run(move |cx: &mut App| {
         cx.on_window_closed(move |cx| {
             if cx.windows().is_empty() {
                 shutdown_background_daemon_once(close_all_on_exit);
@@ -163,6 +168,20 @@ fn main() {
     shutdown_background_daemon_once(close_all_on_exit);
 }
 
+#[cfg(windows)]
+fn attach_parent_console_for_cli() {
+    unsafe extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console_for_cli() {}
+
 /// If `wmux.exe` was double-clicked from Explorer (sole owner of a newly created console window),
 /// release that blank console window immediately while keeping CLI output intact when launched
 /// from PowerShell / Windows Terminal.
@@ -183,3 +202,43 @@ fn detach_console_if_launched_directly() {
 
 #[cfg(not(windows))]
 fn detach_console_if_launched_directly() {}
+
+/// Persists uncaught panics to `%APPDATA%\wmux\crash.log` so crashes in detached GUI/daemon
+/// processes leave actionable diagnostics instead of vanishing silently.
+fn install_crash_log_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(dir) = dirs::config_dir().map(|d| d.join("wmux")) {
+            let _ = std::fs::create_dir_all(&dir);
+            let log_path = dir.join("crash.log");
+            if let Ok(meta) = std::fs::metadata(&log_path)
+                && meta.len() > 1024 * 1024
+            {
+                let _ = std::fs::remove_file(&log_path);
+            }
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+            {
+                use std::io::Write;
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let thread_name = std::thread::current()
+                    .name()
+                    .unwrap_or("unnamed")
+                    .to_string();
+                let bt = std::backtrace::Backtrace::capture();
+                let _ = writeln!(
+                    f,
+                    "[{secs}] wmux v{} pid={} thread={thread_name} panic: {info}\n{bt}\n",
+                    env!("CARGO_PKG_VERSION"),
+                    std::process::id(),
+                );
+            }
+        }
+        prev(info);
+    }));
+}

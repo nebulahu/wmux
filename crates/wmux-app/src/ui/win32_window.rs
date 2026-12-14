@@ -41,6 +41,15 @@ mod imp {
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
     const WM_CLOSE: u32 = 0x0010;
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    const IMAGE_ICON: u32 = 1;
+    const LR_SHARED: u32 = 0x8000;
+    const SM_CXICON: i32 = 11;
+    const SM_CYICON: i32 = 12;
+    const SM_CXSMICON: i32 = 49;
+    const SM_CYSMICON: i32 = 50;
     const WM_SYSCOMMAND: u32 = 0x0112;
     const SC_MOVE: usize = 0xF010;
     const HTCAPTION: usize = 0x0002;
@@ -121,6 +130,7 @@ mod imp {
             cb_job_object_info_length: u32,
         ) -> i32;
         fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> i32;
+        fn GetModuleHandleW(lp_module_name: *const u16) -> Handle;
     }
 
     #[link(name = "user32")]
@@ -134,6 +144,15 @@ mod imp {
         fn AllowSetForegroundWindow(process_id: u32) -> i32;
         fn ReleaseCapture() -> i32;
         fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn GetSystemMetrics(n_index: i32) -> i32;
+        fn LoadImageW(
+            h_inst: Handle,
+            name: *const u16,
+            img_type: u32,
+            cx: i32,
+            cy: i32,
+            fu_load: u32,
+        ) -> Handle;
     }
 
     #[link(name = "shell32")]
@@ -178,6 +197,31 @@ mod imp {
     pub fn register_main_window(window: &Window) {
         if let Some(hwnd) = hwnd_from_window(window) {
             MAIN_HWND.store(hwnd, Ordering::Relaxed);
+            apply_window_icon(hwnd);
+        }
+    }
+
+    /// Loads the embedded `RT_GROUP_ICON` (ID = 1) from `wmux.exe` and assigns it to the
+    /// GPUI Win32 `HWND` so the taskbar button and Alt+Tab switcher display the `wmux` logo.
+    fn apply_window_icon(hwnd: Hwnd) {
+        unsafe {
+            let hinst = GetModuleHandleW(core::ptr::null());
+            if hinst == 0 {
+                return;
+            }
+            let icon_res = 1usize as *const u16;
+            let big_w = GetSystemMetrics(SM_CXICON).max(32);
+            let big_h = GetSystemMetrics(SM_CYICON).max(32);
+            let hicon_big = LoadImageW(hinst, icon_res, IMAGE_ICON, big_w, big_h, LR_SHARED);
+            if hicon_big != 0 {
+                let _ = PostMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big);
+            }
+            let small_w = GetSystemMetrics(SM_CXSMICON).max(16);
+            let small_h = GetSystemMetrics(SM_CYSMICON).max(16);
+            let hicon_small = LoadImageW(hinst, icon_res, IMAGE_ICON, small_w, small_h, LR_SHARED);
+            if hicon_small != 0 {
+                let _ = PostMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small);
+            }
         }
     }
 
@@ -211,6 +255,79 @@ mod imp {
         };
         let op: Vec<u16> = "open\0".encode_utf16().collect();
         let mut target: Vec<u16> = url.encode_utf16().collect();
+        target.push(0);
+        let result = unsafe {
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                target.as_ptr(),
+                core::ptr::null(),
+                core::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        result > 32
+    }
+
+    /// Safely opens an existing local file with the system default external app,
+    /// or reveals executable/script files in Explorer so clicking a file never executes it.
+    pub fn open_file_in_external_app(raw_path: &str) -> bool {
+        let trimmed = raw_path.trim().trim_matches('"').trim();
+        let clean = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+        if clean.is_empty() {
+            return false;
+        }
+        let path = std::path::Path::new(clean);
+        if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+            return false;
+        }
+        let is_executable_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.as_str(),
+                    "exe" | "com" | "bat" | "cmd" | "ps1" | "vbs" | "vbe" | "js" | "jse"
+                        | "wsf" | "wsh" | "msi" | "msp" | "scr" | "pif" | "lnk" | "reg"
+                )
+            });
+        if is_executable_ext {
+            return std::process::Command::new("explorer.exe")
+                .arg(format!("/select,{clean}"))
+                .spawn()
+                .is_ok();
+        }
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let mut target: Vec<u16> = clean.encode_utf16().collect();
+        target.push(0);
+        let result = unsafe {
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                target.as_ptr(),
+                core::ptr::null(),
+                core::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        result > 32
+    }
+
+    /// Safely opens an existing local directory in Windows File Explorer (`ShellExecuteW("explore")`).
+    /// Rejects non-existent paths and regular files so arbitrary executables can never be launched.
+    pub fn open_folder_in_explorer(raw_dir: &str) -> bool {
+        let trimmed = raw_dir.trim().trim_matches('"').trim();
+        let clean = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+        if clean.is_empty() {
+            return false;
+        }
+        let path = std::path::Path::new(clean);
+        if !std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
+        let op: Vec<u16> = "explore\0".encode_utf16().collect();
+        let mut target: Vec<u16> = clean.encode_utf16().collect();
         target.push(0);
         let result = unsafe {
             ShellExecuteW(
@@ -447,6 +564,12 @@ mod imp {
     pub fn open_external_url(_raw_url: &str) -> bool {
         false
     }
+    pub fn open_file_in_external_app(_raw_path: &str) -> bool {
+        false
+    }
+    pub fn open_folder_in_explorer(_raw_dir: &str) -> bool {
+        false
+    }
     pub fn bind_pid_to_app_job(_pid: u32) {}
     pub fn is_process_alive(_pid: u32) -> bool {
         false
@@ -472,6 +595,7 @@ mod imp {
 pub use imp::{
     allow_any_foreground_window, bind_pid_to_app_job, bring_main_window_to_foreground,
     close_window, is_client_captured, is_ime_processing_key, is_process_alive, minimize_window,
-    open_external_url, register_main_window, release_capture_and_toggle_maximize,
+    open_external_url, open_file_in_external_app, open_folder_in_explorer, register_main_window,
+    release_capture_and_toggle_maximize,
     start_titlebar_drag_if_captured, terminate_process_tree, toggle_maximize_window,
 };

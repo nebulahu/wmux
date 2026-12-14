@@ -384,3 +384,86 @@ fn pane_search_state_cycles_matches_projects_viewport_and_computes_scroll_offset
     assert_eq!(vis_scrolled.len(), 1);
     assert_eq!(vis_scrolled[0].row, 5);
 }
+
+#[test]
+fn row_segments_sanitize_control_bidi_and_isolate_non_ascii_chars() {
+    use wmux_app::ui::terminal_element::build_row_segments;
+
+    let fg = Rgb::new(220, 220, 220);
+    let bg = Rgb::new(15, 18, 25);
+    let chars = ['A', '\x07', '\u{200B}', '\u{202E}', 'B', '❯', '➜', 'C'];
+    let row: Vec<TerminalCell> = chars
+        .into_iter()
+        .map(|ch| TerminalCell {
+            ch,
+            fg,
+            bg,
+            flags: CellFlags::default(),
+        })
+        .collect();
+
+    let segs = build_row_segments(&row);
+    // ASCII batch "A   B", then isolated '❯', isolated '➜', then ASCII "C".
+    assert_eq!(segs.len(), 4);
+    assert_eq!(segs[0].start_col, 0);
+    assert_eq!(segs[0].text, "A   B");
+    assert_eq!(segs[1].start_col, 5);
+    assert_eq!(segs[1].text, "❯");
+    assert_eq!(segs[2].start_col, 6);
+    assert_eq!(segs[2].text, "➜");
+    assert_eq!(segs[3].start_col, 7);
+    assert_eq!(segs[3].text, "C");
+}
+
+#[test]
+fn word_and_line_selection_bounds_support_git_branches_and_cjk() {
+    use wmux_app::ui::terminal_element::{select_line_bounds_in_row, select_word_bounds_in_row};
+
+    let fg = Rgb::new(220, 220, 220);
+    let bg = Rgb::new(15, 18, 25);
+    let line = "  codex/fix-azyv-1489-supergroup  ";
+    let row: Vec<TerminalCell> = line
+        .chars()
+        .map(|ch| TerminalCell {
+            ch,
+            fg,
+            bg,
+            flags: CellFlags::default(),
+        })
+        .collect();
+
+    // Double-clicking anywhere inside the branch name selects the entire branch token.
+    assert_eq!(select_word_bounds_in_row(&row, 10), Some((2, 31)));
+    assert_eq!(select_word_bounds_in_row(&row, 0), None);
+    // Triple-clicking selects trimmed non-whitespace line bounds.
+    assert_eq!(select_line_bounds_in_row(&row), Some((2, 31)));
+}
+
+#[test]
+fn pty_grid_from_viewport_matches_classic_mode_and_respects_short_panes() {
+    use wmux_app::ui::terminal_element::{
+        PANE_CANVAS_OUTER_INSET_X_PX, compute_pty_grid_from_viewport,
+        compute_terminal_metrics_scaled,
+    };
+
+    // Short pane (300px tall -> 15 rows at 19px line height) MUST report 15 rows, not a hardcoded 28.
+    let (cols_short, rows_short) =
+        compute_pty_grid_from_viewport(900.0, 300.0, 14.0, 1.35, Some(8.4), Some(8.4), 1.0);
+    assert_eq!(rows_short, 15);
+    assert!(rows_short < 28);
+
+    // Classic / Alt-Screen canvas has `PANE_CANVAS_OUTER_INSET_X_PX` on each side of the pane body,
+    // so Blocks mode (Prompt Dock / Running Card) and Alt-Screen compute identical `(cols, rows)`.
+    let classic = compute_terminal_metrics_scaled(
+        0.0,
+        0.0,
+        900.0 - PANE_CANVAS_OUTER_INSET_X_PX * 2.0,
+        300.0,
+        14.0,
+        1.35,
+        Some(8.4),
+        Some(8.4),
+        1.0,
+    );
+    assert_eq!((cols_short, rows_short), (classic.cols, classic.rows));
+}

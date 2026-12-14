@@ -7159,7 +7159,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wmux-app"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -7168,6 +7168,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "toml 0.8.23",
  "tracing",
@@ -7179,7 +7180,7 @@ dependencies = [
 
 [[package]]
 name = "wmux-cli"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -7193,7 +7194,7 @@ dependencies = [
 
 [[package]]
 name = "wmux-daemon"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -7214,7 +7215,7 @@ dependencies = [
 
 [[package]]
 name = "wmux-protocol"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "serde",
  "serde_json",

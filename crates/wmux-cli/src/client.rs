@@ -119,22 +119,34 @@ impl DaemonClient {
                     Err(_) => break,
                 };
                 decoder.push(&buf[..n]);
-                while let Ok(Some(msg)) = decoder.try_decode_server_message() {
-                    match msg {
-                        ServerMessage::Response {
-                            request_id,
-                            response,
-                        } => {
-                            if let Some(tx) = pending_reader.lock().await.remove(&request_id) {
-                                let _ = tx.send(response);
+                let mut decode_failed = false;
+                loop {
+                    match decoder.try_decode_server_message() {
+                        Ok(Some(msg)) => match msg {
+                            ServerMessage::Response {
+                                request_id,
+                                response,
+                            } => {
+                                if let Some(tx) = pending_reader.lock().await.remove(&request_id) {
+                                    let _ = tx.send(response);
+                                }
                             }
-                        }
-                        ServerMessage::Event(ev) => {
-                            if let Some(tx) = &ev_tx {
-                                let _ = tx.send(ev);
+                            ServerMessage::Event(ev) => {
+                                if let Some(tx) = &ev_tx {
+                                    let _ = tx.send(ev);
+                                }
                             }
+                        },
+                        Ok(None) => break,
+                        Err(err) => {
+                            eprintln!("wmux-cli IPC decode error from daemon: {err}");
+                            decode_failed = true;
+                            break;
                         }
                     }
+                }
+                if decode_failed {
+                    break;
                 }
             }
             pending_reader.lock().await.clear();

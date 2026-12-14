@@ -1,7 +1,6 @@
 use crate::config::AppConfig;
-use crate::ui::app_view::WmuxApp;
+use crate::ui::app_view::{SystemIntegrationState, WmuxApp};
 use crate::ui::theme::Theme;
-use crate::update_check::ReleaseUpdateInfo;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -15,18 +14,7 @@ struct ShortcutRow {
 }
 
 fn render_kbd(text: impl Into<SharedString>, mono_font: &str) -> impl IntoElement {
-    div()
-        .px(px(6.0))
-        .py(px(2.0))
-        .rounded(px(4.0))
-        .bg(Theme::bg_kbd())
-        .border_1()
-        .border_color(Theme::border_kbd())
-        .font_family(SharedString::from(mono_font.to_string()))
-        .text_xs()
-        .text_color(Theme::text_primary())
-        .whitespace_nowrap()
-        .child(text.into())
+    crate::ui::primitives::kbd_chip(text, SharedString::from(mono_font.to_string()))
 }
 
 fn render_shortcut_row(row: ShortcutRow, mono_font: &str) -> impl IntoElement {
@@ -146,12 +134,13 @@ fn focus_direction_label(config: &AppConfig) -> String {
 
 pub fn render_guide_modal(
     config: &AppConfig,
-    user_path_installed: bool,
-    explorer_menu_installed: bool,
-    available_update: Option<&ReleaseUpdateInfo>,
-    update_installing: bool,
+    system: &SystemIntegrationState,
     cx: &mut Context<WmuxApp>,
 ) -> impl IntoElement {
+    let user_path_installed = system.user_path_installed;
+    let explorer_menu_installed = system.explorer_menu_installed;
+    let available_update = system.available_update.as_ref();
+    let update_installing = system.update_installing;
     let mono_font = config.font_family.as_str();
     let toggle_help_key = config.shortcut_label("toggle_help", "ctrl+shift+h");
     let tmux_status = match config.tmux_prefix_label() {
@@ -247,9 +236,23 @@ pub fn render_guide_modal(
             secondary: Some("多轮编排"),
         },
         ShortcutRow {
-            label: "Agent 态势看板",
+            label: "切换 Blocks / 经典流",
+            keys: config.shortcut_label("toggle_block_mode", "ctrl+shift+k"),
+            secondary: Some("Warp 块卡片"),
+        },
+        ShortcutRow {
+            label: "跨 Block 卡片选择",
+            keys: format!(
+                "{} / {}",
+                config.shortcut_label("select_prev_block", "ctrl+up"),
+                config.shortcut_label("select_next_block", "ctrl+down"),
+            ),
+            secondary: Some("Space 折叠 / i 问 AI"),
+        },
+        ShortcutRow {
+            label: "进程与 Agent 总控台",
             keys: config.shortcut_label("toggle_mission_control", "ctrl+shift+m"),
-            secondary: Some("跨 Tab 聚合"),
+            secondary: Some("跨 Tab 启停"),
         },
         ShortcutRow {
             label: "打开 / 关闭本说明",
@@ -267,7 +270,7 @@ pub fn render_guide_modal(
         .items_center()
         .justify_center()
         .p(px(20.0))
-        .font_family("Microsoft YaHei UI")
+        .font_family(Theme::UI_FONT_FAMILY)
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, window, cx| {

@@ -56,6 +56,9 @@ pub trait PtyHandle: Send + Sync {
     fn write(&self, data: &[u8]) -> Result<()>;
     fn resize(&self, cols: u16, rows: u16) -> Result<()>;
     fn kill(&self) -> Result<()>;
+    fn shell_pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 pub trait PtyBackend: Send + Sync {
@@ -110,6 +113,10 @@ impl PtyHandle for ConPtyHandle {
             master.take();
         }
         Ok(())
+    }
+
+    fn shell_pid(&self) -> Option<u32> {
+        self.child_pid
     }
 }
 

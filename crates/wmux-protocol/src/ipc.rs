@@ -1,8 +1,9 @@
 use crate::layout::{Direction, SplitAxis, SplitBranch};
 use crate::model::{
-    AgentStatus, CellFlags, CursorSnapshot, DirtyRow, NotificationRecord, PaneId, PaneInfo, Rgb,
-    ShellProfile, TabId, TabInfo, TerminalCell, TerminalScreen, TerminalScreenDelta,
-    TerminalSearchMatch, TopTabInfo, WorkspaceId, WorkspaceInfo,
+    AgentStatus, BlockId, CellFlags, CommandBlock, CommandBlockSummary, CursorSnapshot, DirtyRow,
+    NotificationRecord, PaneId, PaneInfo, ProcessTelemetry, Rgb, ShellProfile, TabId, TabInfo,
+    TerminalCell, TerminalScreen, TerminalScreenDelta, TerminalSearchMatch, TopTabInfo,
+    WorkspaceId, WorkspaceInfo,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
@@ -13,7 +14,7 @@ pub const DEFAULT_MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 
 /// Wire protocol & behavioral version used to detect stale background `wmuxd` instances
 /// after an in-place application upgrade.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Leading payload byte marking a compact binary `ServerEvent::ScreenDelta` frame.
 /// JSON frames always start with `{` (0x7B) or ASCII whitespace, never 0x01.
@@ -186,6 +187,23 @@ pub enum ClientRequest {
         #[serde(default)]
         shell_profile_id: Option<String>,
     },
+    GetPaneBlocks {
+        pane_id: PaneId,
+    },
+    DeleteBlock {
+        pane_id: PaneId,
+        block_id: BlockId,
+    },
+    StopPaneProcess {
+        pane_id: PaneId,
+        #[serde(default)]
+        force: bool,
+    },
+    RestartPaneBlock {
+        pane_id: PaneId,
+        #[serde(default)]
+        block_id: Option<BlockId>,
+    },
     DaemonStatus,
     ShutdownDaemon,
 }
@@ -257,6 +275,12 @@ pub enum ServerResponse {
         truncated: bool,
         error: Option<String>,
     },
+    PaneBlocks {
+        pane_id: PaneId,
+        blocks: Vec<CommandBlock>,
+        #[serde(default)]
+        active_block: Option<CommandBlockSummary>,
+    },
     Status(DaemonStatusInfo),
     Error {
         code: String,
@@ -285,6 +309,19 @@ pub enum ServerEvent {
         pane_id: PaneId,
         exit_code: Option<i32>,
     },
+    BlockUpserted {
+        pane_id: PaneId,
+        block: CommandBlock,
+    },
+    BlockDeleted {
+        pane_id: PaneId,
+        block_id: BlockId,
+    },
+    ProcessTelemetryUpdated {
+        pane_id: PaneId,
+        block_id: BlockId,
+        telemetry: Option<ProcessTelemetry>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -311,6 +348,241 @@ pub fn encode_server_message(msg: &ServerMessage) -> Result<Vec<u8>, CodecError>
         return wrap_length_prefixed(&payload);
     }
     encode_frame(msg)
+}
+
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_encoded_len<T: Serialize>(value: &T) -> usize {
+    let mut counter = ByteCounter(0);
+    if serde_json::to_writer(&mut counter, value).is_ok() {
+        counter.0
+    } else {
+        usize::MAX
+    }
+}
+
+fn trim_block_lines_to_budget(mut block: CommandBlock, max_block_bytes: usize) -> CommandBlock {
+    if json_encoded_len(&block) <= max_block_bytes {
+        return block;
+    }
+    let original_lines = std::mem::take(&mut block.lines);
+    let original_count = original_lines.len();
+    // Reserve small headroom for `truncated_head_lines` digits growing when lines are dropped.
+    let empty_len = json_encoded_len(&block).saturating_add(24);
+    if empty_len >= max_block_bytes {
+        block.summary.truncated_head_lines = block
+            .summary
+            .truncated_head_lines
+            .saturating_add(original_count);
+        return block;
+    }
+
+    let mut avail = max_block_bytes.saturating_sub(empty_len);
+    let mut kept_rev = Vec::new();
+    for line in original_lines.into_iter().rev() {
+        let line_len = json_encoded_len(&line);
+        let cost = if kept_rev.is_empty() {
+            line_len
+        } else {
+            line_len.saturating_add(1)
+        };
+        if cost <= avail {
+            avail = avail.saturating_sub(cost);
+            kept_rev.push(line);
+        } else if kept_rev.is_empty() {
+            // Even the newest single line exceeds `avail`; shrink spans so the block still fits.
+            let mut shrunk = line;
+            while !shrunk.spans.is_empty() && json_encoded_len(&shrunk) > avail {
+                let half = shrunk.spans.len() / 2;
+                shrunk.spans.truncate(half);
+            }
+            if !shrunk.spans.is_empty() && json_encoded_len(&shrunk) <= avail {
+                kept_rev.push(shrunk);
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+
+    kept_rev.reverse();
+    let dropped = original_count.saturating_sub(kept_rev.len());
+    block.summary.truncated_head_lines = block.summary.truncated_head_lines.saturating_add(dropped);
+    block.lines = kept_rev;
+
+    while !block.lines.is_empty() && json_encoded_len(&block) > max_block_bytes {
+        let drop_n = (block.lines.len() / 4).max(1);
+        block.lines.drain(..drop_n);
+        block.summary.truncated_head_lines =
+            block.summary.truncated_head_lines.saturating_add(drop_n);
+    }
+    block
+}
+
+/// Fits a `ServerResponse::PaneBlocks` payload within `max_frame_bytes` (e.g.
+/// [`DEFAULT_MAX_FRAME_SIZE`]) by dropping the oldest blocks first, and if even the newest
+/// block alone exceeds the budget, trimming its oldest lines while updating
+/// `summary.truncated_head_lines`.
+pub fn fit_pane_blocks_response_to_budget(
+    pane_id: PaneId,
+    blocks: Vec<CommandBlock>,
+    mut active_block: Option<CommandBlockSummary>,
+    max_frame_bytes: usize,
+) -> ServerResponse {
+    let probe = ServerMessage::Response {
+        request_id: u64::MAX,
+        response: ServerResponse::PaneBlocks {
+            pane_id,
+            blocks,
+            active_block,
+        },
+    };
+    if json_encoded_len(&probe) <= max_frame_bytes {
+        let ServerMessage::Response { response, .. } = probe else {
+            unreachable!();
+        };
+        return response;
+    }
+
+    let ServerMessage::Response {
+        response:
+            ServerResponse::PaneBlocks {
+                blocks,
+                active_block: extracted_active,
+                ..
+            },
+        ..
+    } = probe
+    else {
+        unreachable!();
+    };
+    active_block = extracted_active;
+
+    let mut base_overhead = json_encoded_len(&ServerMessage::Response {
+        request_id: u64::MAX,
+        response: ServerResponse::PaneBlocks {
+            pane_id,
+            blocks: Vec::new(),
+            active_block: active_block.clone(),
+        },
+    });
+    if base_overhead > max_frame_bytes {
+        active_block = None;
+        base_overhead = json_encoded_len(&ServerMessage::Response {
+            request_id: u64::MAX,
+            response: ServerResponse::PaneBlocks {
+                pane_id,
+                blocks: Vec::new(),
+                active_block: None,
+            },
+        });
+    }
+
+    let mut remaining = max_frame_bytes.saturating_sub(base_overhead);
+    let mut kept_rev: Vec<CommandBlock> = Vec::new();
+    for block in blocks.into_iter().rev() {
+        let block_len = json_encoded_len(&block);
+        let cost = if kept_rev.is_empty() {
+            block_len
+        } else {
+            block_len.saturating_add(1)
+        };
+        if cost <= remaining {
+            remaining = remaining.saturating_sub(cost);
+            kept_rev.push(block);
+        } else if kept_rev.is_empty() {
+            let trimmed = trim_block_lines_to_budget(block, remaining);
+            let trimmed_len = json_encoded_len(&trimmed);
+            if trimmed_len <= remaining {
+                kept_rev.push(trimmed);
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+    kept_rev.reverse();
+
+    let mut msg = ServerMessage::Response {
+        request_id: u64::MAX,
+        response: ServerResponse::PaneBlocks {
+            pane_id,
+            blocks: kept_rev,
+            active_block,
+        },
+    };
+    while json_encoded_len(&msg) > max_frame_bytes {
+        let ServerMessage::Response {
+            response: ServerResponse::PaneBlocks { blocks, .. },
+            ..
+        } = &mut msg
+        else {
+            break;
+        };
+        if blocks.len() > 1 {
+            blocks.remove(0);
+        } else if let Some(only) = blocks.first_mut()
+            && !only.lines.is_empty()
+        {
+            let drop_n = (only.lines.len() / 2).max(1);
+            only.lines.drain(..drop_n);
+            only.summary.truncated_head_lines =
+                only.summary.truncated_head_lines.saturating_add(drop_n);
+        } else {
+            blocks.clear();
+            break;
+        }
+    }
+
+    let ServerMessage::Response { response, .. } = msg else {
+        unreachable!();
+    };
+    response
+}
+
+/// Ensures a `ServerEvent::BlockUpserted` event fits within `max_frame_bytes` by trimming
+/// oldest lines of the block if a single block's styled spans would exceed the IPC frame limit.
+pub fn fit_block_upserted_event_to_budget(
+    pane_id: PaneId,
+    block: CommandBlock,
+    max_frame_bytes: usize,
+) -> ServerEvent {
+    let probe = ServerMessage::Event(ServerEvent::BlockUpserted { pane_id, block });
+    if json_encoded_len(&probe) <= max_frame_bytes {
+        let ServerMessage::Event(ev) = probe else {
+            unreachable!();
+        };
+        return ev;
+    }
+    let ServerMessage::Event(ServerEvent::BlockUpserted { mut block, .. }) = probe else {
+        unreachable!();
+    };
+    let empty_block = CommandBlock {
+        summary: block.summary.clone(),
+        lines: Vec::new(),
+    };
+    let overhead = json_encoded_len(&ServerMessage::Event(ServerEvent::BlockUpserted {
+        pane_id,
+        block: empty_block,
+    }))
+    .saturating_sub(json_encoded_len(&CommandBlock {
+        summary: block.summary.clone(),
+        lines: Vec::new(),
+    }));
+    let block_budget = max_frame_bytes.saturating_sub(overhead);
+    block = trim_block_lines_to_budget(block, block_budget);
+    ServerEvent::BlockUpserted { pane_id, block }
 }
 
 fn wrap_length_prefixed(payload: &[u8]) -> Result<Vec<u8>, CodecError> {
@@ -348,6 +620,12 @@ fn encode_binary_screen_delta(delta: &TerminalScreenDelta) -> Result<Vec<u8>, Co
     if delta.bracketed_paste {
         hdr_flags |= 1 << 2;
     }
+    if delta.alt_screen {
+        hdr_flags |= 1 << 3;
+    }
+    if delta.active_start_row.is_some() {
+        hdr_flags |= 1 << 4;
+    }
     out.push(hdr_flags);
 
     out.extend_from_slice(&delta.cols.to_le_bytes());
@@ -356,6 +634,9 @@ fn encode_binary_screen_delta(delta: &TerminalScreenDelta) -> Result<Vec<u8>, Co
     out.extend_from_slice(&delta.cursor.row.to_le_bytes());
     out.extend_from_slice(&(delta.display_offset.min(u32::MAX as usize) as u32).to_le_bytes());
     out.extend_from_slice(&(delta.history_size.min(u32::MAX as usize) as u32).to_le_bytes());
+    if let Some(active_row) = delta.active_start_row {
+        out.extend_from_slice(&active_row.to_le_bytes());
+    }
 
     out.extend_from_slice(&(title_bytes.len() as u16).to_le_bytes());
     out.extend_from_slice(title_bytes);
@@ -487,6 +768,8 @@ fn decode_binary_screen_delta(payload: &[u8]) -> Result<TerminalScreenDelta, Cod
     let full = (hdr_flags & (1 << 0)) != 0;
     let cursor_visible = (hdr_flags & (1 << 1)) != 0;
     let bracketed_paste = (hdr_flags & (1 << 2)) != 0;
+    let alt_screen = (hdr_flags & (1 << 3)) != 0;
+    let has_active_start_row = (hdr_flags & (1 << 4)) != 0;
 
     let cols = cur.u16()?;
     let rows = cur.u16()?;
@@ -500,6 +783,11 @@ fn decode_binary_screen_delta(payload: &[u8]) -> Result<TerminalScreenDelta, Cod
     let cursor_row = cur.u16()?;
     let display_offset = cur.u32()? as usize;
     let history_size = cur.u32()? as usize;
+    let active_start_row = if has_active_start_row {
+        Some(cur.u16()?)
+    } else {
+        None
+    };
 
     let title_len = cur.u16()? as usize;
     let title = std::str::from_utf8(cur.take(title_len)?)
@@ -590,6 +878,8 @@ fn decode_binary_screen_delta(payload: &[u8]) -> Result<TerminalScreenDelta, Cod
         },
         title,
         bracketed_paste,
+        alt_screen,
+        active_start_row,
         dirty_rows,
     })
 }

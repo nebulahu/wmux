@@ -324,17 +324,34 @@ impl StdioMcpSession {
         Ok(())
     }
 
-    fn recv_response(&self, expected_id: u64, deadline: Instant, server_name: &str) -> Result<Value> {
+    fn recv_response(
+        &self,
+        expected_id: u64,
+        deadline: Instant,
+        server_name: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Value> {
         loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                bail!("MCP 服务 `{server_name}` 调用已取消");
+            }
             let now = Instant::now();
             if now >= deadline {
                 bail!("MCP 服务 `{server_name}` 响应超时");
             }
-            let wait = deadline.saturating_duration_since(now);
-            let msg = match self.rx.recv_timeout(wait) {
+            let remaining = deadline.saturating_duration_since(now);
+            let slice = if cancel.is_some() {
+                remaining.min(Duration::from_millis(50))
+            } else {
+                remaining
+            };
+            let msg = match self.rx.recv_timeout(slice) {
                 Ok(v) => v,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    bail!("MCP 服务 `{server_name}` 响应超时");
+                    if Instant::now() >= deadline {
+                        bail!("MCP 服务 `{server_name}` 响应超时");
+                    }
+                    continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     bail!("MCP 服务 `{server_name}` 进程提前退出");
@@ -354,7 +371,12 @@ impl StdioMcpSession {
         }
     }
 
-    fn handshake(&mut self, deadline: Instant, server_name: &str) -> Result<()> {
+    fn handshake(
+        &mut self,
+        deadline: Instant,
+        server_name: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
         self.send_json(&json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -368,7 +390,7 @@ impl StdioMcpSession {
                 }
             }
         }))?;
-        let _ = self.recv_response(1, deadline, server_name)?;
+        let _ = self.recv_response(1, deadline, server_name, cancel)?;
         self.send_json(&json!({
             "jsonrpc": "2.0",
             "method": "notifications/initialized"
@@ -383,7 +405,7 @@ pub fn list_server_tools_blocking(
 ) -> Result<Vec<McpToolSpec>> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(200));
     let mut sess = StdioMcpSession::spawn(cfg)?;
-    sess.handshake(deadline, &cfg.name)?;
+    sess.handshake(deadline, &cfg.name, None)?;
 
     sess.send_json(&json!({
         "jsonrpc": "2.0",
@@ -391,7 +413,7 @@ pub fn list_server_tools_blocking(
         "method": "tools/list",
         "params": {}
     }))?;
-    let result = sess.recv_response(2, deadline, &cfg.name)?;
+    let result = sess.recv_response(2, deadline, &cfg.name, None)?;
     let tools_arr = result
         .get("tools")
         .and_then(|v| v.as_array())
@@ -430,9 +452,22 @@ pub fn call_server_tool_blocking(
     arguments: &Value,
     timeout_ms: u64,
 ) -> Result<String> {
+    call_server_tool_blocking_cancellable(cfg, tool_name, arguments, timeout_ms, None)
+}
+
+pub fn call_server_tool_blocking_cancellable(
+    cfg: &McpServerConfig,
+    tool_name: &str,
+    arguments: &Value,
+    timeout_ms: u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        bail!("MCP 服务 `{}` 调用已取消", cfg.name);
+    }
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(200));
     let mut sess = StdioMcpSession::spawn(cfg)?;
-    sess.handshake(deadline, &cfg.name)?;
+    sess.handshake(deadline, &cfg.name, cancel)?;
 
     sess.send_json(&json!({
         "jsonrpc": "2.0",
@@ -443,7 +478,7 @@ pub fn call_server_tool_blocking(
             "arguments": arguments,
         }
     }))?;
-    let result = sess.recv_response(2, deadline, &cfg.name)?;
+    let result = sess.recv_response(2, deadline, &cfg.name, cancel)?;
     let is_tool_error = result
         .get("isError")
         .and_then(|v| v.as_bool())
@@ -472,6 +507,54 @@ pub fn call_server_tool_blocking(
         bail!("{clipped}");
     }
     Ok(clipped)
+}
+
+pub const MCP_DYNAMIC_DISCOVERY_THRESHOLD: usize = 15;
+
+/// Ranks cached MCP tool specs against a natural-language or keyword query so large MCP setups
+/// (> 15 tools) can dynamically load only the relevant tool schemas without bloating prompts.
+pub fn search_mcp_tool_specs<'a>(
+    specs: &'a [McpToolSpec],
+    query: &str,
+    limit: usize,
+) -> Vec<&'a McpToolSpec> {
+    let tokens: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return specs.iter().take(limit).collect();
+    }
+    let mut scored: Vec<(i32, &'a McpToolSpec)> = Vec::new();
+    for spec in specs {
+        let name_l = spec.tool_name.to_ascii_lowercase();
+        let srv_l = spec.server_name.to_ascii_lowercase();
+        let ns_l = spec.namespaced_name.to_ascii_lowercase();
+        let desc_l = spec.description.to_ascii_lowercase();
+        let mut score = 0i32;
+        for tok in &tokens {
+            if name_l == *tok {
+                score += 120;
+            } else if name_l.contains(tok) {
+                score += 70;
+            } else if srv_l == *tok || srv_l.contains(tok) {
+                score += 50;
+            } else if ns_l.contains(tok) {
+                score += 40;
+            } else if desc_l.contains(tok) {
+                score += 25;
+            }
+        }
+        if score > 0 {
+            scored.push((score, spec));
+        }
+    }
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.namespaced_name.cmp(&b.1.namespaced_name))
+    });
+    scored.into_iter().take(limit).map(|(_, s)| s).collect()
 }
 
 pub fn discover_all_mcp_tools(

@@ -3,11 +3,10 @@ use std::net::TcpListener;
 use std::sync::atomic::AtomicBool;
 use tempfile::TempDir;
 use wmux_app::ai::{
-    AiQueryContext, AiStreamEvent, ChatMessage, ChatRole, InputRoute, MarkdownSegment, RiskLevel,
-    SseStreamParser, ToolCall, assess_command_risk, classify_agent_input,
-    classify_shell_command_risk, detect_terminal_error, parse_ai_suggestion,
-    parse_chat_completions_endpoint, prune_conversation_messages, query_ai_blocking, redact_secret,
-    split_markdown_segments, stream_ai_chat, truncate_tool_output,
+    AiStreamEvent, ChatMessage, ChatRole, InputRoute, MarkdownSegment, RiskLevel, SseStreamParser,
+    ToolCall, assess_command_risk, classify_agent_input, classify_shell_command_risk,
+    detect_terminal_error, parse_chat_completions_endpoint, prune_conversation_messages,
+    redact_secret, split_markdown_segments, stream_ai_chat, truncate_tool_output,
 };
 use wmux_app::ai_tools::{
     PathAccess, builtin_tool_definitions, check_read_path_access, detect_pane_busy_reason,
@@ -57,6 +56,7 @@ fn sample_pane_info(status: AgentStatus) -> PaneInfo {
         unread: false,
         cols: 80,
         rows: 24,
+        active_block: None,
     }
 }
 
@@ -160,6 +160,8 @@ fn detects_terminal_command_errors_and_busy_panes() {
         ],
         title: "PowerShell".to_string(),
         bracketed_paste: false,
+        alt_screen: false,
+        active_start_row: None,
     };
     assert!(detect_pane_busy_reason(&idle_pane, Some(&idle_screen), false).is_none());
 
@@ -355,11 +357,6 @@ fn parses_endpoints_persists_ai_config_and_redacts_secrets() {
     assert!(!redacted.contains("sk-secret-987654"));
     assert!(redacted.contains("[REDACTED]"));
 
-    let sug = parse_ai_suggestion(
-        r#"{"intent":"查看文件","command":"Get-ChildItem","explanation":"列出文件","risk":"safe"}"#,
-    );
-    assert_eq!(sug.command.as_deref(), Some("Get-ChildItem"));
-
     let tmp = TempDir::new().unwrap();
     let cfg_path = tmp.path().join("config.toml");
     let ai = AiConfig {
@@ -384,7 +381,14 @@ fn parses_endpoints_persists_ai_config_and_redacts_secrets() {
         router.handle_key(&KeyStroke::new("y", Modifiers::CTRL | Modifiers::SHIFT)),
         wmux_app::config::KeyOutcome::Action(AppAction::ToggleAiAssistant)
     );
-    assert_eq!(builtin_tool_definitions().len(), 11);
+    let defs = builtin_tool_definitions();
+    assert_eq!(defs.len(), 13);
+    assert!(
+        !defs
+            .iter()
+            .any(|d| d["function"]["name"].as_str() == Some("open_editor")),
+        "built-in open_editor tool must stay removed"
+    );
 }
 
 #[cfg(windows)]
@@ -493,44 +497,6 @@ fn winhttp_streaming_client_supports_sse_and_auto_downgrades_when_tools_unsuppor
     assert!(saw_downgrade_notice);
     assert!(out.tools_downgraded);
     assert_eq!(out.content, "已降级流式正常回复");
-
-    // 2. Keep legacy `query_ai_blocking` regression check passing as well.
-    let listener_legacy = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr_legacy = listener_legacy.local_addr().unwrap();
-    let server_legacy = std::thread::spawn(move || {
-        let (mut stream, _) = listener_legacy.accept().unwrap();
-        let mut buf = [0u8; 4096];
-        let _ = stream.read(&mut buf);
-        let body = serde_json::json!({
-            "choices": [{
-                "message": {
-                    "content": "{\"intent\":\"列出目录文件\",\"command\":\"Get-ChildItem\",\"explanation\":\"列出当前目录内容\",\"risk\":\"safe\"}"
-                }
-            }]
-        })
-        .to_string();
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        stream.write_all(resp.as_bytes()).unwrap();
-    });
-
-    let cfg_legacy = AiConfig {
-        base_url: format!("http://127.0.0.1:{}/v1", addr_legacy.port()),
-        ..cfg
-    };
-    let ctx = AiQueryContext {
-        shell_name: "PowerShell".to_string(),
-        cwd: Some("E:\\repo".to_string()),
-        terminal_snippet: "PS E:\\repo>".to_string(),
-        user_prompt: "查看当前目录文件".to_string(),
-        is_error_diagnosis: false,
-    };
-    let suggestion = query_ai_blocking(&cfg_legacy, &ctx).unwrap();
-    server_legacy.join().unwrap();
-    assert_eq!(suggestion.command.as_deref(), Some("Get-ChildItem"));
 }
 
 #[cfg(windows)]
@@ -1663,4 +1629,580 @@ fn gemini_omits_empty_parameters_for_list_panes_and_surfaces_stream_errors() {
         format!("{err:#}").contains("quota exceeded"),
         "expected SSE error surfaced, got: {err:#}"
     );
+}
+
+#[test]
+fn git_readonly_allowlist_supports_global_flags_and_worktree_list() {
+    assert_eq!(
+        classify_shell_command_risk("git --no-optional-locks status"),
+        RiskLevel::Safe
+    );
+    assert_eq!(
+        classify_shell_command_risk("git -C E:/repo --no-pager log -n 5"),
+        RiskLevel::Safe
+    );
+    assert_eq!(
+        classify_shell_command_risk("git worktree list --porcelain"),
+        RiskLevel::Safe
+    );
+    assert_eq!(
+        classify_shell_command_risk("git config --list"),
+        RiskLevel::Safe
+    );
+    assert_eq!(
+        classify_shell_command_risk("git symbolic-ref --short HEAD"),
+        RiskLevel::Safe
+    );
+
+    // Unsafe global flags or mutating subcommands must NOT be classified Safe.
+    assert_eq!(
+        classify_shell_command_risk("git -c core.pager=calc status"),
+        RiskLevel::Caution
+    );
+    assert_eq!(
+        classify_shell_command_risk("git config user.name evil"),
+        RiskLevel::Caution
+    );
+    assert_eq!(
+        classify_shell_command_risk("git symbolic-ref -d HEAD"),
+        RiskLevel::Caution
+    );
+    assert_eq!(
+        classify_shell_command_risk("git checkout main"),
+        RiskLevel::Caution
+    );
+}
+
+#[test]
+fn git_inspect_reports_stale_index_lock_and_ongoing_merge_without_locking() {
+    use wmux_app::ai_tools::execute_git_inspect;
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let repo = std::env::temp_dir().join(format!(
+        "wmux_ai_git_lock_test_{}_{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&repo).expect("create temp repo dir");
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .expect("git init");
+    assert!(init.success());
+
+    let lock_path = repo.join(".git").join("index.lock");
+    std::fs::write(&lock_path, b"stale").expect("create index.lock");
+    std::fs::write(repo.join(".git").join("MERGE_HEAD"), b"deadbeef\n").expect("create MERGE_HEAD");
+
+    let report = execute_git_inspect(&repo, false);
+    assert!(
+        report.contains("index.lock"),
+        "expected index.lock diagnostic in report: {report}"
+    );
+    assert!(
+        report.contains("MERGE"),
+        "expected ongoing merge state in report: {report}"
+    );
+    assert!(
+        report.contains("git status"),
+        "expected git status section even when index.lock exists: {report}"
+    );
+
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn direct_shell_command_captures_stdout_stderr_and_exit_code() {
+    use wmux_app::ai_tools::execute_direct_shell_command;
+
+    let tmp = TempDir::new().unwrap();
+    let ok_res = execute_direct_shell_command(
+        "Write-Output 'WMUX_DIRECT_OK'",
+        Some(tmp.path()),
+        None,
+        10_000,
+        None,
+    );
+    assert!(ok_res.spawn_error.is_none(), "spawn error: {:?}", ok_res.spawn_error);
+    assert!(!ok_res.timed_out);
+    assert!(!ok_res.cancelled);
+    assert_eq!(ok_res.exit_code, Some(0));
+    assert!(
+        ok_res.stdout.contains("WMUX_DIRECT_OK"),
+        "unexpected stdout: {}",
+        ok_res.stdout
+    );
+
+    let fail_res = execute_direct_shell_command(
+        "[Console]::Error.WriteLine('WMUX_ERR_LINE'); exit 7",
+        Some(tmp.path()),
+        None,
+        10_000,
+        None,
+    );
+    assert_eq!(fail_res.exit_code, Some(7));
+    assert!(
+        fail_res.stderr.contains("WMUX_ERR_LINE"),
+        "unexpected stderr: {}",
+        fail_res.stderr
+    );
+}
+
+#[test]
+fn turn_tool_loop_guard_warns_on_second_and_circuit_breaks_on_third_identical_call() {
+    use wmux_app::ui::ai_session::{ToolLoopVerdict, TurnToolLoopGuard};
+
+    let mut guard = TurnToolLoopGuard::default();
+
+    // Canonicalized JSON key ordering treats reordered args as identical.
+    assert_eq!(
+        guard.check_before_execute("c1", "run_command", r#"{"command":"git status","wait_mode":"completion"}"#),
+        ToolLoopVerdict::Allow
+    );
+    assert!(!guard.take_repeat_warning("c1"));
+    assert!(!guard.record_outcome("c1", "run_command", false));
+
+    assert_eq!(
+        guard.check_before_execute("c2", "run_command", r#"{"wait_mode":"completion","command":"git status"}"#),
+        ToolLoopVerdict::WarnRepeat { count: 2 }
+    );
+    assert!(guard.take_repeat_warning("c2"));
+    assert!(!guard.record_outcome("c2", "run_command", false));
+
+    assert_eq!(
+        guard.check_before_execute("c3", "run_command", r#"{"command":"git status","wait_mode":"completion"}"#),
+        ToolLoopVerdict::CircuitBreak {
+            count: 3,
+            reason: "identical_call_loop"
+        }
+    );
+
+    // Reset clears loop history for the next user turn, and 3 consecutive identical errors also trip circuit breaker.
+    guard.reset();
+    for (idx, cid) in ["e1", "e2", "e3"].iter().enumerate() {
+        let _ = guard.check_before_execute(cid, "git_inspect", "{}");
+        let tripped = guard.record_outcome(cid, "git_inspect", true);
+        assert_eq!(tripped, idx == 2);
+    }
+}
+
+#[test]
+fn ai_permission_mode_three_tier_roundtrip_and_legacy_compat() {
+    use wmux_app::config::{AiConfig, AiPermissionMode, AppConfig};
+
+    // Legacy config without `permission_mode` falls back to `auto_approve_safe`.
+    let legacy_safe = AppConfig::from_toml("[ai]\nauto_approve_safe = true\n").unwrap();
+    assert_eq!(
+        legacy_safe.ai.effective_permission_mode(),
+        AiPermissionMode::AutoSafe
+    );
+    assert!(!legacy_safe.ai.is_full_auto());
+
+    let legacy_manual = AppConfig::from_toml("[ai]\nauto_approve_safe = false\n").unwrap();
+    assert_eq!(
+        legacy_manual.ai.effective_permission_mode(),
+        AiPermissionMode::Manual
+    );
+
+    // Cycling order: Manual -> AutoSafe -> FullAuto -> Manual.
+    assert_eq!(AiPermissionMode::Manual.next(), AiPermissionMode::AutoSafe);
+    assert_eq!(AiPermissionMode::AutoSafe.next(), AiPermissionMode::FullAuto);
+    assert_eq!(AiPermissionMode::FullAuto.next(), AiPermissionMode::Manual);
+
+    // Explicit `full_auto` persists cleanly and reloads identically.
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let mut ai = AiConfig::default();
+    ai.set_permission_mode(AiPermissionMode::FullAuto);
+    assert!(ai.is_full_auto());
+    assert!(ai.auto_approve_safe);
+
+    AppConfig::save_ai_config_at(&cfg_path, &ai).unwrap();
+    let raw = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(raw.contains(r#"permission_mode = "full_auto""#));
+    let loaded = AppConfig::from_toml(&raw).unwrap();
+    assert_eq!(
+        loaded.ai.effective_permission_mode(),
+        AiPermissionMode::FullAuto
+    );
+    assert!(loaded.ai.is_full_auto());
+}
+
+#[test]
+fn compaction_preserves_tool_targets_and_loop_guard_survives_step_continue() {
+    use wmux_app::ai::{ChatMessage, ToolCall, compact_conversation_messages};
+    use wmux_app::ui::ai_session::{ToolLoopVerdict, TurnToolLoopGuard};
+
+    // 1. Compaction keeps exact file path & command targets so the agent doesn't re-read files after compaction.
+    let mut msgs = vec![
+        ChatMessage::user("跑 E:\\AI\\agent_learn 里的 demo3.py"),
+        ChatMessage::assistant(
+            "",
+            "先读取 demo3.py",
+            vec![ToolCall {
+                id: "tc-read".to_string(),
+                name: "read_file".to_string(),
+                arguments: r#"{"path":"E:\\AI\\agent_learn\\course_three\\demo3.py"}"#.to_string(),
+            }],
+        ),
+        ChatMessage::tool("tc-read", "read_file", "1 | import os\n".repeat(40)),
+        ChatMessage::assistant(
+            "",
+            "",
+            vec![ToolCall {
+                id: "tc-run".to_string(),
+                name: "run_command".to_string(),
+                arguments: r#"{"command":"python course_three/demo3.py"}"#.to_string(),
+            }],
+        ),
+        ChatMessage::tool("tc-run", "run_command", "OK\n".repeat(40)),
+        ChatMessage::assistant("已读完并运行。", "", vec![]),
+        ChatMessage::user("继续检查 demo3_openai.py"),
+        ChatMessage::assistant("好的。", "", vec![]),
+    ];
+    let rep = compact_conversation_messages(&mut msgs, 4, 200, 2).expect("must compact");
+    assert!(rep.compacted_messages > 0);
+    let summary = &msgs[0].content;
+    assert!(
+        summary.contains(r"read_file(E:\AI\agent_learn\course_three\demo3.py)"),
+        "compaction summary must retain read file path: {summary}"
+    );
+    assert!(
+        summary.contains("run_command(python course_three/demo3.py)"),
+        "compaction summary must retain command target: {summary}"
+    );
+
+    // 2. Loop guard normalizes Windows paths, persists across step-limit continue, and resets reads on write.
+    let mut guard = TurnToolLoopGuard::default();
+    assert_eq!(
+        guard.check_before_execute(
+            "r1",
+            "read_file",
+            r#"{"path":"E:\\AI\\agent_learn\\demo3.py"}"#
+        ),
+        ToolLoopVerdict::Allow
+    );
+    guard.continue_after_step_limit();
+    assert_eq!(
+        guard.check_before_execute(
+            "r2",
+            "read_file",
+            r#"{"path":"e:/ai/agent_learn/demo3.py"}"#
+        ),
+        ToolLoopVerdict::WarnRepeat { count: 2 }
+    );
+    assert_eq!(
+        guard.check_before_execute(
+            "r3",
+            "read_file",
+            r#"{"path":"E:\\AI\\agent_learn\\demo3.py\\"}"#
+        ),
+        ToolLoopVerdict::CircuitBreak {
+            count: 3,
+            reason: "identical_call_loop"
+        }
+    );
+
+    // After a file write, read counts are invalidated so verifying the edited file is allowed.
+    guard.invalidate_readonly_counts();
+    assert_eq!(
+        guard.check_before_execute(
+            "r4",
+            "read_file",
+            r#"{"path":"E:\\AI\\agent_learn\\demo3.py"}"#
+        ),
+        ToolLoopVerdict::Allow
+    );
+}
+
+#[test]
+fn cwd_sanitization_and_effective_cwd_precedence_prefer_active_pane() {
+    use std::path::PathBuf;
+    use wmux_app::ai_tools::{
+        extract_prompt_cwd_from_screen, msys_path_to_windows, resolve_effective_cwd,
+        sanitize_cwd_string,
+    };
+
+    // PowerShell FileSystem provider prefix, file:// URI with %20 & UTF-8 Chinese, verbatim \\?\
+    assert_eq!(
+        sanitize_cwd_string(r"Microsoft.PowerShell.Core\FileSystem::E:\work\repo").as_deref(),
+        Some(r"E:\work\repo")
+    );
+    assert_eq!(
+        sanitize_cwd_string("file:///E:/work/my%20dir/%E6%B5%8B%E8%AF%95").as_deref(),
+        Some(r"E:\work\my dir\测试")
+    );
+    assert_eq!(
+        sanitize_cwd_string(r"\\?\D:\projects\wmux").as_deref(),
+        Some(r"D:\projects\wmux")
+    );
+    assert_eq!(
+        sanitize_cwd_string("/E:/work/demo").as_deref(),
+        Some(r"E:\work\demo")
+    );
+    assert_eq!(
+        sanitize_cwd_string("/home/alice/project").as_deref(),
+        Some("/home/alice/project")
+    );
+    assert_eq!(sanitize_cwd_string("   \"\"  "), None);
+
+    // MSYS2 / Git Bash path conversion
+    assert_eq!(
+        msys_path_to_windows("/e/AiTool/Tmux").as_deref(),
+        Some(r"E:\AiTool\Tmux")
+    );
+    assert_eq!(msys_path_to_windows("/c").as_deref(), Some(r"C:\"));
+    assert_eq!(msys_path_to_windows("/home/alice"), None);
+
+    // Strict precedence: pane_cwd > active_block_cwd > latest_block_cwd > workspace_cwd
+    assert_eq!(
+        resolve_effective_cwd(
+            Some(r"E:\pane_dir"),
+            Some(r"E:\active_blk"),
+            Some(r"E:\latest_blk"),
+            Some(r"E:\ws_dir"),
+        ),
+        Some(PathBuf::from(r"E:\pane_dir"))
+    );
+    assert_eq!(
+        resolve_effective_cwd(
+            None,
+            Some(r"Microsoft.PowerShell.Core\FileSystem::E:\active_blk"),
+            Some(r"E:\latest_blk"),
+            Some(r"E:\ws_dir"),
+        ),
+        Some(PathBuf::from(r"E:\active_blk"))
+    );
+    assert_eq!(
+        resolve_effective_cwd(None, None, Some(r"E:\latest_blk"), Some(r"E:\ws_dir")),
+        Some(PathBuf::from(r"E:\latest_blk"))
+    );
+    assert_eq!(
+        resolve_effective_cwd(None, None, None, Some(r"E:\ws_dir")),
+        Some(PathBuf::from(r"E:\ws_dir"))
+    );
+
+    // Live screen prompt fallback: works on idle prompt, ignores command output & alt-screen
+    let tmp = TempDir::new().unwrap();
+    let dir_str = tmp.path().to_string_lossy().into_owned();
+    let idle_prompt_screen = TerminalScreen {
+        pane_id: PaneId::new(),
+        seq: 0,
+        cols: 120,
+        rows: 2,
+        display_offset: 0,
+        history_size: 0,
+        cursor: CursorSnapshot {
+            col: 0,
+            row: 1,
+            visible: true,
+        },
+        rows_data: vec![
+            make_row("output line", 120),
+            make_row(&format!("PS {dir_str}> "), 120),
+        ],
+        title: "PowerShell".to_string(),
+        bracketed_paste: false,
+        alt_screen: false,
+        active_start_row: None,
+    };
+    assert_eq!(
+        extract_prompt_cwd_from_screen(&idle_prompt_screen).as_deref(),
+        Some(dir_str.as_str())
+    );
+
+    // Non-empty text after `>` (command output) and alt_screen must NOT be treated as prompt CWD
+    let output_line_screen = TerminalScreen {
+        rows_data: vec![
+            make_row("header", 120),
+            make_row(&format!("PS {dir_str}> echo fake"), 120),
+        ],
+        ..idle_prompt_screen.clone()
+    };
+    assert_eq!(extract_prompt_cwd_from_screen(&output_line_screen), None);
+
+    let alt_screen = TerminalScreen {
+        alt_screen: true,
+        ..idle_prompt_screen
+    };
+    assert_eq!(extract_prompt_cwd_from_screen(&alt_screen), None);
+}
+
+#[test]
+fn direct_shell_command_plan_preserves_cwd_for_powershell_git_bash_and_wsl() {
+    use std::path::Path;
+    use wmux_app::ai_tools::{execute_direct_shell_command, plan_direct_shell_command};
+
+    let tmp = TempDir::new().unwrap();
+    let target_dir = tmp.path().join("测试 目录");
+    std::fs::create_dir_all(&target_dir).unwrap();
+
+    // 1. PowerShell: real subprocess runs in exact target dir (including spaces + Chinese chars)
+    let ps_profile = ShellProfile {
+        id: "powershell".to_string(),
+        name: "Windows PowerShell".to_string(),
+        program: "powershell.exe".to_string(),
+        args: Vec::new(),
+        env: Vec::new(),
+    };
+    let res = execute_direct_shell_command(
+        "(Get-Location).Path",
+        Some(&target_dir),
+        Some(&ps_profile),
+        15_000,
+        None,
+    );
+    assert!(res.spawn_error.is_none(), "spawn error: {:?}", res.spawn_error);
+    assert_eq!(res.exit_code, Some(0));
+    let expected_canon = std::fs::canonicalize(&target_dir).unwrap();
+    let actual_canon = std::fs::canonicalize(res.stdout.trim()).unwrap();
+    assert_eq!(
+        actual_canon, expected_canon,
+        "PowerShell direct command executed in wrong directory: got `{}`, expected `{}`",
+        res.stdout.trim(),
+        target_dir.display()
+    );
+    assert_eq!(
+        res.executed_cwd.as_deref(),
+        Some(target_dir.to_string_lossy().as_ref())
+    );
+
+    // 2. Non-existent or missing explicit CWD must fail explicitly instead of silently running in wmux.exe's dir!
+    let missing_dir = tmp.path().join("does_not_exist_999");
+    let err = plan_direct_shell_command("Get-Location", Some(&missing_dir), Some(&ps_profile))
+        .expect_err("non-existent explicit cwd must not silently fall back to process cwd");
+    assert!(err.contains("不存在"));
+
+    let missing_none_err = plan_direct_shell_command("Get-Location", None, Some(&ps_profile))
+        .expect_err("missing cwd on Windows shell must fail explicitly instead of falling back");
+    assert!(missing_none_err.contains("未识别到当前终端的有效工作目录"));
+
+    // 3. Git Bash sets `CHERE_INVOKING=1` so `/etc/profile` does NOT `cd $HOME`
+    let git_bash = ShellProfile {
+        id: "git-bash".to_string(),
+        name: "Git Bash".to_string(),
+        program: "bash.exe".to_string(),
+        args: Vec::new(),
+        env: Vec::new(),
+    };
+    let bash_plan =
+        plan_direct_shell_command("pwd", Some(&target_dir), Some(&git_bash)).unwrap();
+    assert!(
+        bash_plan
+            .env
+            .iter()
+            .any(|(k, v)| k == "CHERE_INVOKING" && v == "1"),
+        "Git Bash direct command must set CHERE_INVOKING=1, got: {:?}",
+        bash_plan.env
+    );
+    assert_eq!(bash_plan.host_cwd.as_deref(), Some(target_dir.as_path()));
+
+    // 4. WSL passes `--cd <win_path>` for Windows paths, `cd -- '<escaped>' &&` for Linux paths,
+    //    and `--cd ~` when CWD is unknown.
+    let wsl = ShellProfile {
+        id: "wsl-ubuntu".to_string(),
+        name: "WSL (Ubuntu)".to_string(),
+        program: "wsl.exe".to_string(),
+        args: vec!["-d".to_string(), "Ubuntu".to_string()],
+        env: Vec::new(),
+    };
+    let wsl_win = plan_direct_shell_command("pwd", Some(&target_dir), Some(&wsl)).unwrap();
+    let cd_idx = wsl_win
+        .args
+        .iter()
+        .position(|a| a == "--cd")
+        .expect("WSL Windows cwd must pass --cd");
+    assert_eq!(wsl_win.args[cd_idx + 1], target_dir.to_string_lossy());
+    assert_eq!(wsl_win.host_cwd.as_deref(), Some(target_dir.as_path()));
+
+    let wsl_linux =
+        plan_direct_shell_command("pwd", Some(Path::new("/home/alice/my 'proj'")), Some(&wsl))
+            .unwrap();
+    assert_eq!(wsl_linux.host_cwd, None);
+    assert_eq!(
+        wsl_linux.executed_cwd.as_deref(),
+        Some("/home/alice/my 'proj'")
+    );
+    assert!(
+        wsl_linux
+            .args
+            .last()
+            .is_some_and(|cmd| cmd.contains("cd -- '/home/alice/my '\"'\"'proj'\"'\"'' && pwd")),
+        "unexpected WSL Linux command args: {:?}",
+        wsl_linux.args
+    );
+
+    let wsl_none = plan_direct_shell_command("pwd", None, Some(&wsl)).unwrap();
+    assert!(wsl_none.args.windows(2).any(|w| w == ["--cd", "~"]));
+}
+
+#[test]
+fn dual_agent_mode_physically_isolates_readonly_tools_caps_steps_and_persists() {
+    use wmux_app::ai::{
+        MAX_DIAGNOSE_AGENT_STEPS, MAX_EXECUTE_AGENT_STEPS, MAX_FULL_AUTO_AGENT_STEPS,
+        build_agent_system_prompt_for_mode,
+    };
+    use wmux_app::ai_tools::{is_readonly_tool_name, readonly_tool_definitions};
+    use wmux_app::config::{AiAgentMode, AiConfig, AppConfig};
+
+    // 1. Default mode is Diagnose; step budgets permanently capped at 2 / 6 (no more 20-step loops).
+    assert_eq!(AiConfig::default().agent_mode, AiAgentMode::Diagnose);
+    assert_eq!(MAX_DIAGNOSE_AGENT_STEPS, 2);
+    assert_eq!(MAX_EXECUTE_AGENT_STEPS, 6);
+    assert_eq!(MAX_FULL_AUTO_AGENT_STEPS, 6);
+
+    // 2. Diagnose tool list physically strips all execution/write/process-control tools.
+    let ro = readonly_tool_definitions();
+    assert_eq!(ro.len(), 7);
+    for def in &ro {
+        let name = def["function"]["name"].as_str().unwrap();
+        assert!(
+            is_readonly_tool_name(name),
+            "unexpected non-readonly tool in diagnose schema: {name}"
+        );
+    }
+    for forbidden in [
+        "run_command",
+        "edit_file",
+        "write_file",
+        "split_pane",
+        "stop_process",
+        "restart_block",
+        "open_editor",
+    ] {
+        assert!(!is_readonly_tool_name(forbidden));
+        assert!(
+            !ro.iter()
+                .any(|d| d["function"]["name"].as_str() == Some(forbidden)),
+            "forbidden tool leaked into readonly schema: {forbidden}"
+        );
+    }
+
+    // 3. Mode-specific system prompts enforce 0-step direct answers & remove open_editor leftovers.
+    let diag_prompt =
+        build_agent_system_prompt_for_mode(AiAgentMode::Diagnose, "PowerShell", Some(r"D:\"), "#1");
+    assert!(diag_prompt.contains("诊断 / 问答"));
+    assert!(diag_prompt.contains("不要调用任何工具"));
+    assert!(!diag_prompt.contains("open_editor"));
+
+    let exec_prompt =
+        build_agent_system_prompt_for_mode(AiAgentMode::Execute, "PowerShell", Some(r"D:\"), "#1");
+    assert!(exec_prompt.contains("动手执行"));
+    assert!(exec_prompt.contains("6 步"));
+    assert!(!exec_prompt.contains("open_editor"));
+
+    // 4. Config round-trip persists `agent_mode` cleanly and defaults legacy configs to Diagnose.
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let mut ai = AiConfig::default();
+    ai.agent_mode = AiAgentMode::Execute;
+    AppConfig::save_ai_config_at(&cfg_path, &ai).unwrap();
+    let loaded = AppConfig::from_toml(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(loaded.ai.agent_mode, AiAgentMode::Execute);
+
+    let legacy = AppConfig::from_toml("[ai]\nenabled = true\nmodel = \"test\"\n").unwrap();
+    assert_eq!(legacy.ai.agent_mode, AiAgentMode::Diagnose);
 }

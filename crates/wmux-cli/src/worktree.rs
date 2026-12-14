@@ -24,6 +24,25 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
         .with_context(|| format!("无法执行 git 命令（目录: {}）", dir.display()))
 }
 
+fn run_git_readonly(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
+    let mut cmd = Command::new("git");
+    cmd.arg("--no-optional-locks")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.output()
+        .with_context(|| format!("无法执行 git 命令（目录: {}）", dir.display()))
+}
+
 pub fn validate_branch_name(raw: &str) -> Result<String> {
     let b = raw.trim();
     if b.is_empty() {
@@ -117,7 +136,7 @@ pub fn sanitize_branch_slug(branch: &str) -> String {
 }
 
 fn resolve_main_repo_root(dir: &Path) -> Result<PathBuf> {
-    let out = run_git(dir, &["rev-parse", "--git-common-dir", "--show-toplevel"])?;
+    let out = run_git_readonly(dir, &["rev-parse", "--git-common-dir", "--show-toplevel"])?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         bail!(
@@ -209,7 +228,7 @@ pub fn create_git_worktree(
     }
 
     let ref_name = format!("refs/heads/{branch}");
-    let branch_exists = run_git(&main_repo_root, &["show-ref", "--verify", "--quiet", &ref_name])
+    let branch_exists = run_git_readonly(&main_repo_root, &["show-ref", "--verify", "--quiet", &ref_name])
         .map(|o| o.status.success())
         .unwrap_or(false);
 
@@ -273,7 +292,7 @@ pub fn inspect_linked_worktree(dir: &Path) -> Option<LinkedWorktreeStatus> {
     if !dir.exists() {
         return None;
     }
-    let out = run_git(
+    let out = run_git_readonly(
         dir,
         &["rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"],
     )
@@ -324,7 +343,7 @@ pub fn inspect_linked_worktree(dir: &Path) -> Option<LinkedWorktreeStatus> {
     };
 
     // Query branch independently so unborn/orphan branches still succeed.
-    let branch = run_git(&toplevel, &["symbolic-ref", "--short", "-q", "HEAD"])
+    let branch = run_git_readonly(&toplevel, &["symbolic-ref", "--short", "-q", "HEAD"])
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -342,7 +361,7 @@ pub fn inspect_linked_worktree(dir: &Path) -> Option<LinkedWorktreeStatus> {
 }
 
 fn query_dirty_entries(worktree_path: &Path) -> Result<(bool, Vec<String>)> {
-    let out = run_git(worktree_path, &["status", "--porcelain"])?;
+    let out = run_git_readonly(worktree_path, &["status", "--porcelain"])?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         bail!("git status 失败: {}", stderr.trim());

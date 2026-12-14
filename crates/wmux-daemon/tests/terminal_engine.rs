@@ -88,8 +88,15 @@ fn extracts_osc_notifications_bell_and_osc133_command_markers() {
         "s3: {s3:?}"
     );
 
-    let s4 = engine.feed(b"\x1b]133;C\x07running\x1b]133;D;0\x07");
-    assert!(s4.contains(&TerminalSignal::CommandStarted), "s4: {s4:?}");
+    let s4 = engine.feed(b"\x1b]133;A\x07PS> \x1b]133;B\x07echo hi\r\n\x1b]133;C;cmdline=echo%20hi\x07running\x1b]133;D;0\x07");
+    assert!(s4.contains(&TerminalSignal::PromptStarted), "s4: {s4:?}");
+    assert!(s4.contains(&TerminalSignal::CommandInputStarted), "s4: {s4:?}");
+    assert!(
+        s4.contains(&TerminalSignal::CommandStarted {
+            command: Some("echo hi".to_string())
+        }),
+        "s4: {s4:?}"
+    );
     assert!(
         s4.contains(&TerminalSignal::CommandFinished { exit_code: Some(0) }),
         "s4: {s4:?}"
@@ -225,4 +232,257 @@ fn searches_scrollback_and_screen_with_cjk_columns_case_and_regex() {
     assert!(is_trunc);
     assert_eq!(capped.len(), 2);
     assert!(capped[0].grid_line < capped[1].grid_line);
+}
+
+#[test]
+fn block_store_tracks_osc133_lifecycle_alt_screen_cmd_heuristic_and_retention() {
+    use wmux_daemon::blocks::BlockStore;
+    use wmux_protocol::model::BlockState;
+
+    let pane_id = PaneId::new();
+    let mut engine = TerminalEngine::new(pane_id, 80, 12);
+    let mut store = BlockStore::with_limits(pane_id, "pwsh", 3, 200, 60);
+
+    // 1. Complete command with OSC 133 A/B/C/D in a single chunk (tests chunked anti-drift hook).
+    let mut mutations = Vec::new();
+    engine.feed_with_hook(
+        b"\x1b]133;A\x07PS E:\\repo> \x1b]133;B\x07cargo test\r\n\x1b]133;C;cmdline=cargo%20test\x07running 2 tests\r\ntest ok\r\n\x1b]133;D;0\x07\x1b]133;A\x07PS E:\\repo> \x1b]133;B\x07",
+        |term, sig| {
+            mutations.extend(store.on_signal(term, sig, Some("main")));
+        },
+    );
+    assert_eq!(mutations.len(), 2); // Running + Completed
+    let blocks = store.all_blocks();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].summary.command, "cargo test");
+    assert_eq!(blocks[0].summary.state, BlockState::Completed { exit_code: Some(0) });
+    assert_eq!(blocks[0].summary.git_branch.as_deref(), Some("main"));
+    assert!(blocks[0].plain_output().contains("running 2 tests"));
+    assert!(blocks[0].plain_output().contains("test ok"));
+
+    // 2. Alt-screen command produces a clean summary block with alt_screen_used = true.
+    engine.feed_with_hook(
+        b"vim main.rs\r\n\x1b]133;C;cmdline=vim%20main.rs\x07\x1b[?1049hFULLSCREEN TUI\x1b[?1049l\x1b]133;D;0\x07",
+        |term, sig| {
+            store.on_signal(term, sig, Some("main"));
+        },
+    );
+    let blocks = store.all_blocks();
+    assert_eq!(blocks.len(), 2);
+    assert!(blocks[1].summary.alt_screen_used);
+    assert!(blocks[1].lines.is_empty());
+
+    // 3. Retention limit (max_blocks = 3) evicts oldest block cleanly.
+    for i in 1..=3 {
+        let payload = format!(
+            "\x1b]133;A\x07PS> \x1b]133;B\x07echo {i}\r\n\x1b]133;C;cmdline=echo%20{i}\x07out-{i}\r\n\x1b]133;D;0\x07"
+        );
+        engine.feed_with_hook(payload.as_bytes(), |term, sig| {
+            store.on_signal(term, sig, None);
+        });
+    }
+    let blocks = store.all_blocks();
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks[0].summary.command, "echo 1");
+    assert_eq!(blocks[2].summary.command, "echo 3");
+
+    // 4. Delete middle block.
+    let mid_id = blocks[1].summary.id;
+    assert!(store.delete_block(mid_id));
+    assert!(!store.delete_block(mid_id));
+    assert_eq!(store.all_blocks().len(), 2);
+
+    // 5. CMD heuristic starts block on Enter and closes on next OSC 133;A prompt return.
+    let mut cmd_engine = TerminalEngine::new(pane_id, 80, 10);
+    let mut cmd_store = BlockStore::new(pane_id, "cmd");
+    cmd_engine.feed_with_hook(b"\x1b]133;A\x07C:\\repo>\x1b]133;B\x07dir", |term, sig| {
+        cmd_store.on_signal(term, sig, None);
+    });
+    let started = cmd_store.on_user_input(&cmd_engine, b"\r", None);
+    assert_eq!(started.len(), 1);
+    assert_eq!(cmd_store.active_summary().unwrap().command, "dir");
+
+    cmd_engine.feed_with_hook(b"\r\nfile1.txt\r\n\x1b]133;A\x07C:\\repo>\x1b]133;B\x07", |term, sig| {
+        cmd_store.on_signal(term, sig, None);
+    });
+    assert!(cmd_store.active_summary().is_none());
+    let cmd_blocks = cmd_store.all_blocks();
+    assert_eq!(cmd_blocks.len(), 1);
+    assert_eq!(cmd_blocks[0].summary.command, "dir");
+    assert!(cmd_blocks[0].plain_output().contains("file1.txt"));
+}
+
+#[test]
+fn block_store_handles_cancelled_state_total_line_eviction_truncation_and_fallback_without_preexec() {
+    use wmux_daemon::blocks::BlockStore;
+    use wmux_protocol::model::BlockState;
+
+    let pane_id = PaneId::new();
+    let mut engine = TerminalEngine::new(pane_id, 80, 12);
+    // max_blocks = 10, max_total_lines = 100 (minimum enforced), max_lines_per_block = 50 (minimum enforced)
+    let mut store = BlockStore::with_limits(pane_id, "pwsh", 10, 100, 50);
+
+    // 1. Active running block cancelled via `mark_active_cancelled`.
+    engine.feed_with_hook(
+        b"\x1b]133;A\x07PS> \x1b]133;B\x07sleep 99\r\n\x1b]133;C;cmdline=sleep%2099\x07working...\r\n",
+        |term, sig| {
+            store.on_signal(term, sig, Some("dev"));
+        },
+    );
+    assert_eq!(
+        store.active_summary().map(|s| s.state),
+        Some(BlockState::Running)
+    );
+    let cancelled = store
+        .mark_active_cancelled(&engine)
+        .expect("active running block should be cancellable");
+    assert_eq!(cancelled.summary.state, BlockState::Cancelled);
+    assert!(cancelled.summary.finished_at_ms.is_some());
+    assert!(cancelled.plain_output().contains("working..."));
+    assert!(store.active_summary().is_none());
+    // Cancelling again when idle is a no-op.
+    assert!(store.mark_active_cancelled(&engine).is_none());
+
+    // 2. Single block exceeding `max_lines_per_block` (50) preserves head + tail and reports omitted count.
+    let mut big_payload = String::from("\x1b]133;A\x07PS> \x1b]133;B\x07gen-logs\r\n\x1b]133;C;cmdline=gen-logs\x07");
+    for i in 1..=80 {
+        big_payload.push_str(&format!("log-row-{i}\r\n"));
+    }
+    big_payload.push_str("\x1b]133;D;0\x07");
+    engine.feed_with_hook(big_payload.as_bytes(), |term, sig| {
+        store.on_signal(term, sig, None);
+    });
+    let blocks = store.all_blocks();
+    let big = blocks.last().expect("big block archived");
+    assert_eq!(big.summary.total_lines, 80);
+    assert_eq!(big.lines.len(), 50);
+    assert_eq!(big.summary.truncated_head_lines, 30);
+    assert_eq!(big.lines.first().unwrap().plain_text().trim(), "log-row-1");
+    assert_eq!(big.lines.last().unwrap().plain_text().trim(), "log-row-80");
+
+    // 3. Total-line retention limit (100) evicts oldest blocks via VecDeque without panicking.
+    for run in 0..4 {
+        let mut payload = format!(
+            "\x1b]133;A\x07PS> \x1b]133;B\x07batch-{run}\r\n\x1b]133;C;cmdline=batch-{run}\x07"
+        );
+        for l in 1..=40 {
+            payload.push_str(&format!("b{run}-line-{l}\r\n"));
+        }
+        payload.push_str("\x1b]133;D;0\x07");
+        engine.feed_with_hook(payload.as_bytes(), |term, sig| {
+            store.on_signal(term, sig, None);
+        });
+    }
+    let retained = store.all_blocks();
+    let retained_lines: usize = retained.iter().map(|b| b.lines.len()).sum();
+    assert!(
+        retained_lines <= 100,
+        "retained lines ({retained_lines}) must obey max_total_lines=100"
+    );
+    assert_eq!(retained.last().unwrap().summary.command, "batch-3");
+
+    // 4. Output line identical to the command is NOT stripped when 133;C started on the next line.
+    engine.feed_with_hook(
+        b"\x1b]133;A\x07PS> \x1b]133;B\x07echo-self\r\n\x1b]133;C;cmdline=echo-self\x07echo-self\r\n\x1b]133;D;0\x07",
+        |term, sig| {
+            store.on_signal(term, sig, None);
+        },
+    );
+    let self_block = store.all_blocks().pop().unwrap();
+    assert_eq!(self_block.plain_output().trim(), "echo-self");
+
+    // 5. Fallback without preexec (`133;A/B` + `133;D`, missing `133;C`) archives command & output.
+    let mut fb_engine = TerminalEngine::new(pane_id, 80, 10);
+    let mut fb_store = BlockStore::new(pane_id, "pwsh");
+    fb_engine.feed_with_hook(
+        b"\x1b]133;A\x07PS> \x1b]133;B\x07fallback-cmd\r\nfallback-out\r\n\x1b]133;D;2\x07",
+        |term, sig| {
+            fb_store.on_signal(term, sig, Some("feat"));
+        },
+    );
+    let fb_blocks = fb_store.all_blocks();
+    assert_eq!(fb_blocks.len(), 1);
+    assert_eq!(fb_blocks[0].summary.command, "fallback-cmd");
+    assert_eq!(
+        fb_blocks[0].summary.state,
+        BlockState::Completed { exit_code: Some(2) }
+    );
+    assert_eq!(fb_blocks[0].plain_output().trim(), "fallback-out");
+    assert_eq!(fb_blocks[0].summary.git_branch.as_deref(), Some("feat"));
+}
+
+#[test]
+fn osc7_decodes_percent_chinese_unc_and_heuristic_ignores_command_output_and_alt_screen() {
+    let pane_id = PaneId::new();
+    let mut engine = TerminalEngine::new(pane_id, 120, 10);
+
+    // 1. Percent-encoded `%2520`, spaces, `#`, and UTF-8 Chinese characters round-trip cleanly.
+    let s1 = engine.feed(
+        b"\x1b]7;file:///E:/My%20Dir/%E4%B8%AD%E6%96%87/100%2520%20%231\x07",
+    );
+    assert!(
+        s1.contains(&TerminalSignal::CwdChanged(
+            r"E:\My Dir\中文\100%20 #1".to_string()
+        )),
+        "s1: {s1:?}"
+    );
+    assert_eq!(engine.cwd(), Some(r"E:\My Dir\中文\100%20 #1"));
+
+    // 2. Windows UNC path from `file://server/share/dir`.
+    if cfg!(windows) {
+        let s_unc = engine.feed(b"\x1b]7;file://fileserver/proj%20share/sub\x07");
+        assert!(
+            s_unc.contains(&TerminalSignal::CwdChanged(
+                r"\\fileserver\proj share\sub".to_string()
+            )),
+            "s_unc: {s_unc:?}"
+        );
+    }
+
+    // 3. Real directories for heuristic false-positive regression checks.
+    let dir_real = tempfile::TempDir::new().unwrap();
+    let dir_other = tempfile::TempDir::new().unwrap();
+    let real_path = dir_real.path().to_string_lossy().into_owned();
+    let other_path = dir_other.path().to_string_lossy().into_owned();
+
+    engine.feed(
+        format!(
+            "\x1b]7;file:///{}\x07\x1b]133;A\x07PS {real_path}> \x1b]133;B\x07",
+            real_path.replace('\\', "/")
+        )
+        .as_bytes(),
+    );
+    assert_eq!(engine.cwd(), Some(real_path.as_str()));
+
+    // 4. Command output between 133;C and 133;D (even an exact `PS <other_dir>> ` line!) must NOT hijack CWD.
+    let s_mid = engine.feed(format!("\x1b]133;C\x07\r\nPS {other_path}> ").as_bytes());
+    assert!(
+        !s_mid.iter().any(|s| matches!(s, TerminalSignal::CwdChanged(_))),
+        "mid-command output must not trigger CwdChanged: {s_mid:?}"
+    );
+    assert_eq!(engine.cwd(), Some(real_path.as_str()));
+
+    // 5. Even on 133;D before 133;A arrives, cursor still sits on command output -> must NOT hijack CWD.
+    let s_fin = engine.feed(b"\x1b]133;D;0\x07");
+    assert!(
+        !s_fin.iter().any(|s| matches!(s, TerminalSignal::CwdChanged(_))),
+        "133;D before next prompt must not trigger CwdChanged: {s_fin:?}"
+    );
+    assert_eq!(engine.cwd(), Some(real_path.as_str()));
+
+    // 6. After returning to prompt, a non-empty log line `<other_dir>> log text` must NOT hijack CWD.
+    let s_log = engine.feed(format!("\x1b]133;A\x07\r\n{other_path}> build log line").as_bytes());
+    assert!(
+        !s_log.iter().any(|s| matches!(s, TerminalSignal::CwdChanged(_))),
+        "non-prompt line with trailing text must not trigger CwdChanged: {s_log:?}"
+    );
+    assert_eq!(engine.cwd(), Some(real_path.as_str()));
+
+    // 7. Alt-screen content resembling `PS <other_dir>> ` must NOT hijack CWD.
+    let s_alt = engine.feed(format!("\x1b[?1049hPS {other_path}> ").as_bytes());
+    assert!(
+        !s_alt.iter().any(|s| matches!(s, TerminalSignal::CwdChanged(_))),
+        "alt-screen content must not trigger CwdChanged: {s_alt:?}"
+    );
+    assert_eq!(engine.cwd(), Some(real_path.as_str()));
 }

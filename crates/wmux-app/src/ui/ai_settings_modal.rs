@@ -1,5 +1,5 @@
 use crate::ai::AI_PROVIDER_PRESETS;
-use crate::config::{AiConfig, AiProtocol};
+use crate::config::{AiConfig, AiPermissionMode, AiProtocol};
 use crate::ui::ai_session::char_to_byte;
 use crate::ui::app_view::WmuxApp;
 use crate::ui::theme::Theme;
@@ -23,6 +23,7 @@ pub struct AiSettingsModal {
     pub model: String,
     pub api_key: String,
     pub auto_approve_safe: bool,
+    pub permission_mode: AiPermissionMode,
     pub sidebar_width: u16,
     pub active_field: AiSettingsField,
     pub cursor: usize,
@@ -51,6 +52,7 @@ impl AiSettingsModal {
             model: eff.model,
             api_key: eff.api_key,
             auto_approve_safe: cfg.auto_approve_safe,
+            permission_mode: cfg.effective_permission_mode(),
             sidebar_width: cfg.sidebar_width,
             active_field,
             cursor: init_cursor,
@@ -67,7 +69,8 @@ impl AiSettingsModal {
             base_url: self.base_url.trim().to_string(),
             model: self.model.trim().to_string(),
             api_key: self.api_key.trim().to_string(),
-            auto_approve_safe: self.auto_approve_safe,
+            auto_approve_safe: self.permission_mode != AiPermissionMode::Manual,
+            permission_mode: Some(self.permission_mode),
             sidebar_width: self.sidebar_width.clamp(280, 640),
             ..AiConfig::default()
         }
@@ -248,7 +251,7 @@ pub fn render_ai_settings_modal(
             .gap(px(4.0))
             .child(
                 div()
-                    .font_family("Microsoft YaHei UI")
+                    .font_family(Theme::UI_FONT_FAMILY)
                     .text_xs()
                     .text_color(Theme::text_secondary())
                     .child(label),
@@ -264,7 +267,7 @@ pub fn render_ai_settings_modal(
                     .bg(if is_active && modal.selected_all {
                         Theme::selection_bg()
                     } else {
-                        Theme::bg_canvas()
+                        Theme::bg_input()
                     })
                     .border_1()
                     .border_color(if is_active {
@@ -291,14 +294,7 @@ pub fn render_ai_settings_modal(
             )
     };
 
-    div()
-        .id("ai-settings-backdrop")
-        .absolute()
-        .inset_0()
-        .bg(Theme::overlay_backdrop())
-        .flex()
-        .items_center()
-        .justify_center()
+    crate::ui::primitives::modal_backdrop("ai-settings-backdrop")
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, window, cx| {
@@ -306,20 +302,9 @@ pub fn render_ai_settings_modal(
             }),
         )
         .child(
-            div()
-                .id("ai-settings-card")
-                .w(px(500.0))
-                .p(px(18.0))
-                .rounded(px(10.0))
-                .bg(Theme::bg_modal())
-                .border_1()
-                .border_color(Theme::border_kbd())
-                .flex()
-                .flex_col()
+            crate::ui::primitives::modal_card("ai-settings-card", 512.0)
+                .p(px(20.0))
                 .gap(px(12.0))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
                 .child(
                     div()
                         .flex()
@@ -328,7 +313,7 @@ pub fn render_ai_settings_modal(
                         .justify_between()
                         .child(
                             div()
-                                .font_family("Microsoft YaHei UI")
+                                .font_family(Theme::UI_FONT_FAMILY)
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(Theme::text_primary())
@@ -371,7 +356,7 @@ pub fn render_ai_settings_modal(
                                         s.bg(Theme::bg_card_active())
                                             .border_color(Theme::accent_blue())
                                     })
-                                    .font_family("Microsoft YaHei UI")
+                                    .font_family(Theme::UI_FONT_FAMILY)
                                     .text_xs()
                                     .text_color(Theme::accent_blue())
                                     .child(*name)
@@ -390,7 +375,7 @@ pub fn render_ai_settings_modal(
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .font_family("Microsoft YaHei UI")
+                        .font_family(Theme::UI_FONT_FAMILY)
                         .text_xs()
                         .child(div().text_color(Theme::text_secondary()).child("通信协议:"))
                         .children(
@@ -435,6 +420,67 @@ pub fn render_ai_settings_modal(
                             }),
                         ),
                 )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .font_family(Theme::UI_FONT_FAMILY)
+                        .text_xs()
+                        .child(div().text_color(Theme::text_secondary()).child("执行权限:"))
+                        .children(
+                            [
+                                AiPermissionMode::Manual,
+                                AiPermissionMode::AutoSafe,
+                                AiPermissionMode::FullAuto,
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, mode)| {
+                                let selected = modal.permission_mode == mode;
+                                let active_color = match mode {
+                                    AiPermissionMode::Manual => Theme::text_primary(),
+                                    AiPermissionMode::AutoSafe => Theme::status_completed(),
+                                    AiPermissionMode::FullAuto => Theme::status_waiting(),
+                                };
+                                div()
+                                    .id(SharedString::from(format!("ai-perm-mode-{idx}")))
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .bg(if selected {
+                                        Theme::bg_card_active()
+                                    } else {
+                                        Theme::bg_card()
+                                    })
+                                    .border_1()
+                                    .border_color(if selected {
+                                        active_color
+                                    } else {
+                                        Theme::border_subtle()
+                                    })
+                                    .text_color(if selected {
+                                        active_color
+                                    } else {
+                                        Theme::text_secondary()
+                                    })
+                                    .child(if mode == AiPermissionMode::FullAuto {
+                                        "⚡ 全自动"
+                                    } else {
+                                        mode.label()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(m) = &mut this.ai.settings_modal {
+                                            m.permission_mode = mode;
+                                            m.auto_approve_safe = mode != AiPermissionMode::Manual;
+                                            cx.notify();
+                                        }
+                                    }))
+                            }),
+                        ),
+                )
                 .child(render_field(
                     "ai-field-url",
                     "接口地址 (Base URL)",
@@ -465,7 +511,7 @@ pub fn render_ai_settings_modal(
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .font_family("Microsoft YaHei UI")
+                        .font_family(Theme::UI_FONT_FAMILY)
                         .text_xs()
                         .text_color(Theme::text_muted())
                         .child(format!("当前生效密钥状态: {}", current_cfg.masked_api_key()))
@@ -503,7 +549,7 @@ pub fn render_ai_settings_modal(
                                 .cursor_pointer()
                                 .bg(Theme::bg_card())
                                 .hover(|s| s.bg(Theme::bg_card_hover()))
-                                .font_family("Microsoft YaHei UI")
+                                .font_family(Theme::UI_FONT_FAMILY)
                                 .text_xs()
                                 .text_color(Theme::text_secondary())
                                 .child("取消 (Esc)")
@@ -519,7 +565,7 @@ pub fn render_ai_settings_modal(
                                 .rounded(px(6.0))
                                 .cursor_pointer()
                                 .bg(Theme::accent_blue())
-                                .font_family("Microsoft YaHei UI")
+                                .font_family(Theme::UI_FONT_FAMILY)
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(Theme::bg_canvas())

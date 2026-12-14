@@ -10,8 +10,8 @@ use wmux_protocol::model::{
     TerminalScreenDelta, TerminalSearchMatch,
 };
 
-const DEFAULT_FG: Rgb = Rgb::new(226, 232, 240);
-const DEFAULT_BG: Rgb = Rgb::new(15, 18, 25);
+pub const DEFAULT_FG: Rgb = Rgb::new(226, 232, 240);
+pub const DEFAULT_BG: Rgb = Rgb::new(15, 18, 25);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalSignal {
@@ -19,7 +19,9 @@ pub enum TerminalSignal {
     CwdChanged(String),
     Notification { title: Option<String>, body: String },
     Bell,
-    CommandStarted,
+    PromptStarted,
+    CommandInputStarted,
+    CommandStarted { command: Option<String> },
     CommandFinished { exit_code: Option<i32> },
     /// Response bytes that the terminal emulator must write back to the PTY (e.g. DSR/CPR `\x1b[1;1R`).
     PtyWrite(String),
@@ -86,13 +88,13 @@ impl OscScanner {
         }
     }
 
-    fn scan(&mut self, bytes: &[u8], signals: &mut Vec<TerminalSignal>) {
+    fn scan_with_offsets(&mut self, bytes: &[u8], out: &mut Vec<(usize, TerminalSignal)>) {
         const MAX_OSC_LEN: usize = 8192;
-        for &b in bytes {
+        for (idx, &b) in bytes.iter().enumerate() {
             match self.state {
                 OscState::Ground => match b {
                     0x1b => self.state = OscState::Escape,
-                    0x07 => signals.push(TerminalSignal::Bell),
+                    0x07 => out.push((idx, TerminalSignal::Bell)),
                     _ => {}
                 },
                 OscState::Escape => match b {
@@ -105,7 +107,9 @@ impl OscScanner {
                 },
                 OscState::InOsc => match b {
                     0x07 => {
-                        self.finish_osc(signals);
+                        if let Some(sig) = self.finish_osc() {
+                            out.push((idx, sig));
+                        }
                         self.state = OscState::Ground;
                     }
                     0x1b => self.state = OscState::OscEscape,
@@ -117,7 +121,9 @@ impl OscScanner {
                 },
                 OscState::OscEscape => match b {
                     b'\\' => {
-                        self.finish_osc(signals);
+                        if let Some(sig) = self.finish_osc() {
+                            out.push((idx, sig));
+                        }
                         self.state = OscState::Ground;
                     }
                     0x1b => {
@@ -133,40 +139,42 @@ impl OscScanner {
         }
     }
 
-    fn finish_osc(&mut self, signals: &mut Vec<TerminalSignal>) {
+    fn finish_osc(&mut self) -> Option<TerminalSignal> {
         let Ok(raw) = std::str::from_utf8(&self.buf) else {
             self.buf.clear();
-            return;
+            return None;
         };
-        if let Some((code, rest)) = raw.split_once(';') {
+        let signal = if let Some((code, rest)) = raw.split_once(';') {
             match code {
-                "7" => {
-                    if let Some(path) = parse_osc7_path(rest) {
-                        signals.push(TerminalSignal::CwdChanged(path));
-                    }
-                }
+                "7" => parse_osc7_path(rest).map(TerminalSignal::CwdChanged),
                 "9" => {
                     if let Some(raw_cwd) = rest.strip_prefix("9;") {
                         let cleaned = raw_cwd.trim().trim_matches('"').trim();
                         if !cleaned.is_empty() {
-                            signals.push(TerminalSignal::CwdChanged(cleaned.to_string()));
+                            Some(TerminalSignal::CwdChanged(cleaned.to_string()))
+                        } else {
+                            None
                         }
                     } else if !rest.starts_with("4;") && !rest.is_empty() {
                         // Ignore ConEmu progress sequences `9;4;...` as plain toast notifications.
-                        signals.push(TerminalSignal::Notification {
+                        Some(TerminalSignal::Notification {
                             title: None,
                             body: rest.to_string(),
-                        });
+                        })
+                    } else {
+                        None
                     }
                 }
                 "99" => {
                     // Kitty notification protocol: `99;metadata;payload`
                     let body = rest.split_once(';').map(|(_, p)| p).unwrap_or(rest);
                     if !body.is_empty() {
-                        signals.push(TerminalSignal::Notification {
+                        Some(TerminalSignal::Notification {
                             title: None,
                             body: body.to_string(),
-                        });
+                        })
+                    } else {
+                        None
                     }
                 }
                 "777" => {
@@ -177,40 +185,74 @@ impl OscScanner {
                             .map(|(t, b)| (Some(t.to_string()), b.to_string()))
                             .unwrap_or((None, after_notify.to_string()));
                         if !body.is_empty() || title.as_ref().is_some_and(|t| !t.is_empty()) {
-                            signals.push(TerminalSignal::Notification { title, body });
+                            Some(TerminalSignal::Notification { title, body })
+                        } else {
+                            None
                         }
+                    } else {
+                        None
                     }
                 }
                 "133" => {
                     let mut parts = rest.split(';');
                     match parts.next() {
-                        Some("C") => signals.push(TerminalSignal::CommandStarted),
+                        Some("A") => Some(TerminalSignal::PromptStarted),
+                        Some("B") => Some(TerminalSignal::CommandInputStarted),
+                        Some("C") => {
+                            let mut cmd: Option<String> = None;
+                            for kv in parts {
+                                if let Some(encoded) = kv.strip_prefix("cmdline=") {
+                                    let decoded = percent_decode(encoded);
+                                    let sanitized: String = decoded
+                                        .chars()
+                                        .filter(|c| !c.is_control() || *c == '\t')
+                                        .take(2048)
+                                        .collect();
+                                    let trimmed = sanitized.trim();
+                                    if !trimmed.is_empty() {
+                                        cmd = Some(trimmed.to_string());
+                                    }
+                                }
+                            }
+                            Some(TerminalSignal::CommandStarted { command: cmd })
+                        }
                         Some("D") => {
                             let exit_code = parts.next().and_then(|s| s.parse::<i32>().ok());
-                            signals.push(TerminalSignal::CommandFinished { exit_code });
+                            Some(TerminalSignal::CommandFinished { exit_code })
                         }
-                        _ => {}
+                        _ => None,
                     }
                 }
-                _ => {}
+                _ => None,
             }
-        }
+        } else {
+            None
+        };
         self.buf.clear();
+        signal
     }
 }
 
 fn parse_osc7_path(uri: &str) -> Option<String> {
     let stripped = uri.strip_prefix("file://")?;
     let idx = stripped.find('/')?;
+    let host = &stripped[..idx];
     let path_part = &stripped[idx..];
     let decoded = percent_decode(path_part);
-    // Strip leading slash before Windows drive letter: `/E:/foo` -> `E:/foo`
+    // Strip leading slash before Windows drive letter: `/E:/foo` -> `E:\foo`
     let normalized = if decoded.len() >= 3
         && decoded.starts_with('/')
         && decoded.as_bytes()[1].is_ascii_alphabetic()
         && decoded.as_bytes()[2] == b':'
     {
         decoded[1..].replace('/', "\\")
+    } else if cfg!(windows)
+        && !host.is_empty()
+        && !host.eq_ignore_ascii_case("localhost")
+        && !decoded.contains(':')
+    {
+        // Windows UNC path: `file://server/share/dir` -> `\\server\share\dir`
+        format!("\\\\{}{}", percent_decode(host), decoded.replace('/', "\\"))
     } else if cfg!(windows) && decoded.contains(':') {
         decoded.replace('/', "\\")
     } else {
@@ -260,6 +302,8 @@ struct LastSentMeta {
     cursor: CursorSnapshot,
     title: String,
     bracketed_paste: bool,
+    alt_screen: bool,
+    active_start_row: Option<u16>,
 }
 
 pub struct TerminalEngine {
@@ -275,6 +319,9 @@ pub struct TerminalEngine {
     seq: u64,
     last_row_hashes: Vec<u64>,
     last_sent_meta: Option<LastSentMeta>,
+    active_start_row: Option<u16>,
+    alt_screen_latched: bool,
+    suppress_prompt_cwd_heuristic: bool,
 }
 
 impl TerminalEngine {
@@ -304,42 +351,114 @@ impl TerminalEngine {
             seq: 0,
             last_row_hashes: Vec::new(),
             last_sent_meta: None,
+            active_start_row: None,
+            alt_screen_latched: false,
+            suppress_prompt_cwd_heuristic: false,
         }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<TerminalSignal> {
-        let mut signals = Vec::new();
-        self.osc_scanner.scan(bytes, &mut signals);
-        self.processor.advance(&mut self.term, bytes);
+        self.feed_with_hook(bytes, |_, _| {})
+    }
 
+    /// Feeds raw PTY output into the terminal emulator, invoking `on_signal` at the exact
+    /// byte offset where each OSC/BEL signal ends so callers (e.g. `BlockStore`) observe
+    /// accurate grid cursor & history coordinates without off-by-one drift.
+    pub fn feed_with_hook<F>(&mut self, bytes: &[u8], mut on_signal: F) -> Vec<TerminalSignal>
+    where
+        F: FnMut(&Self, &TerminalSignal),
+    {
+        let mut positioned = Vec::new();
+        self.osc_scanner.scan_with_offsets(bytes, &mut positioned);
+
+        let mut signals = Vec::with_capacity(positioned.len());
         let mut had_osc_cwd = false;
-        for signal in &signals {
-            if let TerminalSignal::CwdChanged(path) = signal {
-                self.cwd = Some(path.clone());
-                had_osc_cwd = true;
+
+        if positioned.is_empty() {
+            if slice_enters_alt_screen(bytes) {
+                self.alt_screen_latched = true;
+            }
+            self.processor.advance(&mut self.term, bytes);
+            if self.is_alt_screen() {
+                self.alt_screen_latched = true;
+            }
+        } else {
+            let mut cursor_byte = 0usize;
+            for (end_idx, signal) in positioned {
+                let slice_end = (end_idx + 1).min(bytes.len());
+                if slice_end > cursor_byte {
+                    let sub = &bytes[cursor_byte..slice_end];
+                    if slice_enters_alt_screen(sub) {
+                        self.alt_screen_latched = true;
+                    }
+                    self.processor.advance(&mut self.term, sub);
+                    if self.is_alt_screen() {
+                        self.alt_screen_latched = true;
+                    }
+                    cursor_byte = slice_end;
+                }
+                match signal {
+                    TerminalSignal::CommandStarted { .. } => {
+                        self.alt_screen_latched = self.is_alt_screen();
+                        self.suppress_prompt_cwd_heuristic = true;
+                    }
+                    TerminalSignal::PromptStarted | TerminalSignal::CommandInputStarted => {
+                        self.suppress_prompt_cwd_heuristic = false;
+                    }
+                    TerminalSignal::CwdChanged(ref path) => {
+                        self.cwd = Some(path.clone());
+                        had_osc_cwd = true;
+                    }
+                    _ => {}
+                }
+                on_signal(self, &signal);
+                if matches!(signal, TerminalSignal::CommandFinished { .. }) {
+                    self.alt_screen_latched = self.is_alt_screen();
+                }
+                signals.push(signal);
+            }
+            if cursor_byte < bytes.len() {
+                let tail = &bytes[cursor_byte..];
+                if slice_enters_alt_screen(tail) {
+                    self.alt_screen_latched = true;
+                }
+                self.processor.advance(&mut self.term, tail);
+                if self.is_alt_screen() {
+                    self.alt_screen_latched = true;
+                }
             }
         }
 
         if !had_osc_cwd
+            && !self.is_alt_screen()
+            && !self.suppress_prompt_cwd_heuristic
             && let Some(prompt_cwd) = self.detect_prompt_cwd()
             && self.cwd.as_deref() != Some(prompt_cwd.as_str())
         {
             self.cwd = Some(prompt_cwd.clone());
-            signals.push(TerminalSignal::CwdChanged(prompt_cwd));
+            let sig = TerminalSignal::CwdChanged(prompt_cwd);
+            on_signal(self, &sig);
+            signals.push(sig);
         }
 
         for ev in self.events.drain() {
             match ev {
                 TermEvent::Title(title) => {
                     self.title = title.clone();
-                    signals.push(TerminalSignal::TitleChanged(title));
+                    let sig = TerminalSignal::TitleChanged(title);
+                    on_signal(self, &sig);
+                    signals.push(sig);
                 }
                 TermEvent::ResetTitle => {
                     self.title.clear();
-                    signals.push(TerminalSignal::TitleChanged(String::new()));
+                    let sig = TerminalSignal::TitleChanged(String::new());
+                    on_signal(self, &sig);
+                    signals.push(sig);
                 }
                 TermEvent::PtyWrite(reply) => {
-                    signals.push(TerminalSignal::PtyWrite(reply));
+                    let sig = TerminalSignal::PtyWrite(reply);
+                    on_signal(self, &sig);
+                    signals.push(sig);
                 }
                 _ => {}
             }
@@ -492,6 +611,93 @@ impl TerminalEngine {
         self.rows
     }
 
+    pub fn is_alt_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    pub fn alt_screen_seen_in_command(&self) -> bool {
+        self.is_alt_screen() || self.alt_screen_latched
+    }
+
+    pub fn set_active_start_row(&mut self, row: Option<u16>) {
+        self.active_start_row = row;
+    }
+
+    pub fn active_start_row(&self) -> Option<u16> {
+        self.active_start_row
+    }
+
+    pub fn grid_cursor_line(&self) -> i32 {
+        self.term.grid().cursor.point.line.0
+    }
+
+    pub fn grid_cursor_col(&self) -> u16 {
+        self.term.grid().cursor.point.column.0 as u16
+    }
+
+    pub fn grid_history_size(&self) -> usize {
+        self.term.grid().history_size()
+    }
+
+    pub fn grid_screen_lines(&self) -> usize {
+        self.term.grid().screen_lines()
+    }
+
+    pub fn extract_grid_line_cells(&self, grid_line: i32) -> Option<Vec<TerminalCell>> {
+        let grid = self.term.grid();
+        let history = grid.history_size() as i32;
+        let screen_lines = grid.screen_lines() as i32;
+        if grid_line < -history || grid_line >= screen_lines {
+            return None;
+        }
+        let cols = grid.columns();
+        let mut row_cells = Vec::with_capacity(cols);
+        for col in 0..cols {
+            let cell = &grid[Point::new(Line(grid_line), Column(col))];
+            let flags = cell.flags;
+            let inverse = flags.contains(AlacrittyFlags::INVERSE);
+            let mut fg = resolve_color(cell.fg);
+            let mut bg = resolve_color(cell.bg);
+            if inverse {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            row_cells.push(TerminalCell {
+                ch: cell.c,
+                fg,
+                bg,
+                flags: CellFlags {
+                    bold: flags.contains(AlacrittyFlags::BOLD),
+                    italic: flags.contains(AlacrittyFlags::ITALIC),
+                    underline: flags.contains(AlacrittyFlags::UNDERLINE),
+                    inverse,
+                    dim: flags.contains(AlacrittyFlags::DIM),
+                    wide: flags.contains(AlacrittyFlags::WIDE_CHAR),
+                    wide_spacer: flags.contains(AlacrittyFlags::WIDE_CHAR_SPACER),
+                },
+            });
+        }
+        Some(row_cells)
+    }
+
+    pub fn extract_grid_line_text(&self, grid_line: i32) -> Option<String> {
+        let grid = self.term.grid();
+        let history = grid.history_size() as i32;
+        let screen_lines = grid.screen_lines() as i32;
+        if grid_line < -history || grid_line >= screen_lines {
+            return None;
+        }
+        let cols = grid.columns();
+        let mut out = String::with_capacity(cols);
+        for col in 0..cols {
+            let cell = &grid[Point::new(Line(grid_line), Column(col))];
+            if cell.flags.contains(AlacrittyFlags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            out.push(cell.c);
+        }
+        Some(out.trim_end().to_string())
+    }
+
     pub fn snapshot_screen(&self) -> TerminalScreen {
         let grid = self.term.grid();
         let cols = grid.columns();
@@ -551,6 +757,8 @@ impl TerminalEngine {
             rows_data,
             title: self.title.clone(),
             bracketed_paste: self.term.mode().contains(TermMode::BRACKETED_PASTE),
+            alt_screen: self.is_alt_screen(),
+            active_start_row: self.active_start_row,
         }
     }
 
@@ -574,6 +782,8 @@ impl TerminalEngine {
                 cursor: screen.cursor,
                 title: screen.title.clone(),
                 bracketed_paste: screen.bracketed_paste,
+                alt_screen: screen.alt_screen,
+                active_start_row: screen.active_start_row,
             });
             return screen;
         }
@@ -593,6 +803,8 @@ impl TerminalEngine {
             cursor: screen.cursor,
             title: screen.title.clone(),
             bracketed_paste: screen.bracketed_paste,
+            alt_screen: screen.alt_screen,
+            active_start_row: screen.active_start_row,
         };
 
         let need_full = force_full
@@ -626,6 +838,8 @@ impl TerminalEngine {
                 cursor: screen.cursor,
                 title: screen.title,
                 bracketed_paste: screen.bracketed_paste,
+                alt_screen: screen.alt_screen,
+                active_start_row: screen.active_start_row,
                 dirty_rows,
             });
         }
@@ -658,6 +872,8 @@ impl TerminalEngine {
             cursor: screen.cursor,
             title: screen.title,
             bracketed_paste: screen.bracketed_paste,
+            alt_screen: screen.alt_screen,
+            active_start_row: screen.active_start_row,
             dirty_rows,
         })
     }
@@ -713,12 +929,16 @@ impl TerminalEngine {
     }
 }
 
-/// Extracts a Windows directory path from standard PowerShell (`PS C:\path> ...`)
-/// or CMD (`C:\path>...`) prompts.
+/// Extracts a Windows directory path from an idle PowerShell (`PS C:\path> `)
+/// or CMD (`C:\path>`) prompt line. Requires nothing non-whitespace after `>` so
+/// command output / logs resembling `C:\dir> message` never hijack the pane CWD.
 pub fn extract_windows_prompt_cwd(line: &str) -> Option<String> {
     let trimmed = line.trim_start();
     let without_ps = trimmed.strip_prefix("PS ").unwrap_or(trimmed);
     let gt_idx = without_ps.find('>')?;
+    if !without_ps[gt_idx + 1..].trim().is_empty() {
+        return None;
+    }
     let candidate = without_ps[..gt_idx].trim();
     let bytes = candidate.as_bytes();
     if bytes.len() >= 3
@@ -730,6 +950,11 @@ pub fn extract_windows_prompt_cwd(line: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+fn slice_enters_alt_screen(bytes: &[u8]) -> bool {
+    bytes.windows(8).any(|w| w == b"\x1b[?1049h" || w == b"\x1b[?1047h")
+        || bytes.windows(6).any(|w| w == b"\x1b[?47h")
 }
 
 fn hash_row(cells: &[TerminalCell]) -> u64 {
